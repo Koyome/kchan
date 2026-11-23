@@ -28,6 +28,19 @@ import WebKit
       .setMethodCallHandler { [weak self] call, result in self?.playback(call, result) }
     FlutterMethodChannel(name: "me.koyome.kchan/ios_resolver", binaryMessenger: messenger)
       .setMethodCallHandler { [weak self] call, result in self?.resolve(call, result) }
+    let glassAvailable: Bool
+    if #available(iOS 26.0, *),
+       let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "KchanGlassNavigation") {
+      registrar.register(GlassTabFactory(messenger: messenger), withId: "me.koyome.kchan/ios_tabs")
+      glassAvailable = true
+    } else {
+      glassAvailable = false
+    }
+    FlutterMethodChannel(name: "me.koyome.kchan/ios_tabs", binaryMessenger: messenger)
+      .setMethodCallHandler { call, result in
+        guard call.method == "isAvailable" else { result(FlutterMethodNotImplemented); return }
+        result(glassAvailable)
+      }
     engineBridge.pluginRegistry.registrar(forPlugin: "KchanAirPlay")?
       .register(AirPlayFactory(), withId: "me.koyome.kchan/airplay")
     NotificationCenter.default.addObserver(
@@ -203,6 +216,111 @@ private final class AirPlayPicker: NSObject, FlutterPlatformView {
   }
 
   func view() -> UIView { picker }
+}
+
+@available(iOS 26.0, *)
+private final class GlassTabFactory: NSObject, FlutterPlatformViewFactory {
+  let messenger: FlutterBinaryMessenger
+
+  init(messenger: FlutterBinaryMessenger) { self.messenger = messenger }
+
+  func createArgsCodec() -> FlutterMessageCodec & NSObjectProtocol {
+    FlutterStandardMessageCodec.sharedInstance()
+  }
+
+  func create(withFrame frame: CGRect, viewIdentifier id: Int64,
+              arguments args: Any?) -> FlutterPlatformView {
+    GlassTabs(frame: frame, id: id, messenger: messenger, args: args)
+  }
+}
+
+@available(iOS 26.0, *)
+private final class GlassTabs: NSObject, FlutterPlatformView {
+  private let background = UIVisualEffectView()
+  private let channel: FlutterMethodChannel
+  private let buttons: [UIButton]
+  private let container: UIView
+
+  init(frame: CGRect, id: Int64, messenger: FlutterBinaryMessenger, args: Any?) {
+    container = UIView(frame: frame)
+    channel = FlutterMethodChannel(name: "me.koyome.kchan/ios_tabs/\(id)",
+                                   binaryMessenger: messenger)
+    let entries = [("推荐", "star-angle"), ("放送", "calendar"), ("搜索", "magnifer"),
+                   ("我的", "user-circle")]
+    buttons = entries.enumerated().map { index, item in
+      let button = UIButton(type: .system)
+      var config = UIButton.Configuration.plain()
+      config.image = UIImage(named: "Solar-\(item.1)")?.withRenderingMode(.alwaysTemplate)
+      config.title = item.0
+      config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
+        var output = attrs
+        output.font = UIFontMetrics(forTextStyle: .caption2)
+          .scaledFont(for: .systemFont(ofSize: 12, weight: .semibold), maximumPointSize: 14)
+        return output
+      }
+      config.imagePlacement = .top
+      config.imagePadding = 3
+      config.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0)
+      button.configuration = config
+      button.tag = index
+      button.accessibilityLabel = item.0
+      button.accessibilityIdentifier = "kchan-tab-\(item.1)"
+      return button
+    }
+    super.init()
+    container.backgroundColor = .clear
+    background.translatesAutoresizingMaskIntoConstraints = false
+    background.layer.cornerRadius = 30
+    background.layer.cornerCurve = .continuous
+    background.clipsToBounds = true
+    let effect = UIGlassEffect(style: .regular)
+    effect.isInteractive = true
+    background.effect = effect
+    container.addSubview(background)
+    let row = UIStackView(arrangedSubviews: buttons)
+    row.distribution = .fillEqually
+    row.translatesAutoresizingMaskIntoConstraints = false
+    background.contentView.addSubview(row)
+    NSLayoutConstraint.activate([
+      background.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+      background.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+      background.topAnchor.constraint(equalTo: container.topAnchor),
+      background.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+      row.leadingAnchor.constraint(equalTo: background.contentView.leadingAnchor, constant: 5),
+      row.trailingAnchor.constraint(equalTo: background.contentView.trailingAnchor, constant: -5),
+      row.topAnchor.constraint(equalTo: background.contentView.topAnchor, constant: 5),
+      row.bottomAnchor.constraint(equalTo: background.contentView.bottomAnchor, constant: -5),
+    ])
+    buttons.forEach { $0.addTarget(self, action: #selector(selectTab(_:)), for: .touchUpInside) }
+    update(args)
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard call.method == "update" else { result(FlutterMethodNotImplemented); return }
+      self?.update(call.arguments)
+      result(nil)
+    }
+  }
+
+  deinit { channel.setMethodCallHandler(nil) }
+
+  func view() -> UIView { container }
+
+  @objc private func selectTab(_ sender: UIButton) {
+    channel.invokeMethod("select", arguments: sender.tag)
+  }
+
+  private func update(_ args: Any?) {
+    guard let args = args as? [String: Any], let selected = args["index"] as? Int else { return }
+    container.overrideUserInterfaceStyle = args["dark"] as? Bool == true ? .dark : .light
+    for button in buttons {
+      let active = button.tag == selected
+      var config = button.configuration
+      config?.baseForegroundColor = active ? .label : .secondaryLabel
+      config?.background.backgroundColor = active ? UIColor.label.withAlphaComponent(0.10) : .clear
+      config?.background.cornerRadius = 23
+      button.configuration = config
+      button.accessibilityTraits = active ? [.button, .selected] : [.button]
+    }
+  }
 }
 
 private func networkURL(_ raw: String?, relativeTo base: URL? = nil) -> URL? {

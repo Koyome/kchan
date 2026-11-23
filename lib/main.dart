@@ -5,7 +5,8 @@ import 'dart:io' show Directory, File, FileMode, Platform;
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart'
-    show HapticFeedback, LogicalKeyboardKey, rootBundle;
+    show HapticFeedback, LogicalKeyboardKey, MethodChannel, PlatformException,
+        MissingPluginException, StandardMessageCodec, rootBundle;
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:fvp/fvp.dart' as fvp;
 import 'package:path_provider/path_provider.dart';
@@ -523,6 +524,7 @@ class RootShell extends StatefulWidget {
 class _RootShellState extends State<RootShell> with SingleTickerProviderStateMixin {
   int _index = 0;
   int _searchReturnIndex = 0;
+  bool _useGlassTabs = false;
   final _searchFocus = FocusNode(debugLabel: 'Windows search');
   late final AnimationController _tabAnimation = AnimationController(
     vsync: this,
@@ -538,6 +540,7 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
   @override
   void initState() {
     super.initState();
+    if (useIosPresentation) unawaited(_checkGlassAvailability());
     if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
       _gateCtrl = wv.WebViewController()
         ..setJavaScriptMode(wv.JavaScriptMode.unrestricted);
@@ -558,6 +561,17 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
         },
         onPageFinished: (cb) => _gateOnFinished = cb,
       );
+    }
+  }
+
+  Future<void> _checkGlassAvailability() async {
+    try {
+      final supported = await _IosGlassTabs.channel.invokeMethod<bool>('isAvailable');
+      if (mounted && supported == true) setState(() => _useGlassTabs = true);
+    } on MissingPluginException {
+      // Flutter navigation is available without the native platform view.
+    } on PlatformException {
+      // Keep Flutter navigation if the platform channel cannot answer.
     }
   }
 
@@ -620,29 +634,49 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
           ];
     final destinations = mobile ? _androidDestinations : _destinations;
     final index = _index < pages.length ? _index : 0;
+    final showGlassTabs = _useGlassTabs && MediaQuery.viewInsetsOf(context).bottom == 0;
+    final safeBottom = showGlassTabs ? MediaQuery.viewPaddingOf(context).bottom : 0.0;
     return Scaffold(
       body: Stack(
         children: [
-          IndexedStack(
-            index: index,
-            children: mobile
-                ? [
-                    for (var i = 0; i < pages.length; i++)
-                      ExcludeFocus(
-                        excluding: i != index,
-                        child: TickerMode(
-                          enabled: i == index,
-                          child: FadeTransition(opacity: _tabAnimation, child: pages[i]),
+          Padding(
+            padding: EdgeInsets.only(bottom: showGlassTabs ? 72 + safeBottom : 0),
+            child: IndexedStack(
+              index: index,
+              children: mobile
+                  ? [
+                      for (var i = 0; i < pages.length; i++)
+                        ExcludeFocus(
+                          excluding: i != index,
+                          child: TickerMode(
+                            enabled: i == index,
+                            child: FadeTransition(opacity: _tabAnimation, child: pages[i]),
+                          ),
                         ),
-                      ),
-                  ]
-                : pages,
+                    ]
+                  : pages,
+            ),
           ),
           // 0 尺寸但必须真实挂载：平台 view 只有进树才活着
           _mountedGate(),
+          if (showGlassTabs)
+            Positioned(
+              left: 16,
+              right: 16,
+              bottom: safeBottom + 6,
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 500),
+                  child: _IosGlassTabs(
+                    index: index,
+                    onSelect: _selectMobileTab,
+                  ),
+                ),
+              ),
+            ),
         ],
       ),
-      bottomNavigationBar: Container(
+      bottomNavigationBar: _useGlassTabs ? null : Container(
         decoration: BoxDecoration(
           border: Border(top: BorderSide(color: Theme.of(context).colorScheme.outlineVariant, width: .8)),
         ),
@@ -748,4 +782,75 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
       ),
     );
   }
+}
+
+class _IosGlassTabs extends StatefulWidget {
+  static const viewType = 'me.koyome.kchan/ios_tabs';
+  static const channel = MethodChannel(viewType);
+
+  const _IosGlassTabs({required this.index, required this.onSelect});
+
+  final int index;
+  final ValueChanged<int> onSelect;
+
+  @override
+  State<_IosGlassTabs> createState() => _IosGlassTabsState();
+}
+
+class _IosGlassTabsState extends State<_IosGlassTabs> {
+  MethodChannel? _channel;
+
+  Map<String, Object> get _appearance => {
+    'index': widget.index,
+    'dark': Theme.of(context).brightness == Brightness.dark,
+  };
+
+  Future<void> _update() async {
+    final channel = _channel;
+    if (channel == null) return;
+    try {
+      await channel.invokeMethod<void>('update', _appearance);
+    } on MissingPluginException {
+      // The platform view can be disposed while the keyboard is opening.
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    unawaited(_update());
+  }
+
+  @override
+  void didUpdateWidget(covariant _IosGlassTabs oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.index != oldWidget.index) unawaited(_update());
+  }
+
+  @override
+  void dispose() {
+    _channel?.setMethodCallHandler(null);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+    width: double.infinity,
+    height: 60,
+    child: UiKitView(
+      viewType: _IosGlassTabs.viewType,
+      creationParams: _appearance,
+      creationParamsCodec: const StandardMessageCodec(),
+      onPlatformViewCreated: (id) {
+        if (!mounted) return;
+        _channel = MethodChannel('${_IosGlassTabs.viewType}/$id')..setMethodCallHandler((call) async {
+          final index = call.arguments;
+          if (mounted && call.method == 'select' && index is int && index >= 0 && index < 4) {
+            widget.onSelect(index);
+          }
+        });
+        unawaited(_update());
+      },
+    ),
+  );
 }
