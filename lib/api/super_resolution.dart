@@ -54,6 +54,12 @@ enum SuperResolutionMode {
 
   static SuperResolutionMode fromStorage(int v) => SuperResolutionMode.values
       .firstWhere((m) => m.storageValue == v, orElse: () => SuperResolutionMode.off);
+
+  SuperResolutionMode get iosFallback => switch (this) {
+    SuperResolutionMode.quality => SuperResolutionMode.efficiency,
+    SuperResolutionMode.efficiency => SuperResolutionMode.lightweight,
+    _ => SuperResolutionMode.off,
+  };
 }
 
 /// 着色器清单：与 Kazumi `constants.dart` 的 `mpvAnime4KShaders*` 逐条一致
@@ -86,8 +92,13 @@ class Anime4KShaders {
     'Anime4K_Upscale_CNN_x2_S.glsl',
   ];
 
-  static List<String> of(SuperResolutionMode mode) => switch (mode) {
+  static List<String> of(SuperResolutionMode mode, {bool ios = false}) => switch (mode) {
         SuperResolutionMode.off => const [],
+        SuperResolutionMode.efficiency when ios => const [
+          'Anime4K_Clamp_Highlights.glsl',
+          'Anime4K_Restore_CNN_S.glsl',
+          'Anime4K_Upscale_CNN_x2_M.glsl',
+        ],
         SuperResolutionMode.efficiency => efficiency,
         SuperResolutionMode.quality => quality,
         SuperResolutionMode.lightweight => lightweight,
@@ -184,10 +195,9 @@ class SuperResolution {
       if (mode == SuperResolutionMode.off) {
         await platform.setProperty('glsl-shaders', '');
         // 关掉超分时把解码方式还原成零拷贝（省电、少一次拷贝）
-        if (!Platform.isWindows) {
+        if (Platform.isAndroid) {
           try {
-            await platform.setProperty('hwdec',
-                Platform.isIOS ? 'videotoolbox-copy' : 'mediacodec');
+            await platform.setProperty('hwdec', 'mediacodec');
           } catch (_) {}
         }
         kLog('[超分] 已关闭');
@@ -201,17 +211,18 @@ class SuperResolution {
       // 想要 Anime4K 真正生效，必须让解码帧回到系统内存：mediacodec-copy。
       // 代价是多一次拷贝（实测 1080p 每帧 ~8MB 带宽，中端机可接受）。
       // Windows renders through libmpv/ANGLE; retain its decoder's GPU interop.
-      if (!Platform.isWindows) {
+      // iOS 已在初始化时选用 VideoToolbox copy，切档时沿用当前解码器。
+      if (Platform.isAndroid) {
         try {
-          await platform.setProperty('hwdec',
-              Platform.isIOS ? 'videotoolbox-copy' : 'mediacodec-copy');
+          await platform.setProperty('hwdec', 'mediacodec-copy');
         } catch (e) {
           kLog('[超分] 切换 hwdec=copy 失败（继续尝试着色器）: $e');
         }
       }
       final sep = Platform.isWindows ? ';' : ':';
-      final paths = Anime4KShaders.of(mode)
-          .map((n) => '${dir.path}/${n}')
+      final shaders = Anime4KShaders.of(mode, ios: Platform.isIOS);
+      final paths = shaders
+          .map((n) => '${dir.path}/$n')
           .join(sep);
       // 【关键】必须用 setProperty 而不是 change-list：
       // change-list 的 value 是**单个**列表项，传 "a:b:c" 会被当成一个
@@ -220,7 +231,7 @@ class SuperResolution {
       await Future<void>.delayed(const Duration(milliseconds: 120));
       // 读回校验：确认 mpv 真的收下了这条链（顺便把原始值打出来，便于定位）
       final count = await effectiveCount(platform);
-      kLog('[超分] 已启用「${mode.label}」：下发 ${Anime4KShaders.of(mode).length} 个，'
+      kLog('[超分] 已启用「${mode.label}」：下发 ${shaders.length} 个，'
           'mpv 实际生效 ${count < 0 ? "未知" : count} 个');
       if (count == 0) {
         // 收下了却没生效：把状态退回关闭，避免 UI 显示「质量档」其实没效果

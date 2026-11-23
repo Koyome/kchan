@@ -965,17 +965,18 @@ class _SettingsPageState extends State<SettingsPage> {
   List<Widget> _superResolutionSettings() {
     final settings = Store.settings;
     final mode = SuperResolutionMode.fromStorage(settings.superResolutionMode);
+    final hasLightweight = Platform.isWindows || useIosPresentation;
     return [
       ListTile(
         title: const Text('超分辨率', style: TextStyle(fontSize: 14)),
         subtitle: Text('Anime4K · ${mode.desc}'),
         trailing: DropdownButton<SuperResolutionMode>(
-          value: mode == SuperResolutionMode.lightweight && !Platform.isWindows
+          value: mode == SuperResolutionMode.lightweight && !hasLightweight
               ? SuperResolutionMode.off
               : mode,
           items: [
             for (final option in SuperResolutionMode.values)
-              if (Platform.isWindows || option != SuperResolutionMode.lightweight)
+              if (hasLightweight || option != SuperResolutionMode.lightweight)
                 DropdownMenuItem(value: option, child: Text(option.label)),
           ],
           onChanged: (option) {
@@ -987,7 +988,9 @@ class _SettingsPageState extends State<SettingsPage> {
       ),
       SwitchListTile(
         title: const Text('掉帧时自动降档', style: TextStyle(fontSize: 14)),
-        subtitle: const Text('质量档持续掉帧时切到效率档'),
+        subtitle: Text(useIosPresentation
+            ? '持续掉帧时临时减轻超分负载，必要时关闭'
+            : '质量档持续掉帧时切到效率档'),
         value: settings.superResolutionAutoDowngrade,
         onChanged: settings.setSuperResolutionAutoDowngrade,
       ),

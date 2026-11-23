@@ -6,6 +6,7 @@ library;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show File, HttpClient, Platform;
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart' show IOClient;
 import 'package:path_provider/path_provider.dart' show getApplicationDocumentsDirectory;
@@ -230,9 +231,28 @@ class BangumiApi {
   /// 每个镜像都拖着一个永不超时的连接，累积起来把应用拖死
   /// （实测「点了没反应」）。必须显式给连接超时。
   late final http.Client _client = _providedClient ?? _buildMirrorClient();
-  late final http.Client _ratingDnsClient = _providedClient ?? IOClient(
-    createProxyAwareDnsClient()..connectionTimeout = const Duration(seconds: 5),
-  );
+  http.Client? _dnsClient;
+
+  Future<http.Response> _requestWithDnsFallback(
+    Future<http.Response> Function(http.Client) send,
+    Duration timeout,
+  ) async {
+    if (defaultTargetPlatform != TargetPlatform.iOS) {
+      return send(_client).timeout(timeout);
+    }
+    final watch = Stopwatch()..start();
+    try {
+      return await send(_client).timeout(timeout);
+    } catch (error) {
+      final remaining = timeout - watch.elapsed;
+      if (!_isNetError(error) || remaining <= Duration.zero) rethrow;
+      final client = _providedClient ?? (_dnsClient ??= IOClient(
+        createProxyAwareDnsClient()..connectionTimeout = const Duration(seconds: 5),
+      ));
+      kLog('[Bangumi] iOS 连接失败，使用系统 DNS 重试一次');
+      return send(client).timeout(remaining);
+    }
+  }
 
   static http.Client _buildMirrorClient() {
     final inner = HttpClient()
@@ -698,21 +718,20 @@ class BangumiApi {
           // 【v2.1.7】按目标域名挑 client：api.bgm.tv 走 ECH 直连官方，
           // 镜像域名走普通 client（ECH 失败时该目标自然失败，竞速落镜像）
           final reqUri = _u(base, effPath, q);
-          final hc = _client;
           final res = isPost
-              ? await hc
-                  .post(reqUri,
+              ? await _requestWithDnsFallback(
+                  (hc) => hc.post(reqUri,
                       headers: {
                         'User-Agent': userAgent,
                         'Accept': 'application/json',
                         'Content-Type': 'application/json'
                       },
-                      body: jsonEncode(body))
-                  .timeout(_reqTimeout)
-              : await hc
-                  .get(reqUri,
-                      headers: {'User-Agent': userAgent, 'Accept': 'application/json'})
-                  .timeout(_reqTimeout);
+                      body: jsonEncode(body)),
+                  _reqTimeout)
+              : await _requestWithDnsFallback(
+                  (hc) => hc.get(reqUri,
+                      headers: {'User-Agent': userAgent, 'Accept': 'application/json'}),
+                  _reqTimeout);
           if (res.statusCode == 200) {
             _noteLatency(base, reqSw.elapsedMilliseconds);
             _preferredBase = base;
@@ -1146,10 +1165,13 @@ class BangumiApi {
   Future<dynamic> _getAbsolute(
       String base, String path, Map<String, String>? q) async {
     final uri = _u(base, path, q);
-    final res = await _client.get(uri, headers: {
-      'User-Agent': userAgent,
-      'Accept': 'application/json',
-    }).timeout(_reqTimeout);
+    final res = await _requestWithDnsFallback(
+      (client) => client.get(uri, headers: {
+        'User-Agent': userAgent,
+        'Accept': 'application/json',
+      }),
+      _reqTimeout,
+    );
     if (res.statusCode != 200) {
       throw ApiException('HTTP ${res.statusCode}', res.statusCode);
     }
@@ -1232,8 +1254,8 @@ class BangumiApi {
       final uri = _u(base, effPath, q);
       final sw = Stopwatch()..start();
       try {
-        final res = await _client
-            .post(
+        final res = await _requestWithDnsFallback(
+            (client) => client.post(
               uri,
               headers: {
                 'User-Agent': userAgent,
@@ -1241,8 +1263,8 @@ class BangumiApi {
                 'Content-Type': 'application/json',
               },
               body: jsonEncode(body),
-            )
-            .timeout(const Duration(seconds: 10));
+            ),
+            const Duration(seconds: 10));
         if (res.statusCode != 200) {
           lastError = ApiException('HTTP ${res.statusCode}');
           kLog('[Bangumi] $path ← ${Uri.parse(base).host} '
@@ -2049,12 +2071,12 @@ class BangumiApi {
       final key = 'trends:kazumi:$limit:$offset';
       final hit = _cacheGet(key);
       final dynamic j = hit ??
-          await _client
-              .get(
+          await _requestWithDnsFallback(
+              (client) => client.get(
                 Uri.parse('$kazumiMirror/kazumi/v1/popular/subjects?limit=$limit&offset=$offset'),
                 headers: {'User-Agent': userAgent, 'Accept': 'application/json'},
-              )
-              .timeout(const Duration(seconds: 8))
+              ),
+              const Duration(seconds: 8))
               .then((r) {
             if (r.statusCode != 200) {
               throw ApiException('HTTP ${r.statusCode}');
@@ -2271,7 +2293,7 @@ class BangumiApi {
     try {
       for (var i = 0; i < sources.length; i++) {
         // 统一用钉了优选 IP 的 client：这台手机上系统 DNS 给的边缘
-        // 有 75% 丢包，用 _ratingDnsClient 只会让镜像"看起来是死的"。
+        // 曾出现丢包，评分竞速仍使用主连接。
         unawaited(fetch(sources[i], _client, Duration(milliseconds: 200 * i)));
       }
       // 三种结束条件，谁先到算谁：
@@ -2452,7 +2474,10 @@ class BangumiApi {
 ///     所以本类把「镜像 /pic/ 路径」放在**第四候选**（可靠性兜底），
 ///     由 `KCover` 的解码失败重新挂载机制负责换下一个。
 
-  void dispose() => _client.close();
+  void dispose() {
+    _client.close();
+    _dnsClient?.close();
+  }
 }
 
 /// 图片地址改写（lain.bgm.tv 随主站一并被墙时走镜像/代理）

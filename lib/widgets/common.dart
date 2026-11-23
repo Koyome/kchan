@@ -11,6 +11,7 @@ import 'package:cached_network_image/cached_network_image.dart';
 import '../models.dart';
 import '../api/bangumi_api.dart';
 import '../api/subject_scores.dart';
+import '../api/ip_pin.dart';
 import '../api/diag_log.dart' show kLog;
 import '../store/local_store.dart';
 import '../theme.dart';
@@ -233,7 +234,7 @@ bool _coverDead(String u) {
 
 class _KCoverState extends State<KCover> {
   late List<String> _candidates;
-  List<String> _coverCandidates() => useMobilePresentation
+  List<String> _coverCandidates() => Platform.isAndroid
       ? ImageProxy.androidCoverCandidates(widget.url, subjectId: widget.subjectId)
       : ImageProxy.candidates(widget.url, subjectId: widget.subjectId);
   /// 已确认可用的地址（探测出来之前为空 → 显示骨架色）
@@ -245,8 +246,6 @@ class _KCoverState extends State<KCover> {
   bool _escalating = false;
   /// 正在找可用候选（UI 上显示加载指示）
   bool _waitingProbe = false;
-  Timer? _coverDeadline;
-  int? _watchedCandidate;
 
   /// 首选候选：**立刻**用来渲染（不等待探测）。
   ///
@@ -280,16 +279,8 @@ class _KCoverState extends State<KCover> {
       _fallbackIndex = 0;
       _waitingProbe = false;
       _escalating = false;
-      _coverDeadline?.cancel();
-      _watchedCandidate = null;
       // 【v1.9.5】这里同样不探测：直接让新的首选候选开始渲染。
     }
-  }
-
-  @override
-  void dispose() {
-    _coverDeadline?.cancel();
-    super.dispose();
   }
 
 
@@ -353,7 +344,7 @@ class _KCoverState extends State<KCover> {
 
   @override
   Widget build(BuildContext context) {
-    if ((useMobilePresentation || Platform.isWindows) && widget.width == null) {
+    if ((Platform.isAndroid || Platform.isWindows) && widget.width == null) {
       return LayoutBuilder(
         builder: (context, constraints) =>
             _buildCover(context, layoutWidth: constraints.hasBoundedWidth ? constraints.maxWidth : null),
@@ -378,7 +369,7 @@ class _KCoverState extends State<KCover> {
       for (final c in _candidates)
         if (!_coverDead(c)) c
     ];
-    final url = useMobilePresentation
+    final url = Platform.isAndroid
         ? _fallbackIndex < _candidates.length ? _candidates[_fallbackIndex] : null
         : (_resolved != null && !_coverDead(_resolved!))
         ? _resolved
@@ -402,15 +393,67 @@ class _KCoverState extends State<KCover> {
         color: cs.surfaceContainerHighest,
         child: url == null
             ? Icon(
-                useMobilePresentation && _candidates.isNotEmpty ? Icons.broken_image_outlined : Icons.movie_outlined,
+                Platform.isAndroid && _candidates.isNotEmpty ? Icons.broken_image_outlined : Icons.movie_outlined,
                 color: cs.outline, size: 20,
               )
-            : useMobilePresentation
-                ? _mobileImage(url, cacheW, cacheH)
+            : Platform.isAndroid
+                ? _androidImage(url, cacheW, cacheH)
+            // ── 手机端：可控实现（Image.network + 超时 + 日志）──
+            : (Platform.isAndroid || Platform.isIOS)
+                ? ValueListenableBuilder<int>(
+                    valueListenable: IpPin.epoch,
+                    builder: (_, ep, __) => Image.network(
+                    url,
+                    // epoch 变化 ⇒ 换了优选 IP ⇒ 用新 key 强制重载
+                    key: ValueKey('$url#$ep'),
+                    fit: BoxFit.cover,
+                    filterQuality: FilterQuality.medium,
+                    cacheWidth: cacheW,
+                    cacheHeight: cacheH,
+                    headers: const {'User-Agent': BangumiApi.userAgent},
+                    loadingBuilder: (_, child, progress) {
+                      if (progress == null) return child;
+                      return Container(
+                        color: cs.surfaceContainerHighest,
+                        alignment: Alignment.center,
+                        child: SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 1.6,
+                            value: progress.expectedTotalBytes != null
+                                ? progress.cumulativeBytesLoaded /
+                                    progress.expectedTotalBytes!
+                                : null,
+                            color: cs.outline.withValues(alpha: .55),
+                          ),
+                        ),
+                      );
+                    },
+                    errorBuilder: (_, e, __) {
+                      // 只有真的失败才换候选；日志里能看到原因
+                      _kDeadCover[url] = DateTime.now();
+                      ImageProxy.markHostFailed(url);
+                      _kDeadCover[url] = DateTime.now();
+                      kLog('[封面] 失败 $url（$e）');
+                      WidgetsBinding.instance
+                          .addPostFrameCallback((_) => _nextFallback());
+                      return _fallbackIndex + 1 < _candidates.length
+                          ? Container(color: cs.surfaceContainerHighest)
+                          : Icon(Icons.broken_image_outlined,
+                              color: cs.outline, size: 18);
+                    },
+                  ),
+                  )
                 : CachedNetworkImage(
                 key: ValueKey(url),
                 imageUrl: url,
                 fit: BoxFit.cover,
+                // 【仅手机】带上 App UA：默认 `Dart/3.x (dart:io)`
+                // 会被部分 CDN/边缘当爬虫拦。桌面保持原样（一直正常）。
+                httpHeaders: (Platform.isAndroid || Platform.isIOS)
+                    ? const {'User-Agent': BangumiApi.userAgent}
+                    : null,
                 filterQuality: FilterQuality.medium,
                 memCacheWidth: cacheW,
                 memCacheHeight: cacheH,
@@ -449,16 +492,9 @@ class _KCoverState extends State<KCover> {
     );
   }
 
-  Widget _mobileImage(String url, int? cacheWidth, int? cacheHeight) {
+  Widget _androidImage(String url, int? cacheWidth, int? cacheHeight) {
     final index = _fallbackIndex;
     final candidates = _candidates;
-    if (_watchedCandidate != index) {
-      _watchedCandidate = index;
-      _coverDeadline?.cancel();
-      _coverDeadline = Timer(const Duration(seconds: 6), () {
-        _advanceMobileCover(url, candidates, index, '请求超时');
-      });
-    }
 
     // 【2026-11-14 · 修「封面一片空白」】
     //
@@ -479,37 +515,32 @@ class _KCoverState extends State<KCover> {
       gaplessPlayback: true,
       headers: const {'User-Agent': BangumiApi.userAgent},
       frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
-        if (wasSynchronouslyLoaded || frame != null) {
-          if (identical(_candidates, candidates) && index == _fallbackIndex) {
-            _coverDeadline?.cancel();
-          }
-          return child;
-        }
+        if (wasSynchronouslyLoaded || frame != null) return child;
         return const KCoverSkeleton();
       },
       errorBuilder: (context, error, stack) {
+        _kDeadCover[url] = DateTime.now();
+        ImageProxy.markHostFailed(url);
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          _advanceMobileCover(url, candidates, index, error);
+          if (!mounted || !identical(candidates, _candidates) || index != _fallbackIndex) return;
+          kLog('[封面] $url 失败，切换候选: $error');
+          var next = index + 1;
+          if (next >= candidates.length) {
+            setState(() => _fallbackIndex = candidates.length);
+            return;
+          }
+          // bgm/api 是同一个 Worker 的两个域名，一个挂了另一个基本也挂，跳过重复等待
+          final failed = Uri.parse(url);
+          if (failed.host == 'bgm.kchan.top' &&
+              next < candidates.length &&
+              Uri.parse(candidates[next]) == failed.replace(host: 'api.kchan.top')) {
+            next++;
+          }
+          setState(() => _fallbackIndex = next);
         });
         return const KCoverSkeleton();
       },
     );
-  }
-
-  void _advanceMobileCover(String url, List<String> candidates, int index, Object error) {
-    if (!mounted || !identical(candidates, _candidates) || index != _fallbackIndex) return;
-    _coverDeadline?.cancel();
-    _kDeadCover[url] = DateTime.now();
-    ImageProxy.markHostFailed(url);
-    kLog('[封面] $url 失败，切换候选: $error');
-    var next = index + 1;
-    final failed = Uri.parse(url);
-    if (failed.host == 'bgm.kchan.top' &&
-        next < candidates.length &&
-        Uri.parse(candidates[next]) == failed.replace(host: 'api.kchan.top')) {
-      next++;
-    }
-    setState(() => _fallbackIndex = next);
   }
 
 }

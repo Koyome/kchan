@@ -766,6 +766,15 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
     }
   }
 
+  Future<int?> videoDroppedFrames() async {
+    try {
+      final raw = await (_player.platform as dynamic).getProperty('frame-drop-count');
+      return int.tryParse(raw?.toString().trim() ?? '');
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// 【v2.1.16】读 mpv 的 `demuxer-cache-state.seekable-ranges`。
   ///
   /// mpv 对复杂属性（node map）可能返回：

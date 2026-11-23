@@ -288,26 +288,12 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
 
   func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
                withError error: Error) {
-    failNavigation(error)
-  }
-
-  func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-    failNavigation(error)
-  }
-
-  private func failNavigation(_ error: Error) {
     guard (error as NSError).code != NSURLErrorCancelled else { return }
     finish(FlutterError(code: "navigation_failed", message: "播放页加载失败", details: nil))
   }
 
   func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
                decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-    if response.isForMainFrame, let status = (response.response as? HTTPURLResponse)?.statusCode,
-       status == 404 || status == 410 || (500...599).contains(status) {
-      decisionHandler(.cancel)
-      finish(FlutterError(code: "navigation_failed", message: "播放页 HTTP \(status)", details: nil))
-      return
-    }
     let mediaType = response.response.mimeType?.lowercased() ?? ""
     let hls = mediaType.contains("mpegurl")
     if let url = response.response.url, hls || mediaType == "video/mp4" {

@@ -472,6 +472,13 @@ class KChanApp extends StatelessWidget {
           darkTheme: K.dark(),
           themeMode: mode == 1 ? ThemeMode.light : (mode == 2 ? ThemeMode.dark : ThemeMode.system),
           locale: const Locale('zh', 'CN'),
+          builder: useIosPresentation ? (context, child) {
+            final media = MediaQuery.of(context);
+            return MediaQuery(
+              data: media.copyWith(textScaler: _IosTextScaler(media.textScaler)),
+              child: child!,
+            );
+          } : null,
           supportedLocales: const [Locale('zh', 'CN'), Locale('en')],
           localizationsDelegates: const [
             GlobalMaterialLocalizations.delegate,
@@ -489,6 +496,24 @@ class KChanApp extends StatelessWidget {
   }
 }
 
+class _IosTextScaler extends TextScaler {
+  const _IosTextScaler(this.system);
+
+  final TextScaler system;
+
+  @override
+  double scale(double fontSize) => system.scale(fontSize) * 1.08;
+
+  @override
+  double get textScaleFactor => scale(14) / 14;
+
+  @override
+  bool operator ==(Object other) => other is _IosTextScaler && other.system == system;
+
+  @override
+  int get hashCode => system.hashCode;
+}
+
 class RootShell extends StatefulWidget {
   const RootShell({super.key});
   @override
@@ -498,7 +523,6 @@ class RootShell extends StatefulWidget {
 class _RootShellState extends State<RootShell> with SingleTickerProviderStateMixin {
   int _index = 0;
   int _searchReturnIndex = 0;
-  final _visitedMobileTabs = {0};
   final _searchFocus = FocusNode(debugLabel: 'Windows search');
   late final AnimationController _tabAnimation = AnimationController(
     vsync: this,
@@ -572,10 +596,7 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
     } else {
       _tabAnimation.forward(from: .55);
     }
-    setState(() {
-      _visitedMobileTabs.add(index);
-      _index = index;
-    });
+    setState(() => _index = index);
   }
 
   @override
@@ -607,9 +628,6 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
             children: mobile
                 ? [
                     for (var i = 0; i < pages.length; i++)
-                      if (!_visitedMobileTabs.contains(i))
-                        const SizedBox.shrink()
-                      else
                       ExcludeFocus(
                         excluding: i != index,
                         child: TickerMode(

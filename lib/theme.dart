@@ -10,10 +10,11 @@ import 'package:flutter/material.dart';
 
 import 'api/remote/remote_theme.dart';
 
+bool get useIosPresentation =>
+    !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
+
 bool get useMobilePresentation =>
-    !kIsWeb &&
-    (defaultTargetPlatform == TargetPlatform.android ||
-        defaultTargetPlatform == TargetPlatform.iOS);
+    useIosPresentation || (!kIsWeb && defaultTargetPlatform == TargetPlatform.android);
 
 bool get useWindowsPresentation =>
     !kIsWeb && defaultTargetPlatform == TargetPlatform.windows;

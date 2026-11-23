@@ -438,7 +438,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
   bool get _isAndroid => !kIsWeb && Platform.isAndroid;
   bool get _isWindows => !kIsWeb && Platform.isWindows;
-  bool get _episodeAware => _isMobile || _isWindows;
+  bool get _episodeAware => _isAndroid || _isWindows;
   bool get _useMediaCache => _isMobile || _isWindows;
   bool _isCurrent(int generation) =>
       mounted && !_disposed && (!_episodeAware || generation == _switchGen);
@@ -2213,6 +2213,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _deadStrikes = 0;
     _probeCount = 0;
     _lastWatchPos = null;
+    if (_isIos) _resetSrDropSamples();
     // 起播后先等一小段，避免把首帧前的正常状态当黑屏
     _outWatchdog = Timer.periodic(const Duration(seconds: 3), (_) async {
       if (!mounted) return;
@@ -2221,6 +2222,7 @@ class _PlayerPageState extends State<PlayerPage> {
       // 只在「正在播且未暂停」时判定；暂停时 fps 本来就可能是 0
       if (!c.isPlaying || c.hasError || c.isCompleted) {
         _deadStrikes = 0;
+        if (_isIos) _resetSrDropSamples();
         return;
       }
       if (_recovering) return;
@@ -2233,9 +2235,14 @@ class _PlayerPageState extends State<PlayerPage> {
           : DateTime.now().difference(_lastSeekAt!).inSeconds;
       if (sinceSeek < 8) {
         _deadStrikes = 0;
+        if (_isIos) _resetSrDropSamples();
         return;
       }
 
+      if (_isIos && c is MediaKitHandle) {
+        await _checkIosSrDrops(c);
+        if (!mounted || !identical(_controller, c) || !c.isPlaying) return;
+      }
       final fps = await c.videoOutputFps();
       if (!mounted || !identical(_controller, c) || !c.isPlaying) return;
       // 心跳：每 10 次探测（约 30s）记一行，用于确认探针真的在工作。
@@ -2254,7 +2261,7 @@ class _PlayerPageState extends State<PlayerPage> {
         // 【v2.2.0 · 超分稳定性】质量档在低端机上会掉帧（Anime4K VL 模型太重）。
         // 连续 3 次心跳（约 9 秒）实测帧率 < 15 且片子本身不止 15fps，
         // 就自动回落到效率档 —— 宁可画质略降，也不让用户看幻灯片。
-        _maybeDowngradeSr(fps);
+        if (!_isIos) _maybeDowngradeSr(fps);
         return;
       }
 
@@ -2277,6 +2284,36 @@ class _PlayerPageState extends State<PlayerPage> {
 
   /// 【v2.2.0】质量档掉帧自动回落（连续 3 次心跳 < 15fps）
   int _srLowFpsTicks = 0;
+  int? _lastSrFrameDrops;
+
+  void _resetSrDropSamples() {
+    _lastSrFrameDrops = null;
+    _srLowFpsTicks = 0;
+  }
+
+  Future<void> _checkIosSrDrops(MediaKitHandle c) async {
+    final mode = _srMode;
+    if (mode == SuperResolutionMode.off || _srSwitching || c.isBuffering ||
+        !Store.settings.superResolutionAutoDowngrade) {
+      _resetSrDropSamples();
+      return;
+    }
+    final count = await c.videoDroppedFrames();
+    if (!mounted || !identical(_controller, c) || _srMode != mode ||
+        !c.isPlaying || c.isBuffering) {
+      return;
+    }
+    final prior = _lastSrFrameDrops;
+    _lastSrFrameDrops = count;
+    // Decreases indicate a reset, and a single spike may be a transient hiccup.
+    if (count == null || prior == null || count - prior < 6) {
+      _srLowFpsTicks = 0;
+      return;
+    }
+    if (++_srLowFpsTicks < 2) return;
+    kLog('[超分] iOS 持续渲染掉帧，${mode.label} → ${mode.iosFallback.label}');
+    await _setSrMode(mode.iosFallback, persist: false);
+  }
 
   void _maybeDowngradeSr(double fps) {
     if (!Store.settings.superResolutionAutoDowngrade ||
@@ -3031,7 +3068,7 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   /// 【v2.2.0】切换超分档位：立即生效，不重建播放器、不影响缓存
-  Future<void> _setSrMode(SuperResolutionMode m) async {
+  Future<void> _setSrMode(SuperResolutionMode m, {bool persist = true}) async {
     if (_srSwitching) return;
     final c = _controller;
     if (_isWindows && c != null && !c.supportsSuperResolution &&
@@ -3039,9 +3076,15 @@ class _PlayerPageState extends State<PlayerPage> {
       await _switchMediaKitForSr(c, m);
       return;
     }
-    if (_srMode == m) return;
+    if (_srMode == m) {
+      if (persist && Store.settings.superResolutionMode != m.storageValue) {
+        await Store.settings.setSuperResolutionMode(m.storageValue);
+      }
+      return;
+    }
+    if (_isIos) _resetSrDropSamples();
     setState(() => _srMode = m);
-    await Store.settings.setSuperResolutionMode(m.storageValue);
+    if (persist) await Store.settings.setSuperResolutionMode(m.storageValue);
     if (!mounted || c == null || !identical(_controller, c) || _srMode != m) return;
     if (!c.supportsSuperResolution) {
       _showHint('当前播放内核不支持超分');
@@ -3054,11 +3097,13 @@ class _PlayerPageState extends State<PlayerPage> {
       // 不让界面继续显示一个「看起来开了、其实没效果」的档位。
       kLog('[超分] 启用失败，状态回退到关闭');
       setState(() => _srMode = SuperResolutionMode.off);
-      await Store.settings.setSuperResolutionMode(SuperResolutionMode.off.storageValue);
+      if (persist) {
+        await Store.settings.setSuperResolutionMode(SuperResolutionMode.off.storageValue);
+      }
       _showHint('这条路暂时用不了超分（已自动关闭，不影响播放）');
       return;
     }
-    _showHint('超分：${m.label}');
+    _showHint(persist ? '超分：${m.label}' : '渲染掉帧，超分已自动切至${m.label}');
   }
 
   Future<void> _switchMediaKitForSr(VideoHandle previous, SuperResolutionMode mode) async {
@@ -3364,7 +3409,7 @@ class _PlayerPageState extends State<PlayerPage> {
                 runSpacing: 8,
                 children: [
                   for (final m in SuperResolutionMode.values)
-                    if (_isWindows || m != SuperResolutionMode.lightweight)
+                    if (_isWindows || _isIos || m != SuperResolutionMode.lightweight)
                     ChoiceChip(
                       label: Text(m.label,
                           style: const TextStyle(fontSize: 12.5)),
@@ -3390,7 +3435,9 @@ class _PlayerPageState extends State<PlayerPage> {
               const SizedBox(height: 3),
               Text(
                 _srSupported
-                    ? '超分只调整画面渲染。质量档持续掉帧时会自动切到效率档。'
+                    ? (_isIos
+                        ? '开启自动降档后，持续掉帧时会临时降低超分档位。'
+                        : '超分只调整画面渲染。质量档持续掉帧时会自动切到效率档。')
                     : '切换成功后从当前进度继续播放。',
                 style: TextStyle(fontSize: 10.5, color: cs.onSurfaceVariant),
               ),

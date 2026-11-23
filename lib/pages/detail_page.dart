@@ -59,8 +59,9 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
   SubjectDetail? _verifiedRating;
   bool _ratingUnavailable = false;
   bool _ratingRefreshing = false;
-  bool get _refreshExactRating => useMobilePresentation || useWindowsPresentation;
-  bool get _episodeAwareSources => useMobilePresentation || useWindowsPresentation;
+  bool get _refreshExactRating =>
+      (useMobilePresentation && !useIosPresentation) || useWindowsPresentation;
+  bool get _episodeAwareSources => _refreshExactRating;
 
   String? _error;
 
@@ -172,8 +173,12 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
       _loadingRelated = true;
       _error = null;
     });
-    final api = widget.api ?? BangumiApiHolder.api;
     try {
+      final api = widget.api ?? BangumiApiHolder.api;
+      // 打开详情时取一次最新评分（只此一次，不做周期刷新）
+      if (_refreshExactRating) {
+        unawaited(_refreshRating());
+      }
       // 【v2.1.6 首屏拆分】关键路径只留 subject + episodes：
       //
       // v1.9.1 曾把 4 个请求一起 `Future.wait`——但**等全部完成才渲染**，
@@ -191,7 +196,42 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
           .then((v) => v.toList())
           .catchError((_) => <Episode>[]);
 
-      final detail = await detailF;
+      // 后台补：角色 / 相关（各自失败只留空，不碰首屏）
+      unawaited(api
+          .characters(widget.subjectId)
+          .then((v) => v.toList())
+          .then((chars) {
+        if (!mounted || request != _supplementRequest) return;
+        setState(() => _chars = chars);
+      }).catchError((_) {}).whenComplete(() {
+        if (mounted && request == _supplementRequest) {
+          setState(() => _loadingCharacters = false);
+        }
+      }));
+      unawaited(api
+          .relations(widget.subjectId)
+          .then((v) => v.toList())
+          .then((rel) {
+        if (!mounted || request != _supplementRequest) return;
+        setState(() => _related = rel);
+      }).catchError((_) {}).whenComplete(() {
+        if (mounted && request == _supplementRequest) {
+          setState(() => _loadingRelated = false);
+        }
+      }));
+      // 【v2.1.10 · 逐项等待 + 分段日志】
+      // 原来用 `Future.wait([detailF, epsF])`：任一项抛错就整体失败，
+      // 而且外层 catch 不打日志 → 详情页会「静默卡死」，无法定位。
+      // 现在分开等、各带日志，谁出问题一眼可见。
+      final SubjectDetail detail;
+      List<Episode> eps;
+      try {
+        detail = await detailF;
+        kLog('[详情] ① 条目元数据到位: ${detail.displayName}');
+      } catch (e, st) {
+        kLog('[详情] ① 条目元数据失败: $e\n$st');
+        rethrow;
+      }
       if (!mounted || request != _supplementRequest) return;
       if (_refreshExactRating) {
         setState(() {
@@ -200,8 +240,15 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
           _sourceLoading = true;
         });
       }
-
-      final eps = await epsF;
+      try {
+        eps = await epsF;
+        kLog('[详情] ② 分集到位: ${eps.length} 集');
+      } catch (e) {
+        // 分集失败不该拖死整页 —— 用空列表兜底，详情仍可浏览
+        kLog('[详情] ② 分集失败（用空列表兜底，不阻塞详情）: $e');
+        eps = const <Episode>[];
+      }
+      kLog('[详情] 元数据 OK: ${detail.displayName}（分集 ${eps.length}）');
       if (!mounted || request != _supplementRequest) return;
       setState(() {
         _detail = detail;
@@ -209,10 +256,6 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
         if (_episodes.isEmpty) _episodes = eps;
         _loading = false;
       });
-      if (_refreshExactRating) unawaited(_refreshRating());
-
-      _loadSupplement(api, request);
-      kLog('[详情] 元数据 OK: ${detail.displayName}（分集 ${eps.length}）');
       _loadSources(detail);
       if (_refreshExactRating) return;
 
@@ -259,8 +302,6 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
         _error = e.toString().replaceFirst('ApiException: ', '');
         _loading = false;
       });
-      if (_refreshExactRating) unawaited(_refreshRating());
-      _loadSupplement(api, request);
       if (widget.initial != null) {
         _loadSources(SubjectDetail(
             id: widget.initial!.id,
@@ -268,28 +309,6 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
             nameCn: widget.initial!.nameCn));
       }
     }
-  }
-
-  void _loadSupplement(BangumiApi api, int request) {
-    // 首屏主请求让出连接后再补充角色和关联条目。
-    unawaited(api.characters(widget.subjectId).then((chars) {
-      if (mounted && request == _supplementRequest) {
-        setState(() => _chars = chars.toList());
-      }
-    }).catchError((_) {}).whenComplete(() {
-      if (mounted && request == _supplementRequest) {
-        setState(() => _loadingCharacters = false);
-      }
-    }));
-    unawaited(api.relations(widget.subjectId).then((related) {
-      if (mounted && request == _supplementRequest) {
-        setState(() => _related = related.toList());
-      }
-    }).catchError((_) {}).whenComplete(() {
-      if (mounted && request == _supplementRequest) {
-        setState(() => _loadingRelated = false);
-      }
-    }));
   }
 
   Future<void> _refreshRating() async {
@@ -699,7 +718,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
               : const Center(child: KLoadingMark(strokeWidth: 2))
           : CustomScrollView(
               slivers: [
-                if (_refreshExactRating) _androidAppBar(),
+                if (useMobilePresentation || useWindowsPresentation) _androidAppBar(),
                 if (useMobilePresentation)
                   _androidPosterHeader()
                 else if (useWindowsPresentation)
@@ -763,7 +782,8 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
     );
   }
 
-  double _androidCoverWidth(double width) => (width * .46).clamp(100.0, 174.0);
+  double _androidCoverWidth(double width) =>
+      (width * (useIosPresentation ? .42 : .46)).clamp(100.0, 174.0);
 
   Widget _loadingDetail() => CustomScrollView(
         slivers: [
@@ -859,18 +879,21 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
   }
 
   Widget _ratingMetadata(Subject subject, ColorScheme colors, {bool showFavorite = true}) {
-    final rating = _verifiedRating;
+    final rating = _refreshExactRating ? _verifiedRating : (_scoreFresh ? _detail : null);
     final score = rating?.score ?? 0;
     final rank = rating?.rank ?? 0;
     final total = rating?.total ?? 0;
-    final waiting = rating == null && (_ratingRefreshing || !_ratingUnavailable);
+    final waiting = _refreshExactRating
+        ? rating == null && (_ratingRefreshing || !_ratingUnavailable)
+        : !_scoreFresh && _error == null;
     final theme = Theme.of(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         if (subject.airDate.isNotEmpty) ...[
           _metaLabel('放送开始'),
-          _metaValue(subject.airDate, colors, size: useWindowsPresentation ? 21 : 18),
+          _metaValue(subject.airDate, colors,
+              size: useWindowsPresentation ? 21 : (useIosPresentation ? 19 : 18)),
           const SizedBox(height: 9),
         ],
         if (score > 0) ...[
@@ -879,7 +902,8 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
             spacing: 6,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              _metaValue(score.toStringAsFixed(1), colors, size: useWindowsPresentation ? 36 : 27),
+              _metaValue(score.toStringAsFixed(1), colors,
+                  size: useWindowsPresentation ? 36 : (useIosPresentation ? 29 : 27)),
               _stars(score, colors),
             ],
           ),
@@ -890,7 +914,8 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
         const SizedBox(height: 9),
         _metaLabel('Bangumi Ranked'),
         if (rank > 0)
-          _metaValue('#$rank', colors, size: useWindowsPresentation ? 27 : 20)
+          _metaValue('#$rank', colors,
+              size: useWindowsPresentation ? 27 : (useIosPresentation ? 22 : 20))
         else if (waiting)
           const KShimmer(child: KSkeletonBlock(width: 55, height: 19))
         else
@@ -930,7 +955,8 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
   Widget _metaLabel(String text) => Text(
         text,
         style: Theme.of(context).textTheme.labelSmall?.copyWith(
-            fontSize: useWindowsPresentation ? 13 : 11, color: Theme.of(context).colorScheme.onSurfaceVariant),
+            fontSize: useWindowsPresentation ? 13 : (useIosPresentation ? 12 : 11),
+            color: Theme.of(context).colorScheme.onSurfaceVariant),
       );
 
   /// 头部信息的值（大号、强调色）
@@ -2093,7 +2119,8 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           if (d.summary.isNotEmpty) ...[
-            Text('简介', style: Theme.of(context).textTheme.labelSmall?.copyWith(fontSize: 10.5, letterSpacing: 1.2)),
+            Text('简介', style: Theme.of(context).textTheme.labelSmall?.copyWith(
+              fontSize: useIosPresentation ? 12 : 10.5, letterSpacing: 1.2)),
             const SizedBox(height: 8),
             // 【v2.1.12】长简介折叠：默认 6 行，超出给「加载更多」
             Text(
@@ -2102,7 +2129,8 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
               overflow: _summaryExpanded ? TextOverflow.visible : TextOverflow.ellipsis,
               style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                     height: 1.75,
-                    fontSize: useWindowsPresentation ? 16 : (useMobilePresentation ? 15 : null),
+                    fontSize: useWindowsPresentation || useIosPresentation
+                        ? 16 : (useMobilePresentation ? 15 : null),
                   ),
             ),
             if (d.summary.length > 90)
@@ -2124,7 +2152,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
               spacing: useMobilePresentation ? 5 : 8,
               runSpacing: useMobilePresentation ? 3 : 8,
               children: [
-                if (_refreshExactRating)
+                if (useMobilePresentation || useWindowsPresentation)
                   for (final tag in _coreTags(d))
                     ActionChip(
                       visualDensity: VisualDensity.compact,
