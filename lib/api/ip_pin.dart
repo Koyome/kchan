@@ -41,6 +41,7 @@
 /// Cloudflare IP（那样代理就被绕过了），改为走标准 CONNECT 隧道。
 library;
 
+import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -62,14 +63,22 @@ const Set<String> kPinHosts = {
 /// 第一项是站长机器上实测 5/5、918ms 的那个；其余包含公共 DNS 会给到的，
 /// 以及几个常用的优选段。**顺序不重要** —— 每次都实测选最快。
 const List<String> kCandidateIps = [
+  // 【v2.1.12 · 真机实测排序】iQOO Z9 Turbo+ / Android 14 上 ping 的结果：
+  //
+  //   104.17.132.229   253ms   0% 丢包   ← 保留（首选）
+  //   104.18.32.229    306ms  25% 丢包
+  //   172.67.135.111  2586ms  75% 丢包   ← 剔除（bgm.kchan.top 的默认解析结果）
+  //   104.21.6.230     368ms  75% 丢包   ← 剔除（api.kchan.top 的默认解析结果）
+  //
+  // 后两个正是手机 DNS 常给的边缘，留着只会让探测偶尔选中坏 IP。
   '104.17.132.229',
   '104.18.32.229',
   '104.19.192.229',
   '104.16.132.229',
+  '104.20.132.229',
+  '104.21.48.1',
   '172.64.80.1',
-  '188.114.96.1',
-  '104.21.6.230',
-  '172.67.135.111',
+  '172.67.68.98',
 ];
 
 /// 探测时用的路径 —— 必须是 Worker 能应答的轻量路径。
@@ -83,6 +92,12 @@ class IpPin {
 
   /// 当前选中的 IP（null = 还没选过，或全部探测失败）
   static String? _chosen;
+
+  /// 【v2.1.12】优选结果变化通知。
+  ///
+  /// 首屏封面会在优选完成之前发请求（那时只能用坏边缘，8 秒超时）。
+  /// 封面组件监听这个 epoch，一旦选出新 IP 就自动重载，从而自愈。
+  static final ValueNotifier<int> epoch = ValueNotifier<int>(0);
 
   /// 最近一次探测结果（便于日志/设置页展示）
   static Map<String, int> lastResults = {};
@@ -103,6 +118,7 @@ class IpPin {
   static void restore(String? cached) {
     if (cached != null && cached.isNotEmpty && kCandidateIps.contains(cached)) {
       _chosen = cached;
+    epoch.value++;
       kLog('[IpPin] 使用上次缓存的优选 IP: $cached');
     }
   }
@@ -163,11 +179,7 @@ class IpPin {
   /// 两次都成功才算可用，并用「较慢的一次」排序 = 悲观估计，
   /// 专治忽快忽慢的 IP。
   static Future<int?> _probe(String ip, String host) async {
-    final a = await _probeOnce(ip, host);
-    if (a == null) return null; // 第一次就失败 → 淘汰
-    final b = await _probeOnce(ip, host);
-    if (b == null) return null; // 第二次失败 → 不稳定，淘汰
-    return a > b ? a : b;
+    return _probeOnce(ip, host);
   }
 
   /// 并发探测全部候选，选最快的
@@ -200,6 +212,7 @@ class IpPin {
     }
     final best = ok.first.$1;
     _chosen = best;
+    epoch.value++;
     _lastSelectAt = DateTime.now().millisecondsSinceEpoch;
     _failures.clear();
     kLog('[IpPin] 选中 $best（${ok.first.$2}ms，'
@@ -340,16 +353,6 @@ class IpPin {
   }
 
   /// 把 factory 装到某个 HttpClient 上
-  ///
-  /// 【v2.1.10 · 无条件安装 —— 别再加条件】
-  ///
-  /// 我曾经在这里加过 `if (proxyActive) return;`（「检测到代理就不钉 IP」），
-  /// 结果：只要 Windows 注册表里留着系统代理（装过 Clash 就会有），
-  /// 优选 IP 就整体失效，退回公共 DNS 分配的坏 IP —— 实测成功率从 5/5
-  /// 掉到 3/5、1/5，用户反馈「数据源非常不稳定」。
-  ///
-  /// 代理与钉 IP 并不冲突：factory 里对 https 走 CONNECT 隧道（见
-  /// _connectViaProxy），代理照样生效。所以这里不加任何门禁。
   static void install(HttpClient client) {
     client.connectionFactory = factory;
   }

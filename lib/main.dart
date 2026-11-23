@@ -4,7 +4,8 @@ import 'dart:io' show Directory, File, FileMode, Platform;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart' show rootBundle;
+import 'package:flutter/services.dart'
+    show HapticFeedback, LogicalKeyboardKey, MethodChannel, StandardMessageCodec, rootBundle;
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:fvp/fvp.dart' as fvp;
 import 'package:path_provider/path_provider.dart';
@@ -14,8 +15,9 @@ import 'store/local_store.dart';
 import 'pages/detail_page.dart';
 import 'theme.dart';
 import 'api/diag_log.dart';
+import 'api/account/account_service.dart';
+import 'api/playback_probe.dart';
 import 'api/ip_pin.dart';
-import 'api/source_health.dart';
 import 'api/bangumi_api.dart';
 import 'api/child_process_manager.dart';
 import 'api/follow_updates.dart';
@@ -23,7 +25,9 @@ import 'api/js_gate.dart';
 import 'api/kazumi_rules.dart';
 import 'api/player_backend.dart' show initPlayerBackend;
 import 'api/play_resolver.dart' as resolver;
+import 'api/remote/remote_config.dart';
 import 'api/rule_update.dart';
+import 'api/super_resolution.dart';
 import 'api/system_proxy.dart';
 import 'api/window_ctl.dart' as windowCtl;
 import 'api/video_sources.dart';
@@ -32,7 +36,9 @@ import 'pages/popular_page.dart';
 import 'pages/search_page.dart';
 import 'pages/library_page.dart';
 import 'pages/history_page.dart';
+import 'pages/me_page.dart';
 import 'pages/settings_page.dart';
+import 'widgets/solar_icon.dart';
 
 
 /// 【诊断】同步落盘的**启动阶段追踪**（异步 IOSink 在原生崩溃时会丢数据，
@@ -60,6 +66,13 @@ void _cleanupLegacyDiag() {
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+
+
+  if (!kIsWeb && Platform.isWindows) {
+    PaintingBinding.instance.imageCache
+      ..maximumSize = 160
+      ..maximumSizeBytes = 48 * 1024 * 1024;
+  }
   _cleanupLegacyDiag();
 
   // ---------------------------------------------------------------------------
@@ -105,10 +118,42 @@ Future<void> main() async {
   // 本地存储：规则/设置/历史都依赖它。失败也放行（不闪退）。
   _syncDiag('step: store');
   try {
-    await Store.init();
+    final e2eData = Platform.environment['KCHAN_E2E_DATA_DIR'];
+    await Store.init(directory: e2eData == null ? null : Directory(e2eData));
     _syncDiag('step: store done');
   } catch (e) {
     debugPrint('Store.init failed: $e');
+  }
+
+  // 账号（仅手机）：只读本地 token，不发请求，所以不阻塞首帧；
+  // 真正的 /me 校验在 init() 里异步做，失败也只会回到「未登录」，不会弹窗。
+  if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
+    unawaited(Account.instance.init());
+  }
+  LicenseRegistry.addLicense(() async* {
+    yield LicenseEntryWithLineBreaks(['K酱'], await rootBundle.loadString('LICENSE'));
+  });
+  if (SuperResolution.supported) {
+    LicenseRegistry.addLicense(() async* {
+      final shader = await rootBundle.loadString(
+        'assets/shaders/Anime4K_Clamp_Highlights.glsl',
+      );
+      final notice = shader.split('//!DESC').first;
+      yield LicenseEntryWithLineBreaks(
+        ['Anime4K'],
+        notice.replaceAll(RegExp(r'^// ?', multiLine: true), '').trim(),
+      );
+    });
+  }
+  if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
+    LicenseRegistry.addLicense(() async* {
+      yield LicenseEntryWithLineBreaks(
+        ['Solar Icon Set'],
+        await rootBundle.loadString(Platform.isAndroid
+            ? 'assets/android/solar/LICENSE.txt'
+            : 'assets/ios/solar/LICENSE.txt'),
+      );
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -127,6 +172,10 @@ Future<void> main() async {
   } catch (e) {
     debugPrint('installProxyOverrides failed: $e');
   }
+  if (!kIsWeb && Platform.isWindows &&
+      Platform.environment['KCHAN_E2E_DATA_DIR'] == null) {
+    unawaited(Account.instance.init());
+  }
 
   // ---------------------------------------------------------------------------
   // 【优选 IP 预热】
@@ -137,8 +186,15 @@ Future<void> main() async {
   // ⚠ 不要在这里加「探 86 个播放源」之类的重活 —— 实测会抢带宽，
   //   把数据源请求拖成不稳定。
   // ---------------------------------------------------------------------------
+  // 【v2.1.12】两端都预热：手机端尤其需要（系统 DNS 给的是高丢包边缘）。
   if (!kIsWeb) {
-    unawaited(IpPin.select().catchError((Object e) {
+    // 【v2.1.12】先用上次的优选结果（首屏立刻可用），再后台重探并在选出后落盘。
+    // 真机实测：没有这步时，首屏封面会在优选完成前用坏边缘发请求 → 8 秒超时。
+    IpPin.restore(Store.settings.ipPinCache);
+    unawaited(IpPin.select().then((ip) {
+      if (ip != null) unawaited(Store.settings.setIpPinCache(ip));
+      return ip;
+    }).catchError((Object e) {
       debugPrint('[IpPin] 预热失败: $e');
       return null;
     }));
@@ -188,6 +244,8 @@ Future<void> main() async {
   runApp(KChanApp(e2eSubject: e2eSubject, e2ePage: e2ePage));
   _syncDiag('after runApp');
 
+
+
   // ─────────────────────────────────────────────────────────────────────────
   // 首帧后再做「不阻塞可见性」的重活，并让它们**串行排队**避免互相抢 CPU。
   // 顺序按「用到的时间早晚」排：规则（设置页/详情页立刻要用）→ 播放器后端
@@ -231,6 +289,27 @@ Future<void> _warmUpAfterFirstFrame() async {
   // 等第一帧真的画出来（而不是等一个固定延时）
   await WidgetsBinding.instance.endOfFrame;
   _syncDiag('first frame rendered');
+
+  // ⓪ 远程配置（主题 + 补丁）。
+  //
+  // 顺序很重要：**先读本地 last-good**（纯磁盘、毫秒级、离线也能生效），
+  // 再在后台联网检查是否有更新。这样：
+  //   · 冷启动不依赖网络，主题该生效就生效；
+  //   · 网络失败 / 配置损坏都不会影响任何现有功能（内部全部兜底）。
+  try {
+    await RemoteConfig.instance.loadCached();
+    unawaited(RemoteConfig.instance.check());
+  } catch (e) {
+    kLog('[启动] 远程配置初始化失败（忽略）: $e');
+  }
+
+  // ⓪ 播放监测日志（排查广告来源用；写应用外部私有目录，adb 可取）
+  try {
+    await PlaybackProbe.init();
+    kLog('[启动] 播放监测日志: ${PlaybackProbe.path}');
+  } catch (e) {
+    kLog('[启动] 播放监测日志初始化失败（忽略）: $e');
+  }
 
   // ① 规则库：65KB JSON 读取 + 解析。设置页/详情页/首页都要用。
   try {
@@ -331,9 +410,11 @@ Future<void> _warmUpAfterFirstFrame() async {
   //  - 实测 lowLatency=1 会把 ffmpeg analyzeduration 压到 0.1s，
   //    对 AES-128 加密的 HLS 流 initialize() 直接挂死（永远不出首帧）。
   try {
-    fvp.registerWith(options: {
-      'platforms': ['windows', 'android', 'linux', 'macos'],
-    });
+    if (!Platform.isIOS) {
+      fvp.registerWith(options: {
+        'platforms': ['windows', 'android', 'linux', 'macos'],
+      });
+    }
   } catch (e, st) {
     debugPrint('fvp.registerWith failed: $e\n$st');
   }
@@ -379,7 +460,8 @@ class KChanApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
-      animation: Store.settings,
+      // 【v2.2.0】同时监听设置与远程配置：主题换肤要即时重建 MaterialApp
+      animation: Listenable.merge([Store.settings, RemoteConfig.instance]),
       builder: (context, _) {
         final mode = Store.settings.themeMode;
         final target = _e2ePage();
@@ -413,10 +495,16 @@ class RootShell extends StatefulWidget {
   State<RootShell> createState() => _RootShellState();
 }
 
-class _RootShellState extends State<RootShell> {
+class _RootShellState extends State<RootShell> with SingleTickerProviderStateMixin {
   int _index = 0;
+  final _searchFocus = FocusNode(debugLabel: 'Windows search');
+  late final AnimationController _tabAnimation = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 180),
+    value: 1,
+  );
 
-  /// Android 常驻离屏 WebView：给 JS 反爬闸门（如 aafun 的 _guard）
+  /// 移动端常驻离屏 WebView：给 JS 反爬闸门（如 aafun 的 _guard）
   /// 做「渲染取页 + cookie 收割」。Windows 不需要（走无头 Edge CDP）。
   wv.WebViewController? _gateCtrl;
   void Function()? _gateOnFinished;
@@ -424,16 +512,18 @@ class _RootShellState extends State<RootShell> {
   @override
   void initState() {
     super.initState();
-    if (!kIsWeb && Platform.isAndroid) {
+    if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
       _gateCtrl = wv.WebViewController()
-        ..setJavaScriptMode(wv.JavaScriptMode.unrestricted)
-        ..setUserAgent(
+        ..setJavaScriptMode(wv.JavaScriptMode.unrestricted);
+      if (Platform.isAndroid) {
+        unawaited(_gateCtrl!.setUserAgent(
           'Mozilla/5.0 (Linux; Android 13; Pixel 6) AppleWebKit/537.36 '
           '(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
-        )
-        ..setNavigationDelegate(wv.NavigationDelegate(
-          onPageFinished: (_) => _gateOnFinished?.call(),
         ));
+      }
+      unawaited(_gateCtrl!.setNavigationDelegate(wv.NavigationDelegate(
+        onPageFinished: (_) => _gateOnFinished?.call(),
+      )));
       AndroidGateWebView.instance.attach(
         loadUrl: (url) => _gateCtrl!.loadRequest(Uri.parse(url)),
         evalJs: (js) async {
@@ -445,6 +535,13 @@ class _RootShellState extends State<RootShell> {
     }
   }
 
+  @override
+  void dispose() {
+    _tabAnimation.dispose();
+    _searchFocus.dispose();
+    super.dispose();
+  }
+
   static const _destinations = [
     (Icons.star_outline_rounded, Icons.star_rounded, '推荐'),
     (Icons.calendar_month_outlined, Icons.calendar_month, '放送'),
@@ -454,34 +551,87 @@ class _RootShellState extends State<RootShell> {
     (Icons.settings_outlined, Icons.settings, '设置'),
   ];
 
+  static const _androidDestinations = [
+    (Icons.star_outline_rounded, Icons.star_rounded, '推荐'),
+    (Icons.calendar_month_outlined, Icons.calendar_month, '放送'),
+    (Icons.search_outlined, Icons.search, '搜索'),
+    (Icons.person_outline_rounded, Icons.person_rounded, '我的'),
+  ];
+
+  static const _solarTabs = ['star-angle', 'calendar', 'magnifer', 'user-circle'];
+
   @override
   Widget build(BuildContext context) {
-    final pages = [
-      const PopularPage(),
-      const HomePage(),
-      const SearchPage(),
-      const LibraryPage(),
-      const HistoryPage(),
-      const SettingsPage(),
-    ];
+    if (useWindowsPresentation) return _windowsShell(context);
+    final ios = !kIsWeb && Platform.isIOS;
+    final android = useAndroidPresentation;
+    final pages = android
+        ? const [PopularPage(), HomePage(), SearchPage(), MePage()]
+        : ios
+        ? const [
+            PopularPage(),
+            HomePage(),
+            SearchPage(),
+            MePage(),
+            SettingsPage(),
+          ]
+        : const [
+            PopularPage(),
+            HomePage(),
+            SearchPage(),
+            LibraryPage(),
+            HistoryPage(),
+            SettingsPage(),
+          ];
+    final destinations = android ? _androidDestinations : _destinations;
+    final index = _index < pages.length ? _index : 0;
+    if (ios) {
+      final bottom = MediaQuery.viewPaddingOf(context).bottom;
+      final showTabs = MediaQuery.viewInsetsOf(context).bottom == 0;
+      return Scaffold(
+        body: Stack(
+          children: [
+            Padding(
+              padding: EdgeInsets.only(bottom: showTabs ? 72 : 0),
+              child: IndexedStack(index: index, children: pages),
+            ),
+            _mountedGate(),
+            if (showTabs)
+              Positioned(
+                left: 16,
+                right: 16,
+                bottom: bottom + 6,
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 500),
+                    child: _IosTabs(
+                      index: index,
+                      onSelect: (i) => setState(() => _index = i),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      );
+    }
     return Scaffold(
       body: Stack(
         children: [
-          IndexedStack(index: _index, children: pages),
+          IndexedStack(
+            index: index,
+            children: android
+                ? [
+                    for (var i = 0; i < pages.length; i++)
+                      TickerMode(
+                        enabled: i == index,
+                        child: FadeTransition(opacity: _tabAnimation, child: pages[i]),
+                      ),
+                  ]
+                : pages,
+          ),
           // 0 尺寸但必须真实挂载：平台 view 只有进树才活着
-          if (_gateCtrl != null)
-            Positioned(
-              left: 0,
-              top: 0,
-              child: SizedBox(
-                width: 1,
-                height: 1,
-                child: Opacity(
-                  opacity: 0.001,
-                  child: wv.WebViewWidget(controller: _gateCtrl!),
-                ),
-              ),
-            ),
+          _mountedGate(),
         ],
       ),
       bottomNavigationBar: Container(
@@ -489,18 +639,179 @@ class _RootShellState extends State<RootShell> {
           border: Border(top: BorderSide(color: Theme.of(context).colorScheme.outlineVariant, width: .8)),
         ),
         child: NavigationBar(
-          selectedIndex: _index,
-          onDestinationSelected: (i) => setState(() => _index = i),
+          selectedIndex: index,
+          onDestinationSelected: (i) {
+            if (i == index) return;
+            if (android) {
+              FocusManager.instance.primaryFocus?.unfocus();
+              unawaited(HapticFeedback.selectionClick());
+              if (MediaQuery.disableAnimationsOf(context)) {
+                _tabAnimation.value = 1;
+              } else {
+                _tabAnimation.forward(from: .55);
+              }
+            }
+            setState(() => _index = i);
+          },
           destinations: [
-            for (final d in _destinations)
+            for (var i = 0; i < destinations.length; i++)
               NavigationDestination(
-                icon: Icon(d.$1, size: 21),
-                selectedIcon: Icon(d.$2, size: 21, color: K.accent),
-                label: d.$3,
+                icon: android
+                    ? SolarIcon(_solarTabs[i], fallback: destinations[i].$1)
+                    : Icon(destinations[i].$1, size: 21),
+                selectedIcon: android
+                    ? SolarIcon('selected-${_solarTabs[i]}', fallback: destinations[i].$2,
+                        color: Theme.of(context).colorScheme.primary)
+                    : Icon(destinations[i].$2, size: 21, color: K.accent),
+                label: destinations[i].$3,
               ),
           ],
         ),
       ),
     );
   }
+
+  Widget _windowsShell(BuildContext context) {
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.keyK, control: true): () {
+          setState(() => _index = 2);
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && _index == 2) _searchFocus.requestFocus();
+          });
+        },
+      },
+      child: Focus(
+        autofocus: true,
+        child: Scaffold(
+          body: Row(
+            children: [
+              NavigationRail(
+                minWidth: 64,
+                scrollable: true,
+                labelType: NavigationRailLabelType.selected,
+                selectedLabelTextStyle: Theme.of(context).textTheme.labelMedium?.copyWith(
+                  fontSize: 13, fontWeight: FontWeight.w600,
+                ),
+                selectedIndex: _index,
+                onDestinationSelected: (index) {
+                  if (index == _index) return;
+                  FocusManager.instance.primaryFocus?.unfocus();
+                  setState(() => _index = index);
+                },
+                destinations: [
+                  for (final (icon, selectedIcon, label) in _androidDestinations)
+                    NavigationRailDestination(
+                      padding: EdgeInsets.zero,
+                      icon: Icon(icon),
+                      selectedIcon: Icon(selectedIcon),
+                      label: Text(label),
+                    ),
+                ],
+              ),
+              const VerticalDivider(width: 1),
+              Expanded(
+                child: IndexedStack(
+                  index: _index,
+                  children: [
+                    for (final (index, page) in <Widget>[
+                      const PopularPage(),
+                      const HomePage(),
+                      SearchPage(focusNode: _searchFocus),
+                      const MePage(),
+                    ].indexed)
+                      ExcludeFocus(
+                        excluding: index != _index,
+                        child: TickerMode(enabled: index == _index, child: page),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _mountedGate() {
+    final controller = _gateCtrl;
+    if (controller == null) return const SizedBox.shrink();
+    return Positioned(
+      left: 0,
+      top: 0,
+      child: SizedBox(
+        width: 1,
+        height: 1,
+        child: Opacity(
+          opacity: 0.001,
+          child: wv.WebViewWidget(controller: controller),
+        ),
+      ),
+    );
+  }
+}
+
+class _IosTabs extends StatefulWidget {
+  const _IosTabs({required this.index, required this.onSelect});
+
+  final int index;
+  final ValueChanged<int> onSelect;
+
+  @override
+  State<_IosTabs> createState() => _IosTabsState();
+}
+
+class _IosTabsState extends State<_IosTabs> {
+  static const _viewType = 'me.koyome.kchan/ios_tabs';
+  MethodChannel? _channel;
+
+  Map<String, Object> get _appearance => {
+    'index': widget.index,
+    'dark': Theme.of(context).brightness == Brightness.dark,
+  };
+
+  void _update() {
+    final channel = _channel;
+    if (channel != null) unawaited(channel.invokeMethod<void>('update', _appearance));
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _update();
+  }
+
+  @override
+  void didUpdateWidget(covariant _IosTabs oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.index != oldWidget.index) _update();
+  }
+
+  @override
+  void dispose() {
+    _channel?.setMethodCallHandler(null);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+    width: double.infinity,
+    height: 60,
+    child: UiKitView(
+      viewType: _viewType,
+      creationParams: _appearance,
+      creationParamsCodec: const StandardMessageCodec(),
+      onPlatformViewCreated: (id) {
+        if (!mounted) return;
+        _channel = MethodChannel('$_viewType/$id')..setMethodCallHandler((call) async {
+          final index = call.arguments;
+          if (mounted && call.method == 'select' && index is int && index >= 0 && index < 5) {
+            widget.onSelect(index);
+          }
+        });
+        _update();
+      },
+    ),
+  );
 }

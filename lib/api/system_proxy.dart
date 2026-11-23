@@ -322,22 +322,39 @@ String kProxyFindProxy(Uri url) {
 /// 全局 HttpOverrides：让**所有** `HttpClient()`（含 package:http 的 IOClient）
 /// 自动带上代理规则。
 class KProxyHttpOverrides extends HttpOverrides {
+  KProxyHttpOverrides({this.usePreferredIp = true});
+
+  final bool usePreferredIp;
+
   @override
   HttpClient createHttpClient(SecurityContext? context) {
     final c = super.createHttpClient(context);
     c.findProxy = kProxyFindProxy;
-    // 【优选 IP】全 App 所有 HttpClient 的统一出口 —— 图片、弹幕、抓页都受益。
+    // 【v2.1.12 · 按真机实测恢复：两端都接管连接】
     //
-    // 历史教训（别再犯）：
-    //   ① 工厂里**必须**按 uri.scheme / uri.port 连接。写成「一律 443 + TLS」
-    //      会让所有 http:// 请求失败 —— 播放源抓页大量是 http，表现为
-    //      「解析不出来」。
-    //   ② install() 里**不要**再加「有代理就跳过」的门禁。用户的 Windows
-    //      系统代理若残留，会导致优选 IP 整体失效 → 数据源退回坏 IP → 不稳。
-    IpPin.install(c);
+    // 曾一度在移动端禁用（怀疑 connectionFactory 不可靠）。真机日志证明
+    // **判断反了**：这台手机上系统 DNS 给出的 Cloudflare 边缘
+    // （172.67.135.111 / 104.21.6.230）有 75% 丢包，每个请求 7.7 秒；
+    // 而优选 IP 104.17.132.229 是 0% 丢包、253ms。
+    //
+    // 也就是说：**接管连接是这台手机绕开坏边缘的唯一手段**，
+    // 桌面端同理（那边还有 hosts 脚本兜底）。
+    if (usePreferredIp) IpPin.install(c);
+    // （以下注释保留说明用途）
+    //
+    // 这里曾挂过「优选 IP」（IpPin.install），它接管全 App 的连接。
+    // 后果：只要系统代理开着，就会走自研的 CONNECT 分支，那里一出问题
+    // 就是数据源/封面/弹幕/解析**一起全断**。
+    //
+    // 而实测证明数据源稳定并不需要它（144/144 全通是在不启用优选 IP
+    // 的情况下测的）。所以主链路保持最朴素：只用 findProxy。
     return c;
   }
 }
+
+/// Alternate transport for metadata and images when a preferred IP stalls.
+HttpClient createProxyAwareDnsClient() =>
+    KProxyHttpOverrides(usePreferredIp: false).createHttpClient(null);
 
 /// 在 main() 里调用：读系统代理 + 安装全局 overrides。
 void installProxyOverrides() {

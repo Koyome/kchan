@@ -5,6 +5,7 @@
 /// | 平台    | 依赖                     | 是否可用 |
 /// |---------|--------------------------|----------|
 /// | Android | webview_flutter（系统 WebView） | ✅ |
+/// | iOS     | 原生 WKWebView                | ✅ |
 /// | Windows | WebView2（flutter_inappwebview） | 需验证 |
 /// | 其它    | —                        | ❌ 走兜底 |
 ///
@@ -19,15 +20,17 @@ import 'package:flutter/foundation.dart';
 
 import 'android_webview_resolver.dart';
 import 'edge_cdp_resolver.dart';
+import 'ios_webview_resolver.dart';
 import 'play_resolver.dart';
 export 'play_resolver.dart' show WebViewControllerFactory;
 
 /// 平台类型
-enum WebViewPlatform { android, windows, none }
+enum WebViewPlatform { android, ios, windows, none }
 
 WebViewPlatform detectWebViewPlatform() {
   if (kIsWeb) return WebViewPlatform.none;
   if (Platform.isAndroid) return WebViewPlatform.android;
+  if (Platform.isIOS) return WebViewPlatform.ios;
   if (Platform.isWindows) return WebViewPlatform.windows;
   return WebViewPlatform.none;
 }
@@ -42,6 +45,7 @@ WebViewPlatform detectWebViewPlatform() {
 /// 自动降级为「HTTP + 浏览器兜底」。
 WebViewResolver createWebViewResolver({
   WebViewControllerFactory? androidControllerFactory,
+  IosWebViewResolver? iosResolver,
 }) {
   switch (detectWebViewPlatform()) {
     case WebViewPlatform.android:
@@ -49,6 +53,9 @@ WebViewResolver createWebViewResolver({
         return UnsupportedWebViewResolver('Android WebView 控制器尚未初始化');
       }
       return AndroidWebViewResolver(controllerFactory: androidControllerFactory);
+    case WebViewPlatform.ios:
+      return iosResolver ??
+          const UnsupportedWebViewResolver('当前任务未启用 WKWebView');
     case WebViewPlatform.windows:
       return EdgeCdpResolver();
     case WebViewPlatform.none:

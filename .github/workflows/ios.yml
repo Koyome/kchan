@@ -1,0 +1,56 @@
+name: K酱 iOS IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios:
+    runs-on: macos-26
+    timeout-minutes: 35
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.47.7'
+          cache: true
+      - name: Build for iPhone and iPad without a provisioning profile
+        run: |
+          xcodebuild -version
+          pod --version
+          flutter pub get --enforce-lockfile
+          flutter build ios --release --no-codesign --no-pub
+      - name: Package and verify IPA
+        run: |
+          app=Payload/Runner.app
+          mkdir -p Payload
+          ditto build/ios/iphoneos/Runner.app "$app"
+          find "$app/Frameworks" -maxdepth 1 -type d -name '*.framework' -print0 |
+            while IFS= read -r -d '' framework; do
+              codesign --force --sign - --preserve-metadata=identifier,entitlements "$framework"
+            done
+          xcrun lipo -verify_arch arm64 "$app/Runner"
+          test ! -f "$app/embedded.mobileprovision"
+          version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")
+          ipa="Kchan-iOS-v${version}_no_sign.ipa"
+          zip -qry "$ipa" Payload
+          unzip -tq "$ipa"
+          shasum -a 256 "$ipa" | tee "$ipa.sha256"
+        shell: bash
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Kchan-iOS-unsigned
+          path: |
+            Kchan-iOS-*_no_sign.ipa
+            Kchan-iOS-*_no_sign.ipa.sha256
+          if-no-files-found: error
+          retention-days: 30

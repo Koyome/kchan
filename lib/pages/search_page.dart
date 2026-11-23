@@ -1,6 +1,9 @@
 /// 搜索页：Bangumi 条目搜索
 library;
 
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../api/bangumi_api.dart';
@@ -8,10 +11,14 @@ import '../models.dart';
 import '../store/local_store.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import '../widgets/loading.dart';
 import 'detail_page.dart';
 
 class SearchPage extends StatefulWidget {
-  const SearchPage({super.key});
+  const SearchPage({super.key, this.initialTag, this.api, this.focusNode});
+  final String? initialTag;
+  final BangumiApi? api;
+  final FocusNode? focusNode;
   @override
   State<SearchPage> createState() => _SearchPageState();
 }
@@ -29,17 +36,64 @@ class _SearchPageState extends State<SearchPage> {
   String _sort = 'match';
   String _keyword = '';
   bool _searched = false;
+  int _request = 0;
+  static final _tagPrefix = RegExp(r'^tag\s*[:：]\s*', caseSensitive: false);
+  bool get _android => !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+  bool get _tagSearch => _android || useWindowsPresentation;
 
   static const _sorts = [('match', '匹配'), ('heat', '热度'), ('rank', '排名'), ('score', '评分')];
 
   @override
   void initState() {
     super.initState();
+    if (_tagSearch) {
+      _ctl.addListener(_onInputChanged);
+      final tag = widget.initialTag;
+      if (tag != null) {
+        _ctl.text = 'tag：$tag';
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) unawaited(_search());
+        });
+      }
+    }
     _scroll.addListener(() {
       if (_scroll.position.pixels > _scroll.position.maxScrollExtent - 600 && !_loadingMore && _hasMore) {
         _more();
       }
     });
+  }
+
+  void _onInputChanged() {
+    final text = _ctl.text.trim();
+    if (_searched && text == _keyword) return;
+    setState(() {
+      if (text.isNotEmpty) return;
+      _request++;
+      _searched = false;
+      _keyword = '';
+      _items = [];
+      _offset = 0;
+      _hasMore = false;
+      _loading = false;
+      _loadingMore = false;
+      _error = null;
+    });
+  }
+
+  Future<({int total, List<Subject> items})> _fetch(
+      String query, String sort, int offset) {
+    final prefix = _tagSearch ? _tagPrefix.matchAsPrefix(query) : null;
+    final tag = prefix == null ? null : query.substring(prefix.end).trim();
+    if (tag != null && tag.isEmpty) {
+      return Future.error(ApiException('请输入标签名'));
+    }
+    return (widget.api ?? BangumiApiHolder.api).searchSubjects(
+      tag == null ? query : '',
+      tags: tag == null ? const [] : [tag],
+      sort: tag != null && sort == 'match' ? 'heat' : sort,
+      offset: offset,
+      limit: 24,
+    );
   }
 
   @override
@@ -49,25 +103,35 @@ class _SearchPageState extends State<SearchPage> {
     super.dispose();
   }
 
-  Future<void> _search({bool reset = true}) async {
-    final kw = _ctl.text.trim();
+  Future<void> _search() async {
+    var kw = _ctl.text.trim();
     if (kw.isEmpty) return;
+    final prefix = _tagSearch ? _tagPrefix.matchAsPrefix(kw) : null;
+    if (prefix != null && kw.length > prefix.end) {
+      kw = 'tag：${kw.substring(prefix.end).trim()}';
+      _ctl.value = TextEditingValue(
+        text: kw,
+        selection: TextSelection.collapsed(offset: kw.length),
+      );
+    }
+    final request = ++_request;
     FocusScope.of(context).unfocus();
     setState(() {
       _loading = true;
       _error = null;
       _keyword = kw;
       _searched = true;
-      if (reset) {
-        _items = [];
-        _offset = 0;
-        _hasMore = true;
-      }
+      _loadingMore = false;
+      _items = [];
+      _offset = 0;
+      _hasMore = true;
     });
-    Store.settings.addSearchHistory(kw);
+    if (prefix == null || _tagPrefix.firstMatch(kw)!.end < kw.length) {
+      unawaited(Store.settings.addSearchHistory(kw));
+    }
     try {
-      final r = await BangumiApiHolder.api.searchSubjects(kw, sort: _sort, offset: 0, limit: 24);
-      if (!mounted) return;
+      final r = await _fetch(kw, _sort, 0);
+      if (!mounted || (_tagSearch && request != _request)) return;
       setState(() {
         _items = r.items;
         _offset = r.items.length;
@@ -75,7 +139,7 @@ class _SearchPageState extends State<SearchPage> {
         _loading = false;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || (_tagSearch && request != _request)) return;
       setState(() {
         _error = e.toString().replaceFirst('ApiException: ', '');
         _loading = false;
@@ -84,19 +148,25 @@ class _SearchPageState extends State<SearchPage> {
   }
 
   Future<void> _more() async {
-    if (_loadingMore || !_hasMore || _keyword.isEmpty) return;
+    if (_loadingMore || !_hasMore || _keyword.isEmpty ||
+        (_tagSearch && _loading)) {
+      return;
+    }
+    final request = _request;
     setState(() => _loadingMore = true);
     try {
-      final r = await BangumiApiHolder.api.searchSubjects(_keyword, sort: _sort, offset: _offset, limit: 24);
-      if (!mounted) return;
+      final r = await _fetch(_keyword, _sort, _offset);
+      if (!mounted || (_tagSearch && request != _request)) return;
       setState(() {
         _items = [..._items, ...r.items];
         _offset += r.items.length;
-        _hasMore = r.items.isNotEmpty;
+        _hasMore = r.items.isNotEmpty && (!_tagSearch || _offset < r.total);
         _loadingMore = false;
       });
     } catch (_) {
-      if (mounted) setState(() => _loadingMore = false);
+      if (mounted && (!_tagSearch || request == _request)) {
+        setState(() => _loadingMore = false);
+      }
     }
   }
 
@@ -105,7 +175,7 @@ class _SearchPageState extends State<SearchPage> {
     final cs = Theme.of(context).colorScheme;
     return Scaffold(
       appBar: AppBar(
-        titleSpacing: 16,
+        titleSpacing: widget.initialTag == null ? 16 : null,
         title: const Text('搜索'),
         bottom: PreferredSize(
           preferredSize: const Size.fromHeight(104),
@@ -115,19 +185,28 @@ class _SearchPageState extends State<SearchPage> {
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
                 child: TextField(
                   controller: _ctl,
+                  focusNode: widget.focusNode,
                   textInputAction: TextInputAction.search,
                   onSubmitted: (_) => _search(),
                   decoration: InputDecoration(
-                    hintText: '番剧名 / 关键词',
+                    hintText: useWindowsPresentation
+                        ? '番剧名或 tag：标签（Ctrl+K）'
+                        : (_android ? '番剧名或tag：' : '番剧名 / 关键词'),
                     prefixIcon: const Icon(Icons.search, size: 19),
                     suffixIcon: _ctl.text.isEmpty
                         ? null
                         : IconButton(
                             icon: const Icon(Icons.close, size: 17),
-                            onPressed: () => setState(() => _ctl.clear()),
+                            onPressed: () {
+                              if (_tagSearch) {
+                                _ctl.clear();
+                              } else {
+                                setState(() => _ctl.clear());
+                              }
+                            },
                           ),
                   ),
-                  onChanged: (_) => setState(() {}),
+                  onChanged: _tagSearch ? null : (_) => setState(() {}),
                 ),
               ),
               SizedBox(
@@ -140,12 +219,13 @@ class _SearchPageState extends State<SearchPage> {
                   itemBuilder: (_, i) {
                     final s = _sorts[i];
                     final active = _sort == s.$1;
-                    return GestureDetector(
+                    return InkWell(
+                      borderRadius: BorderRadius.circular(K.radiusSm),
                       onTap: () {
                         setState(() => _sort = s.$1);
                         if (_searched) _search();
                       },
-                      child: Container(
+                      child: Ink(
                         padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
                         decoration: BoxDecoration(
                           color: active ? K.accent.withValues(alpha: .1) : Colors.transparent,
@@ -163,11 +243,11 @@ class _SearchPageState extends State<SearchPage> {
           ),
         ),
       ),
-      body: _buildBody(cs),
+      body: _buildBody(),
     );
   }
 
-  Widget _buildBody(ColorScheme cs) {
+  Widget _buildBody() {
     if (!_searched) {
       return AnimatedBuilder(
         animation: Store.settings,
@@ -208,14 +288,16 @@ class _SearchPageState extends State<SearchPage> {
         },
       );
     }
-    if (_loading) return const Center(child: CircularProgressIndicator(strokeWidth: 2));
+    if (_loading && !_android) {
+      return const Center(child: KLoadingMark(strokeWidth: 2));
+    }
     if (_error != null) {
       return ListView(
         physics: const AlwaysScrollableScrollPhysics(),
         children: [const SizedBox(height: 80), ErrorBar(message: _error!, onRetry: () => _search())],
       );
     }
-    if (_items.isEmpty) return const EmptyHint(icon: Icons.sentiment_dissatisfied_outlined, title: '没有找到相关番剧', sub: '换个关键词试试');
+    if (!_loading && _items.isEmpty) return const EmptyHint(icon: Icons.sentiment_dissatisfied_outlined, title: '没有找到相关番剧', sub: '换个关键词试试');
 
     return LayoutBuilder(
       builder: (context, c) {
@@ -230,28 +312,31 @@ class _SearchPageState extends State<SearchPage> {
         // 而不是 childAspectRatio —— 否则用户把系统字号调大后标题会被裁。
         const gap = 12.0;
         final avail = c.maxWidth - 32;
-        var cross = (avail / 150).round();
+        var cross = (avail / (useWindowsPresentation ? SubjectCard.windowsTargetWidth : 150)).round();
         if (cross < 2) cross = 2;
-        if (cross > 8) cross = 8;
+        final maxColumns = useWindowsPresentation ? 16 : 8;
+        if (cross > maxColumns) cross = maxColumns;
         final cellW = (avail - gap * (cross - 1)) / cross;
         final cellH = SubjectCard.gridHeightFor(context, cellW);
 
-        return GridView.builder(
+        final grid = GridView.builder(
           controller: _scroll,
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+          physics: _loading ? const NeverScrollableScrollPhysics() : null,
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: cross,
             mainAxisSpacing: 14,
             crossAxisSpacing: gap,
             mainAxisExtent: cellH,
           ),
-          itemCount: _items.length + (_loadingMore ? cross : 0),
+          itemCount: _loading ? cross * 3 : _items.length + (_loadingMore ? cross : 0),
           itemBuilder: (_, i) {
-            if (i >= _items.length) {
+            if (_loading || i >= _items.length) {
+              if (_android) return KPosterSkeleton(width: cellW, hasMetadata: true);
               return const Center(
                   child: SizedBox(
                       width: 18, height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 1.8)));
+                      child: KLoadingMark(strokeWidth: 1.8)));
             }
             final s = _items[i];
             return SubjectCard(
@@ -263,6 +348,9 @@ class _SearchPageState extends State<SearchPage> {
             );
           },
         );
+        return _loading
+            ? Semantics(label: '正在搜索', child: ExcludeSemantics(child: grid))
+            : grid;
       },
     );
   }

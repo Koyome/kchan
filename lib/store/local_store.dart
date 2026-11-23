@@ -171,15 +171,32 @@ class SettingsStore extends ChangeNotifier {
   /// 明显不适合当 API 基址。用设置页填／清空仍可自行改。
   ///
   /// 多条用换行分隔（`_apply()` 支持换行 / `|` / `,` / `;`）。
-  static const _kDefaultCustomBase =
-      'https://bgm.kchan.top\nhttps://api.kchan.top';
+  /// 【v2.1.12】只留一条：`api.kchan.top` 实测中位 3810ms（同一 Worker
+  /// 的另一个入口，路由更差），留着会拖慢整轮竞速。
+  static const _kDefaultCustomBase = 'https://bgm.kchan.top';
+
+  static const _kIpPinCache = 'ip_pin_cache';
 
   static const _kImageProxyMode = 'img_proxy_mode';
   static const _kImageProxyPrefix = 'img_proxy_prefix';
   static const _kThemeMode = 'theme_mode'; // 0 系统 1 浅色 2 深色
+
+  /// 界面主题选择：
+  ///   'auto'    = 自动（远程节日主题在生效期内自动启用，默认）
+  ///   'default' = 强制原主题（纸墨朱红）
+  ///   <themeId> = 指定某个远程主题（如 'test-teal-20261104'）
+  static const _kThemeChoice = 'theme_choice';
+
+  /// 广告过滤开关（默认开）
+  static const _kAdFilter = 'ad_filter';
   static const _kSearchHistory = 'search_history';
   static const _kAutoNext = 'auto_next';
   static const _kPlaybackSpeed = 'playback_speed'; // v1.8.0 倍速记忆
+  static const _kSuperResolution = 'super_resolution'; // v2.2.0 超分档位（0关/1效率/2质量）
+  static const _kWindowsSuperResolution = 'super_resolution_windows';
+  static const _kSuperResolutionAutoDowngrade = 'super_resolution_auto_downgrade';
+  static const _kSplashOverride = 'splash_override'; // v2.2.0 开屏公告本地自定义（JSON）
+  static const _kSplashSeenId = 'splash_seen_id'; // v2.2.0 已读过的开屏公告 id
   static const _kShortcutTipShown = 'shortcut_tip_shown'; // v1.9.2 快捷键提示只显示一次
   static const _kSourceGroups = 'source_groups'; // v1.9.3 线路大类偏好
   static const _kSourceOverrides = 'source_overrides'; // v1.9.3 单源开关覆盖
@@ -196,6 +213,12 @@ class SettingsStore extends ChangeNotifier {
   // v2.1.0：规则库自动更新
   static const _kRulesAutoUpdate = 'rules_auto_update';
   static const _kRulesLastCheckMs = 'rules_last_check_ms';
+
+  /// 【v2.1.12】启动公告：上次点「我知道了」的时间（14 天内不再显示）
+  static const _kAnnouncementAtMs = 'announcement_closed_at_ms';
+
+  /// 上次「自动检查更新」的时间（每天最多一次）
+  static const _kUpdatePromptAtMs = 'update_prompt_at_ms';
   static const _kFollowAutoScan = 'follow_auto_scan';
 
   late SharedPreferences _sp;
@@ -207,12 +230,39 @@ class SettingsStore extends ChangeNotifier {
   // 默认就给反代（不是空串）。SharedPreferences 读不到时也能带着默认值跑，
   // 否则「prefs 不可用」的机器会退化成 0 条反代 —— 正是本次 bug 的形态。
   String customBase = _kDefaultCustomBase;
+
+  /// 上次优选出的 Cloudflare 边缘 IP（用于启动即用，避免首屏重探）
+  String ipPinCache = '';
   int imageProxyMode = 0;
   String imageProxyPrefix = '';
   int themeMode = 0;
+
+  /// 界面主题选择（见 [_kThemeChoice]）
+  ///
+  /// 安卓默认配色。其他平台保持自动，远程节日主题在生效期内自动套用。
+  /// 用户如果想换回原主题，可在「设置 → 外观 → 界面主题」里切到「原主题」，
+  /// 选择会持久化，之后推送的新主题也不会覆盖他的选择。
+  String themeChoice = Platform.isAndroid ? 'default' : 'auto';
+
+  /// 广告过滤：从播放列表里物理剔除广告分片（默认开）
+  bool adFilterEnabled = true;
+
   bool autoNext = true;
   /// v1.8.0：倍速记忆（默认 1.0）
   double playbackSpeed = 1.0;
+
+  /// 实时超分档位：0=关闭，1=效率档，2=质量档，3=Windows 轻量档。
+  int superResolutionMode = 0;
+  bool superResolutionAutoDowngrade = true;
+
+  /// 【v2.2.0】开屏公告的本地自定义内容（JSON 文本）。
+  ///
+  /// 空 = 用内置默认公告。非空 = 用这里的内容（可来自「设置 → 公告」里的编辑，
+  /// 也可来自远程下发的 splash 字段），这样**不用重装 APK** 就能改公告。
+  String splashOverrideJson = '';
+
+  /// 【v2.2.0】已读过的开屏公告 id（换了 id 就再弹一次，即使还没到 14 天）
+  String splashSeenId = '';
   List<String> searchHistory = [];
 
   /// 弹幕（弹弹play开放平台）：默认开启；凭证由用户自填
@@ -272,11 +322,24 @@ class SettingsStore extends ChangeNotifier {
           ? _kDefaultCustomBase
           : savedCustomBase;
       apiBases = _sp.getStringList(_kApiBases) ?? List.of(BangumiApi.presetBases);
+      ipPinCache = _sp.getString(_kIpPinCache) ?? '';
       imageProxyMode = _sp.getInt(_kImageProxyMode) ?? 0;
       imageProxyPrefix = _sp.getString(_kImageProxyPrefix) ?? '';
       themeMode = _sp.getInt(_kThemeMode) ?? 0;
+    themeChoice = _sp.getString(_kThemeChoice) ??
+        (Platform.isAndroid ? 'default' : 'auto');
+    adFilterEnabled = _sp.getBool(_kAdFilter) ?? true;
       autoNext = _sp.getBool(_kAutoNext) ?? true;
       playbackSpeed = _sp.getDouble(_kPlaybackSpeed) ?? 1.0;
+      final legacySuperResolution = _sp.getInt(_kSuperResolution) ?? 0;
+      superResolutionMode = Platform.isWindows
+          ? _sp.getInt(_kWindowsSuperResolution) ??
+              (legacySuperResolution == 2 ? 3 : legacySuperResolution)
+          : legacySuperResolution;
+      superResolutionAutoDowngrade =
+          _sp.getBool(_kSuperResolutionAutoDowngrade) ?? true;
+      splashOverrideJson = _sp.getString(_kSplashOverride) ?? '';
+      splashSeenId = _sp.getString(_kSplashSeenId) ?? '';
       shortcutTipShown = _sp.getBool(_kShortcutTipShown) ?? false;
       // 线路大类偏好 / 单源覆盖（解析失败时保持默认）
       try {
@@ -310,6 +373,8 @@ class SettingsStore extends ChangeNotifier {
       proxyManualUrl = _sp.getString(_kProxyManualUrl) ?? '';
       rulesAutoUpdate = _sp.getBool(_kRulesAutoUpdate) ?? true;
       rulesLastCheckMs = _sp.getInt(_kRulesLastCheckMs) ?? 0;
+    announcementClosedAtMs = _sp.getInt(_kAnnouncementAtMs) ?? 0;
+    updatePromptAtMs = _sp.getInt(_kUpdatePromptAtMs) ?? 0;
       followAutoScan = _sp.getBool(_kFollowAutoScan) ?? true;
     }
     _apply();
@@ -393,6 +458,48 @@ class SettingsStore extends ChangeNotifier {
       sourceOverrides = const {};
       unawaited(_w(() => _sp.remove(_kSourceOverrides)));
     }
+    // 【v2.2.2】新接入 anime7 / akianime：老用户的开关快照里没有这两条，
+    // 一次性打开（只做一次，之后用户自己关掉不会被覆盖）。
+    if (_sp.getBool('sources_v222_seeded') != true) {
+      for (final name in const ['anime7', 'akianime']) {
+        if (overrides[name] != true) {
+          overrides = {...overrides, name: true};
+        }
+      }
+      sourceOverrides = overrides;
+      unawaited(_w(() => _sp.setString(
+          _kSourceOverrides, jsonEncode(overrides))));
+      unawaited(_w(() => _sp.setBool('sources_v222_seeded', true)));
+      debugPrint('[设置] 已启用新线路 anime7 / akianime');
+    }
+
+    // 【v2.2.2】anime7 / baimao 撤线（用户要求）：老用户里已开启的强制关掉
+    if (_sp.getBool('sources_drop_anime7_baimao') != true) {
+      var changed = false;
+      for (final name in const ['anime7', 'baimao']) {
+        if (overrides[name] != false) {
+          overrides = {...overrides, name: false};
+          changed = true;
+        }
+      }
+      if (changed) {
+        sourceOverrides = overrides;
+        unawaited(_w(() => _sp.setString(
+            _kSourceOverrides, jsonEncode(overrides))));
+      }
+      unawaited(_w(() => _sp.setBool('sources_drop_anime7_baimao', true)));
+      debugPrint('[设置] 已撤掉 anime7 / baimao');
+    }
+
+    // 【v2.2.0】xigua 撤线：CDN 有 429 限流（分片全被拒）+ 解析 23 秒
+    // + 主列表分片在子列表上 → 播不出来。不管用户之前开没开，直接关掉。
+    if (overrides.isNotEmpty && overrides['xigua'] == true) {
+      debugPrint('[设置] xigua 已撤线（429 限流），自动关闭');
+      overrides = {...overrides, 'xigua': false};
+      sourceOverrides = overrides;
+      unawaited(_w(() => _sp.setString(
+          _kSourceOverrides, jsonEncode(overrides))));
+    }
     for (final e in overrides.entries) {
       SourceRegistry.setEnabled(e.key, e.value);
     }
@@ -411,6 +518,22 @@ class SettingsStore extends ChangeNotifier {
       return true;
     }
     if (on.length == 1 && on.contains('AGE')) return true;
+    // 【v2.2.0】升级到 2.2.0 的默认线路（新增 9ciyuan/brovod/ant）时，
+    // 老用户手里的快照正是 v2.1.x 的默认集合 —— 同样视为「没自定义过」，
+    // 直接换成新默认，否则新增线路对他们永远不生效（用户反馈「没看到 9ciyuan」）。
+    const legacyV21 = {'MXdm', 'moonci', 'sorani', 'FQDM', 'ezdmw', 'gpjda'};
+    if (on.length == legacyV21.length && on.containsAll(legacyV21)) return true;
+    // 【v2.2.2】上一版默认（DM84 第一、没有 anime7/akianime）
+    const legacyV221 = {
+      'DM84', 'MXdm', 'moonci', 'sorani', 'FQDM', 'ezdmw', 'gpjda',
+    };
+    if (on.length == legacyV221.length && on.containsAll(legacyV221)) {
+      return true;
+    }
+    const legacyV2112 = {'MXdm', 'aafun', 'FQDM', 'ezdmw', 'gpjda'};
+    if (on.length == legacyV2112.length && on.containsAll(legacyV2112)) {
+      return true;
+    }
     return false;
   }
 
@@ -422,6 +545,22 @@ class SettingsStore extends ChangeNotifier {
   }
 
   /// 【v2.1.0】记录上次检查远程规则目录的时间
+  /// 上次关闭启动公告的时间戳（毫秒），0 = 从未看过
+  int announcementClosedAtMs = 0;
+
+  /// 上次自动检查更新的时间戳（毫秒）
+  int updatePromptAtMs = 0;
+
+  Future<void> setUpdatePromptAtMs(int ms) async {
+    updatePromptAtMs = ms;
+    await _w(() => _sp.setInt(_kUpdatePromptAtMs, ms));
+  }
+
+  Future<void> setAnnouncementClosedAtMs(int ms) async {
+    announcementClosedAtMs = ms;
+    await _w(() => _sp.setInt(_kAnnouncementAtMs, ms));
+  }
+
   Future<void> setRulesLastCheckMs(int ms) async {
     rulesLastCheckMs = ms;
     await _w(() => _sp.setInt(_kRulesLastCheckMs, ms));
@@ -474,6 +613,18 @@ class SettingsStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> setAdFilterEnabled(bool on) async {
+    adFilterEnabled = on;
+    notifyListeners();
+    await _w(() => _sp.setBool(_kAdFilter, on));
+  }
+
+  Future<void> setThemeChoice(String choice) async {
+    themeChoice = choice;
+    notifyListeners();
+    await _w(() => _sp.setString(_kThemeChoice, choice));
+  }
+
   Future<void> setThemeMode(int mode) async {
     themeMode = mode;
     await _w(() => _sp.setInt(_kThemeMode, mode));
@@ -488,6 +639,34 @@ class SettingsStore extends ChangeNotifier {
   Future<void> setPlaybackSpeed(double v) async {
     playbackSpeed = v;
     await _w(() => _sp.setDouble(_kPlaybackSpeed, v));
+    notifyListeners();
+  }
+
+  Future<void> setSuperResolutionMode(int v) async {
+    superResolutionMode = v;
+    await _w(() => _sp.setInt(
+      Platform.isWindows ? _kWindowsSuperResolution : _kSuperResolution, v,
+    ));
+    notifyListeners();
+  }
+
+  Future<void> setSuperResolutionAutoDowngrade(bool v) async {
+    superResolutionAutoDowngrade = v;
+    await _w(() => _sp.setBool(_kSuperResolutionAutoDowngrade, v));
+    notifyListeners();
+  }
+
+  /// 【v2.2.0】写入/清空开屏公告的本地内容
+  /// 【v2.2.0】记录已读的开屏公告 id
+  Future<void> setSplashSeenId(String id) async {
+    splashSeenId = id;
+    await _w(() => _sp.setString(_kSplashSeenId, id));
+    notifyListeners();
+  }
+
+  Future<void> setSplashOverrideJson(String json) async {
+    splashOverrideJson = json;
+    await _w(() => _sp.setString(_kSplashOverride, json));
     notifyListeners();
   }
 
@@ -516,6 +695,15 @@ class SettingsStore extends ChangeNotifier {
   Future<void> setSourceOverrides(Map<String, bool> map) async {
     sourceOverrides = map;
     await _w(() => _sp.setString(_kSourceOverrides, jsonEncode(map)));
+  }
+
+  /// 记住优选 IP（下次启动直接复用，首屏不必重探）
+  Future<void> setIpPinCache(String v) async {
+    if (v == ipPinCache) return;
+    ipPinCache = v;
+    try {
+      if (_spReady) await _sp.setString(_kIpPinCache, v);
+    } catch (_) {}
   }
 
   Future<void> setDanmakuEnabled(bool v) async {
@@ -576,6 +764,7 @@ abstract class _JsonFileStore extends ChangeNotifier {
   late File _file;
   Timer? _saveTimer;
   bool _loaded = false;
+  bool _suppressNotify = false;
 
   String get fileName;
 
@@ -593,6 +782,24 @@ abstract class _JsonFileStore extends ChangeNotifier {
   void load(dynamic json);
 
   dynamic dump();
+
+  /// 批量应用远端数据时用：期间不逐条 notify，结束后统一落盘 + 通知一次
+  void batch(void Function() fn) {
+    _suppressNotify = true;
+    try {
+      fn();
+    } finally {
+      _suppressNotify = false;
+    }
+    scheduleSave();
+    notifyListeners();
+  }
+
+  @override
+  void notifyListeners() {
+    if (_suppressNotify) return;
+    super.notifyListeners();
+  }
 
   void scheduleSave() {
     if (!_loaded) return;
@@ -666,6 +873,20 @@ class FavoritesStore extends _JsonFileStore {
     scheduleSave();
     notifyListeners();
   }
+
+  /* ── 云同步：应用远端数据（不参与「谁更新」的判定，判定在 SyncMerge 里做）── */
+
+  void applyRemote(int id, FavEntry entry) {
+    map[id] = entry;
+    scheduleSave();
+    notifyListeners();
+  }
+
+  void removeRemote(int id) {
+    if (map.remove(id) == null) return;
+    scheduleSave();
+    notifyListeners();
+  }
 }
 
 class ProgressStore extends _JsonFileStore {
@@ -728,6 +949,54 @@ class ProgressStore extends _JsonFileStore {
     scheduleSave();
     notifyListeners();
   }
+
+  /* ── 云同步 ── */
+
+  void applyRemote(int id, ProgressEntry entry) {
+    map[id] = entry;
+    scheduleSave();
+    // 进度变化不触发整页刷新（与 updatePosition 一致），由同步器自己 notify
+  }
+
+  void removeRemote(int id) {
+    if (map.remove(id) == null) return;
+    scheduleSave();
+  }
+}
+
+/// 【v2.2.0】观看历史的「按番剧汇总」视图。
+///
+/// 存储仍然是一集一条（续播需要每集的位置），但**展示**改成一部番一行：
+///   · 同一 subject（= 同一季，Bangumi 每季是独立条目）聚成一组；
+///   · 组内按集号排序，`latest` 是最近看的那一集（点进去就续播它）；
+///   · 不同季天然分属不同 subject → **自动独立计数**，不会串。
+class HistoryGroup {
+  final Subject subject;
+  final HistoryEntry latest;
+  final List<HistoryEntry> episodes;
+  final int lastWatchedAt;
+
+  HistoryGroup({
+    required this.subject,
+    required this.latest,
+    required this.episodes,
+  }) : lastWatchedAt = episodes.fold<int>(
+            0, (m, e) => e.watchedAt > m ? e.watchedAt : m);
+
+  /// 共看过多少集（去重后的集号数量）
+  int get episodeCount =>
+      episodes.map((e) => e.epSort.toStringAsFixed(1)).toSet().length;
+
+  /// 最近一集的进度百分比（0~100，未知为 0）
+  int get progressPct {
+    if (latest.durationMs <= 0) return 0;
+    final p = latest.positionMs / latest.durationMs * 100;
+    return p.clamp(0, 100).round();
+  }
+
+  /// 最远看到第几集（用于「看到第 N 集」摘要）
+  double get furthestSort =>
+      episodes.map((e) => e.epSort).fold<double>(0, (m, s) => s > m ? s : m);
 }
 
 class HistoryStore extends _JsonFileStore {
@@ -755,6 +1024,43 @@ class HistoryStore extends _JsonFileStore {
     notifyListeners();
   }
 
+  /// 【v2.2.0】按番剧汇总（一部番一行，不同季因 subject.id 不同而各自独立）。
+  ///
+  /// 排序按「组内最近观看时间」倒序，与用户的记忆顺序一致。
+  List<HistoryGroup> groups({int limit = 200}) {
+    final bySubject = <int, List<HistoryEntry>>{};
+    for (final e in items) {
+      bySubject.putIfAbsent(e.subject.id, () => []).add(e);
+    }
+    final out = <HistoryGroup>[];
+    for (final entry in bySubject.entries) {
+      final eps = entry.value
+        ..sort((a, b) => a.epSort.compareTo(b.epSort));
+      // latest = 最近一次观看的那一集（不是集号最大的那集）
+      HistoryEntry latest = eps.first;
+      for (final e in eps) {
+        if (e.watchedAt > latest.watchedAt) latest = e;
+      }
+      out.add(HistoryGroup(
+        subject: latest.subject,
+        latest: latest,
+        episodes: List<HistoryEntry>.unmodifiable(eps),
+      ));
+    }
+    out.sort((a, b) => b.lastWatchedAt.compareTo(a.lastWatchedAt));
+    if (out.length > limit) return out.sublist(0, limit);
+    return out;
+  }
+
+  /// 删除某部番的全部历史（汇总视图里的「删除记录」）
+  void removeSubject(int subjectId) {
+    final before = items.length;
+    items.removeWhere((e) => e.subject.id == subjectId);
+    if (items.length == before) return;
+    scheduleSave();
+    notifyListeners();
+  }
+
   void touchPosition(int subjectId, double epSort, int positionMs, int durationMs) {
     final idx = items.indexWhere((e) => e.subject.id == subjectId && e.epSort == epSort);
     if (idx >= 0) {
@@ -766,6 +1072,32 @@ class HistoryStore extends _JsonFileStore {
 
   void clear() {
     items.clear();
+    scheduleSave();
+    notifyListeners();
+  }
+
+  /* ── 云同步 ── */
+
+  /// 应用远端的一集历史（同番同集覆盖，按 watchedAt 决定位置）
+  void applyRemote(HistoryEntry entry) {
+    final idx = items.indexWhere(
+      (e) => e.subject.id == entry.subject.id && e.epSort == entry.epSort,
+    );
+    if (idx >= 0) {
+      items[idx] = entry;
+    } else {
+      items.add(entry);
+    }
+    items.sort((a, b) => b.watchedAt.compareTo(a.watchedAt));
+    if (items.length > maxItems) items.removeRange(maxItems, items.length);
+    scheduleSave();
+    notifyListeners();
+  }
+
+  void removeRemote(int subjectId, double epSort) {
+    final before = items.length;
+    items.removeWhere((e) => e.subject.id == subjectId && e.epSort == epSort);
+    if (items.length == before) return;
     scheduleSave();
     notifyListeners();
   }
@@ -860,20 +1192,24 @@ class Store {
   static final history = HistoryStore();
   static final followUpdates = FollowUpdatesStore();
 
-  static Future<void> init() async {
+  /// 应用数据目录（账号头像缓存等也放这里）
+  static Directory? dir;
+
+  static Future<void> init({Directory? directory}) async {
     await settings.init();
-    Directory? dir;
+    Directory? dir_ = directory;
     try {
-      dir = await getApplicationDocumentsDirectory();
+      dir_ ??= await getApplicationDocumentsDirectory();
     } catch (_) {
-      dir = null;
+      dir_ = null;
     }
-    dir ??= Directory.systemTemp;
+    dir_ = dir_ ?? Directory.systemTemp;
+    dir = dir_;
     await Future.wait([
-      favorites.init(dir),
-      progress.init(dir),
-      history.init(dir),
-      followUpdates.init(dir),
+      favorites.init(dir_),
+      progress.init(dir_),
+      history.init(dir_),
+      followUpdates.init(dir_),
     ]);
   }
 

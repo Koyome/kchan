@@ -26,6 +26,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:webview_flutter/webview_flutter.dart';
@@ -81,10 +82,44 @@ String absUrl(String u, String base) {
 ///
 /// 控制器由播放页创建好再传进来 —— 见文件头说明。
 class AndroidWebViewResolver implements WebViewResolver {
+    /// 【v2.2.0 · xigua 提速】WebView 渲染时拦截已知的追踪/广告域名。
+    ///
+    /// 实测 xigua 一集的解析要 14 秒，其中约 7 秒在等：
+    ///   · c.statcounter.com 的统计脚本（串行加载、阻塞渲染）
+    ///   · a.adsqrt.com 的广告框架（加载后还要跑 JS）
+    ///   · stats.xgcartoon.com 的上报请求
+    /// 拦掉这些页面照样能解析出 m3u8 地址（它们只是埋点，不影响播放器），
+    /// 但省下的时间直接体现在「开始观看」的等待上。
+    static const _blockHosts = [
+      'c.statcounter.com',
+      'statcounter.com',
+      'a.adsqrt.com',
+      'adsqrt.com',
+      'googlesyndication.com',
+      'doubleclick.net',
+      'google-analytics.com',
+      'googletagmanager.com',
+      'connect.facebook.net',
+      'platform.twitter.com',
+      'stats.xgcartoon.com',
+      'hm.baidu.com',
+      'cnzz.com',
+      '51.la',
+      'v1.adkwai.com',
+    ];
+
+    static bool _isBlockedHost(String url) {
+      final h = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+      if (h.isEmpty) return false;
+      return _blockHosts.any((p) => h == p || h.endsWith('.$p'));
+    }
+
   final bool preferHls;
 
   /// 由播放页注入的控制器工厂
   final WebViewControllerFactory controllerFactory;
+  bool _closed = false;
+  void Function()? _cancel;
 
   AndroidWebViewResolver({
     required this.controllerFactory,
@@ -92,7 +127,12 @@ class AndroidWebViewResolver implements WebViewResolver {
   });
 
   @override
-  bool get available => true;
+  bool get available => !_closed;
+
+  void close() {
+    _closed = true;
+    _cancel?.call();
+  }
 
   @override
   Future<ResolvedStream> resolve(
@@ -101,8 +141,15 @@ class AndroidWebViewResolver implements WebViewResolver {
     bool legacy = false,
     Duration timeout = const Duration(seconds: 25),
   }) async {
+    if (_closed) return const ResolvedStream(url: '');
     final completer = Completer<ResolvedStream>();
+    var finished = false;
+    final timers = <Timer>[];
+    _cancel = () {
+      if (!completer.isCompleted) completer.complete(const ResolvedStream(url: ''));
+    };
     final found = <String>[];
+    final hlsUrls = <String>{};
     final log = <String>[];
 
     late final WebViewController ctrl;
@@ -116,7 +163,7 @@ class AndroidWebViewResolver implements WebViewResolver {
       if (found.isEmpty) return null;
       if (preferHls) {
         for (final u in found) {
-          if (u.toLowerCase().contains('.m3u8')) {
+          if (hlsUrls.contains(u) || u.toLowerCase().contains('.m3u8')) {
             return ResolvedStream(
               url: u,
               type: 'application/x-mpegURL',
@@ -128,7 +175,7 @@ class AndroidWebViewResolver implements WebViewResolver {
       final u = found.first;
       return ResolvedStream(
         url: u,
-        type: u.toLowerCase().contains('.m3u8')
+        type: hlsUrls.contains(u) || u.toLowerCase().contains('.m3u8')
             ? 'application/x-mpegURL'
             : 'video/mp4',
         via: 'WebView 截获',
@@ -136,7 +183,7 @@ class AndroidWebViewResolver implements WebViewResolver {
     }
 
     void finish(String why) {
-      if (completer.isCompleted) return;
+      if (finished || completer.isCompleted) return;
       note(why);
       final best = pickBest();
       if (best != null) {
@@ -154,11 +201,56 @@ class AndroidWebViewResolver implements WebViewResolver {
     /// [fromContentSniff] 为真表示这是「`#EXTM3U` 内容嗅探」命中的地址
     /// （Kazumi blobParser 路径）：此时 URL 可能不带任何媒体后缀，
     /// 必须无条件采信 —— 这正是 Kazumi 对 jx 源高命中的关键。
+    /// 非媒体但「像播放器页」的地址（实测 mgnacg 的
+    /// `play.mknacg.top:8585/cloudplay/?url=<token>`）。
+    /// 顶层页面里它挂在跨域 iframe 上，JS 钩子看不到里面的请求；
+    /// 把它当**顶层文档**再加载一次，钩子就能看到它的请求了。
+    final playerHints = <String>[];
+    bool looksLikePlayerPage(String u) {
+      final l = u.toLowerCase();
+      if (isMediaUrl(l)) return false;
+      return l.contains('/cloudplay') ||
+          l.contains('/player') ||
+          l.contains('/play/') ||
+          l.contains('?url=') ||
+          RegExp(r'^https?://(play|player|vip)\.').hasMatch(l);
+    }
+
+    /// 读 `player_aaaa` / iframe 等页面变量（MacCMS 系必需）
+    Future<void> collectVars() async {
+      if (completer.isCompleted) return;
+      try {
+        final raw = await ctrl.runJavaScriptReturningResult(playerVarsScript);
+        for (final full in parsePlayerVars(raw.toString(), url)) {
+          if (full.isEmpty) continue;
+          if (isMediaUrl(full)) {
+            if (looksLikeAdUrl(full)) continue;
+            if (!found.contains(full)) {
+              found.insert(0, full);
+              note('页面变量命中 $full');
+            }
+            finish('页面变量命中');
+            return;
+          }
+          if (looksLikePlayerPage(full) && !playerHints.contains(full)) {
+            playerHints.add(full);
+            note('发现播放器页(变量) $full');
+          }
+        }
+      } catch (_) {}
+    }
+
     void onJsReport(String raw, {required String base, bool fromContentSniff = false}) {
+      if (finished || completer.isCompleted) return;
       for (final piece in raw.split('\n')) {
         var full = absUrl(piece.trim(), base);
-        if (full.isEmpty) continue;
+        final uri = Uri.tryParse(full);
+        if (uri == null || !['http', 'https'].contains(uri.scheme) ||
+            uri.host.isEmpty || looksLikeAdUrl(full)) {
+          continue;
+        }
         if (fromContentSniff) {
+          hlsUrls.add(full);
           // 内容嗅探命中：URL 形态任意，强制按 HLS 处理
           if (!found.contains(full)) {
             found.insert(0, full); // 内容级命中排最前
@@ -168,16 +260,29 @@ class AndroidWebViewResolver implements WebViewResolver {
           return;
         }
         // legacy 模式：上报的是 iframe src，先解包 query 参数
-        final decoded = decodeVideoSource(full);
+        String decoded;
+        try {
+          decoded = decodeVideoSource(full);
+        } on FormatException {
+          continue;
+        }
         if (decoded != full) {
           full = decoded;
           note('legacy 解包 $full');
         }
-        if (isMediaUrl(full) && !found.contains(full)) {
+        if (isMediaUrl(full) && !looksLikeAdUrl(full) && !found.contains(full)) {
           found.add(full);
           note('JS通道命中 $full');
           finish('拿到地址，结束');
           return;
+        }
+        // 【诊断】把页面发出的 XHR/fetch 也记进日志，方便找出真正的取流接口
+        // （只在解析期间生效，量很小；上线后保留也无害）
+        note('网络请求 $full');
+        // 播放器页：记下来，主候选失败后当顶层文档再试一次
+        if (looksLikePlayerPage(full) && !playerHints.contains(full)) {
+          playerHints.add(full);
+          note('发现播放器页 $full');
         }
       }
     }
@@ -219,7 +324,14 @@ class AndroidWebViewResolver implements WebViewResolver {
         if (plat is AndroidWebViewController) {
           await plat.setMixedContentMode(MixedContentMode.alwaysAllow);
           // 部分播放器要用户手势才起播；解析阶段没有真实手势，放开限制
-          await plat.setMediaPlaybackRequiresUserGesture(false);
+          // 【v2.1.12 · 第三次修正，这次是实测结论】
+      //
+      // 禁播（true）→ DM84 这类站点**永远不请求 m3u8** → 解析必然超时；
+      // 允许播放（false）→ 能拿到地址，但会有声音。
+      //
+      // 结论：**必须允许播放**，声音改用「页面内 250ms 静音循环 + 拿到即清空」
+      // 压制（见 muteMediaScript / _stopResolverWebView）。
+      await plat.setMediaPlaybackRequiresUserGesture(false);
         }
       } catch (e) {
         kLog('[AndroidWebView] 混合内容设置失败（继续）: $e');
@@ -245,18 +357,32 @@ class AndroidWebViewResolver implements WebViewResolver {
       await ctrl.setNavigationDelegate(NavigationDelegate(
         onNavigationRequest: (req) {
           final u = req.url;
-          if (isMediaUrl(u)) {
+          // 【v2.2.0】追踪/广告域名直接拦截：不加载、不等待
+          if (_isBlockedHost(u)) {
+            return NavigationDecision.prevent;
+          }
+          final scheme = Uri.tryParse(u)?.scheme;
+          if (scheme != 'https' && scheme != 'http' && u != 'about:blank') {
+            return NavigationDecision.prevent;
+          }
+          if (isMediaUrl(u) && !looksLikeAdUrl(u)) {
             if (!found.contains(u)) {
               found.add(u);
               note('导航命中 $u');
             }
             Future.microtask(() => finish('导航命中'));
-            return NavigationDecision.navigate;
+            return NavigationDecision.prevent;
           }
           return NavigationDecision.navigate;
         },
-        onPageStarted: (u) => note('开始加载 $u'),
+        onPageStarted: (u) {
+          if (finished || completer.isCompleted) return;
+          note('开始加载 $u');
+          // 【v2.1.12】尽早静音：站点常在 DOM 一就绪就开始播放
+          ctrl.runJavaScript(muteMediaScript).catchError((_) {});
+        },
         onPageFinished: (u) async {
+          if (finished || completer.isCompleted) return;
           note('加载完成 $u');
           // 页面换了就重新挂钩子（脚本里用 __kchanHooked 幂等）
           try {
@@ -265,13 +391,37 @@ class AndroidWebViewResolver implements WebViewResolver {
           try {
             await ctrl.runJavaScript(iframeHookScript);
           } catch (_) {}
+          // 【v2.1.12】解析页面一律静音：否则用户会听到站点自己在播的声音
+          try {
+            await ctrl.runJavaScript(muteMediaScript);
+          } catch (_) {}
+          try {
+            await ctrl.runJavaScript(autoPlayScript);
+          } catch (_) {}
           await _probe(ctrl, url, found, note);
+          await collectVars();
           if (found.isNotEmpty) finish('页面完成后探测命中');
+          // 【v2.1.19】慢站（sorani 首屏 13.5s）加载完成时，之前的自动点播
+          // 轮询都发生在“还没加载完”的阶段 → 从没点中过。这里补两次：
+          if (finished || completer.isCompleted) return;
+          timers.add(Timer(const Duration(milliseconds: 800), () async {
+            if (finished || completer.isCompleted) return;
+            try {
+              await ctrl.runJavaScript(autoPlayScript);
+            } catch (_) {}
+          }));
+          timers.add(Timer(const Duration(milliseconds: 2500), () async {
+            if (finished || completer.isCompleted) return;
+            try {
+              await ctrl.runJavaScript(autoPlayScript);
+            } catch (_) {}
+          }));
         },
         onWebResourceError: (e) => note('资源错误 ${e.errorCode} ${e.description}'),
         onUrlChange: (c) {
           final u = c.url;
-          if (u != null && isMediaUrl(u) && !found.contains(u)) {
+          if (!finished && !completer.isCompleted && u != null &&
+              isMediaUrl(u) && !looksLikeAdUrl(u) && !found.contains(u)) {
             found.add(u);
             note('URL 变化命中 $u');
             finish('URL 变化命中');
@@ -279,6 +429,7 @@ class AndroidWebViewResolver implements WebViewResolver {
         },
       ));
 
+      if (completer.isCompleted) return const ResolvedStream(url: '');
       await ctrl.loadRequest(Uri.parse(url));
       note('已发起加载 (legacy=$legacy)');
 
@@ -287,20 +438,55 @@ class AndroidWebViewResolver implements WebViewResolver {
         await ctrl.runJavaScript(legacy ? legacyIframeScript : kazumiSniffScript);
       } catch (_) {}
 
+      // 【v2.1.19】主页面跑到一半还没命中、但已经发现「播放器页」时，
+      // 直接把它当顶层文档再加载一次（mgnacg 的 cloudplay 就是这样拿到的）。
+      // 放在 55% 时间点：既给主页面足够机会，又留出重试窗口。
+      final hintAt = (timeout.inMilliseconds * 0.55).round();
+      timers.add(Timer(Duration(milliseconds: hintAt), () async {
+        if (completer.isCompleted) return;
+        if (found.isNotEmpty) return;
+        final hint = playerHints.firstWhere(
+          (u) => u != url,
+          orElse: () => '',
+        );
+        if (hint.isEmpty) return;
+        note('改加载播放器页 $hint');
+        try {
+          await ctrl.loadRequest(Uri.parse(hint));
+        } catch (e) {
+          note('加载播放器页失败 $e');
+        }
+      }));
+
       // 定时轮询：jx 播放器要先加载 artplayer/hls.js 再发解析请求，给足时间
-      for (final ms in [1200, 2500, 4000, 6500, 9000, 13000, 18000, 24000]) {
-        Future<void>.delayed(Duration(milliseconds: ms), () async {
-          if (completer.isCompleted) return;
+      for (final ms in [1200, 2500, 4000, 6500, 9000, 13000, 15000, 17000, 19000, 21000, 24000]) {
+        if (ms >= timeout.inMilliseconds) break;
+        timers.add(Timer(Duration(milliseconds: ms), () async {
+          if (finished || completer.isCompleted) return;
           try {
             await ctrl.runJavaScript(iframeHookScript);
           } catch (_) {}
+          // 每轮都静音（站点会在播放器就绪后重新 play）
+          try {
+            await ctrl.runJavaScript(muteMediaScript);
+          } catch (_) {}
+          // 前几轮同时尝试自动播放（按钮出现得晚）
+          // 【v2.1.19】SPA 站点（sorani 等）播放器 8~12 秒才挂上去，
+          // 只在 5 秒内自动点播放会错过 → 放宽到 13 秒。
+          // 慢站（sorani）加载完成在 13s 之后，点名要覆盖到 21s
+          if (ms <= 21000) {
+            try {
+              await ctrl.runJavaScript(autoPlayScript);
+            } catch (_) {}
+          }
           try {
             await _probe(ctrl, url, found, note);
+            await collectVars();
             if (found.isNotEmpty) finish('轮询命中');
           } catch (e) {
             note('轮询失败 $e');
           }
-        });
+        }));
       }
 
       return await completer.future.timeout(
@@ -315,6 +501,17 @@ class AndroidWebViewResolver implements WebViewResolver {
       rethrow;
     } catch (e) {
       throw ResolveException('WebView 解析异常', detail: e.toString());
+    } finally {
+      finished = true;
+      _cancel = null;
+      for (final timer in timers) {
+        timer.cancel();
+      }
+      try {
+        await ctrl.removeJavaScriptChannel('KChanM3U8');
+        await ctrl.removeJavaScriptChannel('KChanMedia');
+        await ctrl.loadRequest(Uri.parse('about:blank'));
+      } catch (_) {}
     }
   }
 
@@ -329,7 +526,7 @@ class AndroidWebViewResolver implements WebViewResolver {
       final s = r.toString();
       for (final u in scanMedia(s)) {
         final full = absUrl(u, base);
-        if (isMediaUrl(full) && !found.contains(full)) {
+        if (isMediaUrl(full) && !looksLikeAdUrl(full) && !found.contains(full)) {
           found.add(full);
           note('探测命中 $full');
         }
@@ -337,7 +534,7 @@ class AndroidWebViewResolver implements WebViewResolver {
       // 也直接扫一遍原始返回（scanMedia 的正则可能有边角漏网）
       for (final piece in s.split(RegExp(r'[\s\\",]+'))) {
         final t = piece.trim();
-        if (t.startsWith('http') && isMediaUrl(t) && !found.contains(t)) {
+        if (t.startsWith('http') && isMediaUrl(t) && !looksLikeAdUrl(t) && !found.contains(t)) {
           found.add(t);
           note('探测(raw)命中 $t');
         }
@@ -364,6 +561,25 @@ const String kazumiSniffScript = r'''
   function reportM3U8(u){
     try{ if (u && typeof u === 'string' && u.length > 4) KChanM3U8.postMessage(u); }catch(e){}
   }
+
+  // 从任意文本（HTML / JSON / JS）里抠出 m3u8 地址。
+  // 很多站点的播放地址是接口返回的 JSON，body 并不是 #EXTM3U 开头，
+  // 旧实现会整段漏掉 —— moonci 这类 Next.js 站点就是这么失败的。
+  function scanText(text){
+    try{
+      if (!text || typeof text !== 'string') return;
+      var re = /(https?:\/\/[^"'\s\\<>]+?\.m3u8[^"'\s\\<>]*)|(\/[^"'\s\\<>]+?\.m3u8[^"'\s\\<>]*)/gi;
+      var m, hit = 0;
+      while ((m = re.exec(text)) !== null && hit < 3){
+        var u = m[0];
+        if (u.indexOf('http') !== 0) {
+          try { u = new URL(u, location.href).href; } catch(e){ continue; }
+        }
+        reportM3U8(u);
+        hit++;
+      }
+    }catch(e){}
+  }
   function reportUrl(u){
     try{ if (u && typeof u === 'string' && u.length > 8) KChanMedia.postMessage(u); }catch(e){}
   }
@@ -380,6 +596,8 @@ const String kazumiSniffScript = r'''
             try{
               if (text && text.trim().indexOf('#EXTM3U') === 0){
                 reportM3U8(self.url);
+              } else {
+                scanText(text);
               }
             }catch(e){}
           }).catch(reject);
@@ -389,14 +607,44 @@ const String kazumiSniffScript = r'''
   }catch(e){}
 
   try{
+    var _r_json = window.Response && window.Response.prototype && window.Response.prototype.json;
+    if (_r_json){
+      window.Response.prototype.json = function(){
+        var self = this;
+        return _r_json.call(self).then(function(obj){
+          try{ scanText(JSON.stringify(obj)); }catch(e){}
+          return obj;
+        });
+      };
+    }
+  }catch(e){}
+
+  try{
     var _open = window.XMLHttpRequest.prototype.open;
     window.XMLHttpRequest.prototype.open = function(){
       var args = arguments;
+      // 【诊断】把「像取流接口」的请求也报上来（只报一次，量很小），
+      // 方便定位 SPA 站点真正的播放地址接口。
+      try{
+        var uu = String(args[1] || '');
+        if (/\/api\/|\/play|player|video|episode/i.test(uu) && uu.indexOf('http') === 0) {
+          reportUrl(uu);
+        }
+      }catch(e){}
+      // hls.js / 播放器拉 playlist 时，请求 URL 本身就是 m3u8（可能是 blob 播放）
+      try{
+        var uu2 = String(args[1] || '');
+        if (/\.m3u8|mime=m3u8|format=m3u8|\.m4s|\.mp4/i.test(uu2)) {
+          reportUrl(uu2);
+        }
+      }catch(e){}
       this.addEventListener('load', function(){
         try{
           var content = this.responseText;
           if (content && content.trim().indexOf('#EXTM3U') === 0){
             reportM3U8(args[1]);
+          } else {
+            scanText(content);
           }
         }catch(e){}
       });
@@ -602,6 +850,181 @@ const String iframeHookScript = r'''
 ''';
 
 /// 主动探测脚本：把页面里当前能看到的媒体地址/播放器地址整体吐出来。
+/// 【v2.1.12 · 解析提速】自动触发播放。
+///
+/// 很多资源站（实测 7sefun）**页面加载完成后不会自己发播放请求**，
+/// 必须点一下播放按钮才会请求 m3u8/mp4 —— 否则只能干等超时。
+/// 这里做一套通用启发式：按可见性 + 文案/class 匹配去点，幂等且限制次数。
+/// 【v2.1.12 · 真机实测】把解析用 WebView 里的媒体**静音并暂停**。
+///
+/// 症状：界面还在「解析中」，却已经能听到动漫声音。
+/// 原因是资源站页面自己开始播放，声音从这个隐藏 WebView 出来，
+/// 而我们的播放器此时根本还没创建。
+const String muteMediaScript = r'''
+(function(){
+  try{
+    function mute(){
+      var roots = [document];
+      try{
+        var fs = document.querySelectorAll('iframe');
+        for (var k = 0; k < fs.length; k++){
+          try{ if (fs[k].contentDocument) roots.push(fs[k].contentDocument); }catch(e){}
+        }
+      }catch(e){}
+      for (var r = 0; r < roots.length; r++){
+        var ms = [];
+        try{ ms = roots[r].querySelectorAll('video,audio'); }catch(e){ continue; }
+        for (var i = 0; i < ms.length; i++){
+          try{
+            ms[i].muted = true;
+            ms[i].volume = 0;
+            // 【v2.1.19 · 关键修正】以前是「静音 + 暂停」：
+            // 暂停会让播放器**根本不去请求视频地址**（mgnacg/sorani 实测），
+            // 于是既没画面、又可能因为页面别的声音还在响。改成「静音 + 继续播放」：
+            //   · 静音后 Chrome 允许自动播放（不会再出声）
+            //   · 播放器照常去拉流 → 我们的钩子/原生嗅探能拿到地址
+            if (ms[i].paused) {
+              var pr = ms[i].play();
+              if (pr && pr.catch) pr.catch(function(){});
+            }
+          }catch(e){}
+        }
+      }
+    }
+    mute();
+    // 【v2.1.12】装一个 250ms 的循环：站点一旦开始出声就立刻被压掉。
+    // 为什么不只靠 outer 的轮询：轮询间隔 1~5 秒，足够用户听到好几秒声音。
+    if (!window.__kchanMuteTimer) {
+      window.__kchanMuteTimer = setInterval(mute, 250);
+    }
+  }catch(e){}
+})();
+''';
+
+const String autoPlayScript = r'''
+(function(){
+  try{
+    if (window.__kchanAutoAt && Date.now() - window.__kchanAutoAt < 1200) return;
+    window.__kchanAutoAt = Date.now();
+    var re = /(播放|立即播放|开始播放|继续播放|点击播放|正片|第\s*\d+\s*[集话話]|play)/i;
+    function visible(el){
+      try{
+        var r = el.getBoundingClientRect();
+        return r.width > 8 && r.height > 8 && r.top < (window.innerHeight * 4);
+      }catch(e){ return false; }
+    }
+    function clickIn(root){
+      var n = 0;
+      var els;
+      try{ els = root.querySelectorAll('a,button,[role=button],div,span,i'); }catch(e){ return 0; }
+      for (var i = 0; i < els.length && n < 6; i++){
+        var el = els[i];
+        if (el.__kchanClicked) continue;
+        var txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+        var al = '';
+        try{ al = el.getAttribute('aria-label') || ''; }catch(e){}
+        var cls = '';
+        try{ cls = (el.className && el.className.toString) ? el.className.toString() : ''; }catch(e){}
+        var hit = (txt && txt.length <= 14 && re.test(txt)) || re.test(al) ||
+                  /(play-btn|playbutton|play_btn|btn-play|player-btn|play-icon)/i.test(cls);
+        if (!hit) continue;
+        if (!visible(el)) continue;
+        el.__kchanClicked = 1;
+        try{ el.click(); n++; }catch(e){}
+      }
+      return n;
+    }
+    var total = clickIn(document);
+    try{
+      var fs = document.querySelectorAll('iframe');
+      for (var k = 0; k < fs.length; k++){
+        try{ if (fs[k].contentDocument) total += clickIn(fs[k].contentDocument); }catch(e){}
+      }
+    }catch(e){}
+    try{
+      var vs = document.querySelectorAll('video');
+      for (var v = 0; v < vs.length; v++){
+        try{
+          // 【v2.1.12】这里**必须保持静音**：解析在隐藏 WebView 里进行，
+          // 一旦解除静音，用户就会在画面出来之前先听到站点页面的声音。
+          vs[v].muted = true;
+          vs[v].volume = 0;
+          var p = vs[v].play();
+          if (p && p.catch) p.catch(function(){});
+        }catch(e){}
+      }
+    }catch(e){}
+    // 点击「播放」按钮后站点往往立刻开始出声，这里再兜一次静音
+    try{
+      var ms2 = document.querySelectorAll('video,audio');
+      for (var q = 0; q < ms2.length; q++){
+        try{ ms2[q].muted = true; ms2[q].volume = 0; }catch(e){}
+      }
+    }catch(e){}
+    try{ window.__kchanReport && window.__kchanReport('自动播放尝试 ' + total); }catch(e){}
+  }catch(e){}
+})();
+''';
+
+/// 解析 [playerVarsScript] 的返回值：一行一个 URL
+///
+/// Android 的 `runJavaScriptReturningResult` 返回的是 **JSON 字符串字面量**
+/// （带引号、`\n` 转义），这里统一清洗成 URL 列表，并补全相对地址。
+@visibleForTesting
+List<String> parsePlayerVars(String raw, String base) {
+  var s = raw.trim();
+  if (s.isEmpty || s == 'null') return const [];
+  if (s.startsWith('"') || s.startsWith("'")) {
+    try {
+      s = jsonDecode(s) as String;
+    } catch (_) {
+      s = s.replaceAll(RegExp(r'''^["']|["']$'''), '');
+    }
+  }
+  final out = <String>[];
+  for (final piece in s.split('\n')) {
+    final u = absUrl(piece.trim(), base);
+    if (u.isNotEmpty && !out.contains(u)) out.add(u);
+  }
+  return out;
+}
+
+/// 从页面变量里抠「真正的播放页/直链」。
+///
+/// MacCMS（苹果CMS）系站点把播放地址放在 `player_aaaa.url`，
+/// 而且是 **percent-encoded**；它既不在 DOM 里、也不是网络请求，
+/// 所以旧嗅探完全看不到 —— moonci 的「解析不出来」就是这个原因。
+const String playerVarsScript = r'''
+(function(){
+  var out = [];
+  function push(v){ try{ if (v && typeof v === 'string') out.push(v); }catch(e){} }
+  try{
+    if (window.player_aaaa && window.player_aaaa.url){
+      var u = window.player_aaaa.url;
+      try { u = decodeURIComponent(u); } catch(e){}
+      push(u);
+    }
+  }catch(e){}
+  try{
+    if (window.player_aaaa2 && window.player_aaaa2.url){
+      var u2 = window.player_aaaa2.url;
+      try { u2 = decodeURIComponent(u2); } catch(e){}
+      push(u2);
+    }
+  }catch(e){}
+  // 有些站点把它挂在 player_data / MacPlayer 上
+  try{
+    var pd = window.player_data || (window.MacPlayer && window.MacPlayer.Config);
+    if (pd && pd.url) push(decodeURIComponent(pd.url));
+  }catch(e){}
+  try{
+    var fs = document.querySelectorAll('iframe');
+    for (var i = 0; i < fs.length; i++){ if (fs[i].src) push(fs[i].src); }
+  }catch(e){}
+  return out.join('\n');
+})();
+''';
+
 const String probeScript = r'''
 (function(){
   var out = [];

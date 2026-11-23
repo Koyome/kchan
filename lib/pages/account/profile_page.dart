@@ -1,0 +1,590 @@
+/// 账号资料：头像 / 昵称 / 密码 / 登录设备 / 退出 / 注销
+library;
+
+import 'package:flutter/material.dart';
+import '../../widgets/loading.dart';
+
+import '../../api/account/account_api.dart';
+import '../../api/account/account_service.dart';
+import '../../api/account/avatar_picker.dart';
+import '../../theme.dart';
+import '../../widgets/account_avatar.dart';
+import '../../widgets/owner_badge.dart';
+
+class AccountProfilePage extends StatefulWidget {
+  const AccountProfilePage({super.key});
+
+  @override
+  State<AccountProfilePage> createState() => _AccountProfilePageState();
+}
+
+class _AccountProfilePageState extends State<AccountProfilePage> {
+  List<SessionInfo> _sessions = const [];
+  bool _loadingSessions = false;
+  bool _uploading = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadSessions();
+  }
+
+  Future<void> _loadSessions() async {
+    if (!Account.instance.loggedIn) return;
+    setState(() => _loadingSessions = true);
+    try {
+      final list = await Account.instance.sessions();
+      if (!mounted) return;
+      setState(() => _sessions = list);
+    } catch (_) {
+      // 会话列表失败不影响主流程
+    } finally {
+      if (mounted) setState(() => _loadingSessions = false);
+    }
+  }
+
+  void _toast(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  /* ── 头像 ── */
+
+  Future<void> _changeAvatar() async {
+    if (_uploading) return;
+    setState(() => _uploading = true);
+    try {
+      final bytes = await AvatarPicker.pick();
+      if (bytes == null || !mounted) return;
+      await Account.instance.uploadAvatar(bytes);
+      _toast('头像已更新');
+    } on AccountException catch (e) {
+      _toast(e.message);
+    } on FormatException catch (e) {
+      _toast(e.message);
+    } catch (e) {
+      _toast('上传失败：$e');
+    } finally {
+      if (mounted) setState(() => _uploading = false);
+    }
+  }
+
+  Future<void> _removeAvatar() async {
+    try {
+      await Account.instance.removeAvatar();
+      _toast('已恢复默认头像');
+    } catch (e) {
+      _toast('操作失败：$e');
+    }
+  }
+
+  /* ── 昵称 ── */
+
+  Future<void> _editName() async {
+    final ctrl = TextEditingController(text: Account.instance.user?.name ?? '');
+    final name = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('修改昵称'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          maxLength: 24,
+          decoration: const InputDecoration(
+            labelText: '昵称',
+            helperText: '最多 24 个字，同步到所有设备',
+          ),
+          onSubmitted: (v) => Navigator.pop(ctx, v),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    if (name == null) return;
+    final t = name.trim();
+    if (t.isEmpty) {
+      _toast('昵称不能为空');
+      return;
+    }
+    try {
+      await Account.instance.updateName(t);
+      _toast('昵称已更新');
+    } on AccountException catch (e) {
+      _toast(e.message);
+    }
+  }
+
+  /* ── 密码 ── */
+
+  Future<void> _changePassword() async {
+    final oldCtrl = TextEditingController();
+    final newCtrl = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('修改密码'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: oldCtrl,
+              obscureText: true,
+              decoration: const InputDecoration(labelText: '当前密码'),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: newCtrl,
+              obscureText: true,
+              decoration: const InputDecoration(
+                labelText: '新密码',
+                helperText: '至少 6 位；改完其它设备要重新登录',
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('确认修改'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    try {
+      await Account.instance.changePassword(oldCtrl.text, newCtrl.text);
+      _toast('密码已更新，其它设备需要重新登录');
+      await _loadSessions();
+    } on AccountException catch (e) {
+      _toast(e.message);
+    }
+  }
+
+  /* ── 退出 / 注销 ── */
+
+  Future<void> _logout() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('退出登录？'),
+        content: const Text('本机的追番与观看历史会保留，重新登录后继续同步。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('退出')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await Account.instance.logout();
+    if (!mounted) return;
+    Navigator.of(context).pop();
+  }
+
+  Future<void> _deleteAccount() async {
+    final ctrl = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('注销账号？'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              '云端的追番、历史、头像会被永久删除，无法恢复。本机数据不受影响。',
+              style: TextStyle(fontSize: 13, height: 1.6),
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              controller: ctrl,
+              obscureText: true,
+              decoration: const InputDecoration(labelText: '输入密码确认'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: K.accent),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('确认注销'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    try {
+      await Account.instance.deleteAccount(ctrl.text);
+      if (!mounted) return;
+      _toast('账号已注销');
+      Navigator.of(context).pop();
+    } on AccountException catch (e) {
+      _toast(e.message);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return AnimatedBuilder(
+      animation: Account.instance,
+      builder: (context, _) {
+        final acc = Account.instance;
+        if (!acc.loggedIn || acc.user == null) {
+          return Scaffold(
+            appBar: AppBar(title: const Text('账号')),
+            body: const Center(child: Text('未登录')),
+          );
+        }
+        return Scaffold(
+          appBar: AppBar(title: const Text('账号'), titleSpacing: 16),
+          body: ListView(
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 36),
+            children: [
+              /* 头像 + 昵称 */
+              Row(
+                children: [
+                  GestureDetector(
+                    onTap: _uploading ? null : _changeAvatar,
+                    onLongPress: (acc.user?.avatarVer ?? 0) > 0 ? _removeAvatar : null,
+                    child: Stack(
+                      children: [
+                        AccountAvatar(size: 68, nameFallback: acc.user?.name),
+                        Positioned(
+                          right: 0,
+                          bottom: 0,
+                          child: Container(
+                            width: 22,
+                            height: 22,
+                            decoration: BoxDecoration(
+                              color: K.accent,
+                              shape: BoxShape.circle,
+                              border: Border.all(color: cs.surface, width: 2),
+                            ),
+                            child: _uploading
+                                ? const Padding(
+                                    padding: EdgeInsets.all(4),
+                                    child: KLoadingMark(
+                                        strokeWidth: 1.6, color: Colors.white),
+                                  )
+                                : const Icon(Icons.photo_camera_outlined,
+                                    size: 12, color: Colors.white),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                acc.user?.name ?? '',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                    fontSize: 18, fontWeight: FontWeight.w700),
+                              ),
+                            ),
+                            if (acc.user?.isOwner ?? false) ...[
+                              const SizedBox(width: 7),
+                              const OwnerBadge(compact: false),
+                            ],
+                          ],
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          acc.user?.email ?? '',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          '点头像更换 · 长按恢复默认',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            color: cs.onSurfaceVariant.withValues(alpha: .8),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              if (useWindowsPresentation && (acc.user?.avatarVer ?? 0) > 0)
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton(
+                    onPressed: _uploading ? null : _removeAvatar,
+                    child: const Text('恢复默认头像'),
+                  ),
+                ),
+              const SizedBox(height: 20),
+
+              _group('资料', [
+                if (acc.user?.isOwner ?? false)
+                  _row(
+                    icon: Icons.verified_outlined,
+                    title: '身份认证',
+                    value: '站长（专属）',
+                    valueColor: K.accent,
+                  ),
+                _row(
+                  icon: Icons.badge_outlined,
+                  title: '昵称',
+                  value: acc.user?.name ?? '',
+                  onTap: _editName,
+                ),
+                _row(
+                  icon: Icons.alternate_email,
+                  title: '邮箱',
+                  value: acc.user?.email ?? '',
+                  onTap: null,
+                ),
+                _row(
+                  icon: Icons.key_outlined,
+                  title: '修改密码',
+                  value: '改完其它设备需要重新登录',
+                  onTap: _changePassword,
+                ),
+              ]),
+
+              const SizedBox(height: 16),
+              _group('登录状态', [
+                _row(
+                  icon: Icons.verified_user_outlined,
+                  title: '免登录有效期',
+                  value: '还剩 ${acc.daysLeft} 天（自动续期）',
+                  onTap: null,
+                ),
+              ]),
+
+              const SizedBox(height: 16),
+              _group(
+                '登录设备',
+                [
+                  if (_loadingSessions)
+                    if (useAndroidPresentation)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 4),
+                        child: KListSkeleton(rows: 2),
+                      )
+                    else const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 16),
+                      child: Center(
+                        child: SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: KLoadingMark(strokeWidth: 2),
+                        ),
+                      ),
+                    )
+                  else if (_sessions.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 4),
+                      child: Text('暂时取不到设备列表',
+                          style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant)),
+                    )
+                  else
+                    for (final s in _sessions)
+                      _sessionRow(s),
+                ],
+                trailing: IconButton(
+                  tooltip: '刷新',
+                  onPressed: _loadingSessions ? null : _loadSessions,
+                  icon: const Icon(Icons.refresh, size: 18),
+                ),
+              ),
+
+              const SizedBox(height: 22),
+              OutlinedButton(
+                onPressed: _logout,
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size.fromHeight(44),
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(K.radiusSm)),
+                ),
+                child: const Text('退出登录'),
+              ),
+              const SizedBox(height: 10),
+              TextButton(
+                onPressed: _deleteAccount,
+                child: Text('注销账号',
+                    style: TextStyle(fontSize: 12.5, color: K.accent)),
+              ),
+              const SizedBox(height: 18),
+              Center(
+                child: Text(
+                  '忘记密码 / 遇到问题：2056415316（QQ 微信同号）',
+                  style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _group(String title, List<Widget> children, {Widget? trailing}) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
+          child: Row(
+            children: [
+              Text(
+                title,
+                style: TextStyle(
+                  fontFamily: K.monoFamily,
+                  fontFamilyFallback: K.monoFallback,
+                  fontSize: 10.5,
+                  letterSpacing: 1.2,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+              const Spacer(),
+              if (trailing != null) trailing,
+            ],
+          ),
+        ),
+        Container(
+          decoration: BoxDecoration(
+            border: Border.all(
+                color: Theme.of(context).colorScheme.outlineVariant, width: .8),
+            borderRadius: BorderRadius.circular(K.radiusSm),
+          ),
+          child: Column(children: children),
+        ),
+      ],
+    );
+  }
+
+  Widget _row({
+    required IconData icon,
+    required String title,
+    required String value,
+    VoidCallback? onTap,
+    Color? valueColor,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 12, 12, 12),
+        child: Row(
+          children: [
+            Icon(icon, size: 18, color: cs.onSurfaceVariant),
+            const SizedBox(width: 12),
+            Text(title, style: const TextStyle(fontSize: 13.5)),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                value,
+                textAlign: TextAlign.right,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 12, color: valueColor ?? cs.onSurfaceVariant),
+              ),
+            ),
+            if (onTap != null) ...[
+              const SizedBox(width: 4),
+              Icon(Icons.chevron_right, size: 16, color: cs.onSurfaceVariant),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _sessionRow(SessionInfo s) {
+    final cs = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 11, 8, 11),
+      child: Row(
+        children: [
+          Icon(
+            s.current ? Icons.smartphone : Icons.phone_android,
+            size: 18,
+            color: s.current ? K.accent : cs.onSurfaceVariant,
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        s.device.isEmpty ? '未知设备' : s.device,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 12.5),
+                      ),
+                    ),
+                    if (s.current) ...[
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                        decoration: BoxDecoration(
+                          color: K.accent.withValues(alpha: .12),
+                          borderRadius: BorderRadius.circular(3),
+                        ),
+                        child: Text('本机',
+                            style: TextStyle(fontSize: 9, color: K.accent)),
+                      ),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  '最近使用 ${_fmtTime(s.lastUsedAt)}',
+                  style: TextStyle(fontSize: 10.5, color: cs.onSurfaceVariant),
+                ),
+              ],
+            ),
+          ),
+          if (!s.current)
+            TextButton(
+              onPressed: () async {
+                try {
+                  await Account.instance.revokeSession(s.id);
+                  await _loadSessions();
+                  _toast('该设备已下线');
+                } catch (e) {
+                  _toast('操作失败：$e');
+                }
+              },
+              child: Text('下线',
+                  style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant)),
+            ),
+        ],
+      ),
+    );
+  }
+
+  static String _fmtTime(int ms) {
+    if (ms <= 0) return '—';
+    final d = DateTime.fromMillisecondsSinceEpoch(ms);
+    final now = DateTime.now();
+    final diff = now.difference(d);
+    if (diff.inMinutes < 1) return '刚刚';
+    if (diff.inHours < 1) return '${diff.inMinutes} 分钟前';
+    if (diff.inDays < 1) return '${diff.inHours} 小时前';
+    if (diff.inDays < 30) return '${diff.inDays} 天前';
+    return '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+  }
+}

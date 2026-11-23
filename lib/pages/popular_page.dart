@@ -11,8 +11,10 @@ import 'package:flutter/material.dart';
 
 import '../api/bangumi_api.dart';
 import '../models.dart';
+import '../api/subject_scores.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import '../widgets/loading.dart';
 import 'detail_page.dart';
 
 /// 与 Kazumi `defaultAnimeTags` 一致
@@ -23,7 +25,8 @@ const kDefaultAnimeTags = [
 ];
 
 class PopularPage extends StatefulWidget {
-  const PopularPage({super.key});
+  const PopularPage({super.key, this.api});
+  final BangumiApi? api;
   @override
   State<PopularPage> createState() => _PopularPageState();
 }
@@ -84,10 +87,11 @@ class _PopularPageState extends State<PopularPage> {
       if (init) _error = null;
     });
     try {
+      final api = widget.api ?? BangumiApiHolder.api;
       final offset = init ? 0 : _items.length;
       final List<Subject> batch = _tag.isEmpty
-          ? await BangumiApiHolder.api.trends(limit: _pageSize, offset: offset)
-          : await BangumiApiHolder.api.byTag(_tag, limit: _pageSize, offset: offset);
+          ? await api.trends(limit: _pageSize, offset: offset)
+          : await api.byTag(_tag, limit: _pageSize, offset: offset);
       if (!mounted) return;
       setState(() {
         if (init) _items.clear();
@@ -96,6 +100,11 @@ class _PopularPageState extends State<PopularPage> {
         _exhausted = batch.length < _pageSize;
         _loading = false;
       });
+      // 评分实时化：新加载的条目纳入刷新（首屏 force，翻页只补新条目）
+      SubjectScores.instance.observe(
+        batch.map((e) => e.id),
+        force: init,
+      );
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -106,9 +115,11 @@ class _PopularPageState extends State<PopularPage> {
   }
 
   Future<void> _selectTag(String tag) async {
-    if (tag == _tag) return;
-    _scroll.animateTo(0,
-        duration: const Duration(milliseconds: 250), curve: Curves.easeOut);
+    if (tag == _tag || _loading) return;
+    if (_scroll.hasClients) {
+      _scroll.animateTo(0,
+          duration: const Duration(milliseconds: 250), curve: Curves.easeOut);
+    }
     setState(() {
       _tag = tag;
       _items.clear();
@@ -124,35 +135,38 @@ class _PopularPageState extends State<PopularPage> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      body: RefreshIndicator(
-        color: K.accent,
-        onRefresh: _refresh,
-        child: CustomScrollView(
-          controller: _scroll,
-          physics: const AlwaysScrollableScrollPhysics(),
-          slivers: [
-            _appBar(),
-            SliverToBoxAdapter(
-              child: AnimatedOpacity(
-                opacity: _loading && _items.isNotEmpty ? 1 : 0,
-                duration: const Duration(milliseconds: 250),
-                child: const LinearProgressIndicator(minHeight: 2.5),
-              ),
-            ),
-            if (_error != null && _items.isEmpty)
-              SliverToBoxAdapter(
-                child: Padding(
-                  padding: const EdgeInsets.only(top: 80),
-                  child: ErrorBar(message: _error!, onRetry: () => _loadMore(init: true)),
+    final scroll = CustomScrollView(
+      controller: _scroll,
+      physics: const AlwaysScrollableScrollPhysics(),
+      slivers: [
+        _appBar(),
+        SliverToBoxAdapter(
+          child: useAndroidPresentation
+              ? (_loading && _items.isNotEmpty
+                  ? const KShimmer(child: KSkeletonBlock(height: 3))
+                  : const SizedBox(height: 3))
+              : AnimatedOpacity(
+                  opacity: _loading && _items.isNotEmpty ? 1 : 0,
+                  duration: const Duration(milliseconds: 250),
+                  child: const LinearProgressIndicator(minHeight: 2.5),
                 ),
-              )
-            else
-              _grid(),
-            const SliverToBoxAdapter(child: SizedBox(height: 28)),
-          ],
         ),
-      ),
+        if (_error != null && _items.isEmpty)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.only(top: 80),
+              child: ErrorBar(message: _error!, onRetry: () => _loadMore(init: true)),
+            ),
+          )
+        else
+          _grid(),
+        const SliverToBoxAdapter(child: SizedBox(height: 28)),
+      ],
+    );
+    return Scaffold(
+      body: useAndroidPresentation
+          ? RefreshIndicator.noSpinner(onRefresh: _refresh, child: scroll)
+          : RefreshIndicator(color: K.accent, onRefresh: _refresh, child: scroll),
       floatingActionButton: FloatingActionButton.small(
         heroTag: 'popular_top',
         onPressed: () => _scroll.animateTo(0,
@@ -168,7 +182,7 @@ class _PopularPageState extends State<PopularPage> {
     return SliverAppBar(
       pinned: true,
       stretch: true,
-      expandedHeight: 108,
+      expandedHeight: useAndroidPresentation ? 82 : 108,
       elevation: 0,
       titleSpacing: 0,
       centerTitle: false,
@@ -180,6 +194,7 @@ class _PopularPageState extends State<PopularPage> {
             padding: const EdgeInsets.only(left: 16, right: 60, bottom: 4),
             child: PopupMenuButton<String>(
               tooltip: '选择标签',
+              enabled: !_loading,
               onSelected: _selectTag,
               itemBuilder: (_) => [
                 _tagItem('', '热门番组'),
@@ -214,7 +229,7 @@ class _PopularPageState extends State<PopularPage> {
           onPressed: _loading ? null : _refresh,
           icon: _loading && _items.isEmpty
               ? const SizedBox(
-                  width: 17, height: 17, child: CircularProgressIndicator(strokeWidth: 1.7))
+                  width: 17, height: 17, child: KLoadingMark(strokeWidth: 1.7))
               : const Icon(Icons.refresh, size: 20),
           tooltip: '刷新',
         ),
@@ -238,7 +253,6 @@ class _PopularPageState extends State<PopularPage> {
   }
 
   Widget _grid() {
-    final count = _items.isEmpty && _loading ? 12 : _items.length;
     return SliverPadding(
       padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
       sliver: SliverLayoutBuilder(
@@ -251,9 +265,14 @@ class _PopularPageState extends State<PopularPage> {
           // 【v1.9.3】高度也改为按字体缩放计算，大字体下标题不再被裁。
           const gap = 10.0;
           final avail = constraints.crossAxisExtent;
-          var cross = (avail / 118).round();
-          if (cross < 2) cross = 2;
-          if (cross > 8) cross = 8;
+          final android = useAndroidPresentation;
+          final titleSize = useWindowsPresentation ? SubjectCard.titleSize : (android ? 13.0 : 12.0);
+          final cross = android
+              ? 3
+              : useWindowsPresentation
+                  ? (avail / SubjectCard.windowsTargetWidth).round().clamp(2, 16)
+                  : (avail / 118).round().clamp(2, 8);
+          final count = !_loading ? _items.length : _items.isEmpty ? 12 : _items.length + (android ? cross : 0);
           final cellW = (avail - gap * (cross - 1)) / cross;
           return SliverGrid(
             gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
@@ -262,11 +281,13 @@ class _PopularPageState extends State<PopularPage> {
               crossAxisSpacing: gap,
               // 热门页卡片是「封面 + 单/双行标题」，没有日期行
               mainAxisExtent: cellW * 1.4 + 5 +
-                  MediaQuery.textScalerOf(context).scale(12.0) * 1.3 * 2 + 6,
+                  MediaQuery.textScalerOf(context).scale(titleSize) * 1.3 * 2 + 6,
             ),
             delegate: SliverChildBuilderDelegate(
               (context, i) {
-                if (_items.isEmpty) return const _SkeletonCard();
+                if (i >= _items.length) {
+                  return android ? KPosterSkeleton(width: cellW) : const _SkeletonCard();
+                }
                 return _SubjectCard(s: _items[i]);
               },
               childCount: count,
@@ -301,6 +322,7 @@ class _SubjectCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tt = Theme.of(context).textTheme;
+    final windows = useWindowsPresentation;
     return InkWell(
       borderRadius: BorderRadius.circular(8),
       onTap: () => Navigator.of(context).push(
@@ -327,12 +349,18 @@ class _SubjectCard extends StatelessWidget {
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          const Icon(Icons.star_rounded, size: 11, color: Colors.amber),
+                          Icon(Icons.star_rounded,
+                            size: windows ? 15 : (useAndroidPresentation ? 12 : 11),
+                            color: useAndroidPresentation ? Colors.white : Colors.amber),
                           const SizedBox(width: 2),
-                          Text(
-                            s.score.toStringAsFixed(1),
-                            style: const TextStyle(
-                                color: Colors.white, fontSize: 10, fontWeight: FontWeight.w600, height: 1.2),
+                          LiveScoreText(
+                            id: s.id,
+                            fallback: s.score,
+                            style: TextStyle(
+                                color: Colors.white,
+                                fontSize: windows ? 14 : (useAndroidPresentation ? 11 : 10),
+                                fontWeight: FontWeight.w600,
+                                height: 1.2),
                           ),
                         ],
                       ),
@@ -348,7 +376,11 @@ class _SubjectCard extends StatelessWidget {
               s.displayName,
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
-              style: tt.bodySmall?.copyWith(fontSize: 12, height: 1.3),
+              style: tt.bodySmall?.copyWith(
+                fontSize: windows ? SubjectCard.titleSize : (useAndroidPresentation ? 13 : 12),
+                fontWeight: windows || useAndroidPresentation ? FontWeight.w600 : null,
+                height: 1.3,
+              ),
             ),
           ),
         ],

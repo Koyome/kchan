@@ -1,0 +1,25 @@
+# K酱 iOS 构建和安装
+
+## 下载测试包
+
+1. 登录 GitHub 上有测试仓库权限的账号，打开 [K酱 iOS Actions](https://github.com/Koyome/kchan-ios-ci/actions/workflows/ios.yml)。
+2. 打开最近一次绿色构建，在页面底部下载 `Kchan-iOS-unsigned`。
+3. 解压外层 ZIP，拿到 `Kchan-iOS-v版本号_no_sign.ipa`。同目录的 `.sha256` 可用于校验，Windows 上可以用 `Get-FileHash -Algorithm SHA256 .\Kchan-iOS-v2.3.2_no_sign.ipa`。
+
+需要重新构建时，在同一页面点 **Run workflow**，选 `main`，再点 **Run workflow**。流程用 GitHub 的 macOS runner 编译 iPhone 和 iPad 共用的 arm64 包，最低系统要求为 iOS 或 iPadOS 15。
+
+## 在 Windows 上用自己的 Apple 账户签名
+
+1. 从 [Sideloadly 官网](https://sideloadly.io/) 下载并安装 Windows 版。按它的 Windows 安装说明安装 Apple 官网版本的 iTunes 和 iCloud 组件。
+2. 用数据线连接 iPhone 或 iPad，解锁设备，按提示点 **信任这台电脑**。在 Sideloadly 顶部确认选中的是该设备。
+3. 把 IPA 拖到 Sideloadly，填入自己的 Apple 账户邮箱，点 **Start**。按软件提示完成登录与双重认证。签名在你自己的电脑上操作。
+4. 如果设备要求信任开发者，打开 **设置 → 通用 → VPN 与设备管理**，点自己的 Apple 账户并选择信任。如果要求开启开发者模式，打开 **设置 → 隐私与安全性 → 开发者模式**，按提示重启并确认。[Apple 开发者模式说明](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device)
+5. 从桌面打开 **K酱**。免费 Apple 账户的签名有效期通常为 7 天。续签时用同一个 Apple 账户和同一个 Bundle ID，覆盖安装前保留原应用。也可以在 Sideloadly 中为该设备开启自动刷新。[Apple 免费开发签名限制](https://developer.apple.com/help/account/basics/about-your-developer-account/)
+
+如果签名工具提示 Bundle ID 已被占用，可在 Sideloadly 的高级选项改成一个属于自己的唯一 ID，例如 `com.你的英文名.kchan`（替换为实际英文标识）。记住该 ID，后面升级和续签都沿用它。变更 Bundle ID 会让 iOS 把应用当作另一个应用安装。
+
+## 测试包功能
+
+首次测试优先确认启动、搜索、线路解析、连续切集、续播和弹幕。默认可尝试 B 站弹幕，也可在 **设置 → 弹幕** 配置自己的弹弹play 凭证。AirPlay 入口保留。DLNA 组播需要 Apple 的额外签名权限，此自签包默认关闭 DLNA。
+
+构建与 IPA 封装方式参考 [Kazumi 的 iOS 发布流程](https://github.com/Predidit/Kazumi/blob/main/.github/workflows/release.yaml)。

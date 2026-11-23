@@ -20,6 +20,63 @@ library;
 import '../models.dart' show Episode;
 import 'video_sources.dart' show SourceEpisode;
 
+/// 匹配一条线路的正片标题。编号重叠时，用整条线路判断是连续话数还是本季话数。
+Map<int, String> matchEpisodeTitles(
+  Iterable<Episode> episodes,
+  Iterable<int> sourceNumbers,
+) {
+  final bySort = <num, Episode?>{};
+  final byEpisode = <int, Episode?>{};
+  void index<K>(Map<K, Episode?> map, K key, Episode episode) {
+    if (!map.containsKey(key)) {
+      map[key] = episode;
+    } else if (map[key]?.id != episode.id) {
+      map[key] = null;
+    }
+  }
+
+  final main = episodes
+      .where((episode) => episode.type == 0 && episode.sort.isFinite)
+      .toList()
+    ..sort((a, b) => a.sort.compareTo(b.sort));
+  if (main.isEmpty) return const {};
+  final start = main.first.sort;
+  // 手机镜像可能省略 ep。仅在正片编号连续且已有 ep 能互相印证时补齐。
+  final canInferEpisode = start >= 1 &&
+      main.indexed.every((entry) {
+        final (i, episode) = entry;
+        return episode.sort == start + i &&
+            (episode.ep == 0 || episode.ep == i + 1);
+      });
+
+  for (final (i, episode) in main.indexed) {
+    if (episode.sort != episode.sort.truncateToDouble()) continue;
+    index(bySort, episode.sort, episode);
+    if (episode.ep > 0) {
+      index(byEpisode, episode.ep, episode);
+    } else if (canInferEpisode) {
+      index(byEpisode, i + 1, episode);
+    }
+  }
+
+  final numbers = sourceNumbers.toSet();
+  final hasSortOnly = numbers.any((n) =>
+      bySort[n] != null && !byEpisode.containsKey(n));
+  final hasEpisodeOnly = numbers.any((n) =>
+      byEpisode[n] != null && !bySort.containsKey(n));
+  final titles = <int, String>{};
+  for (final number in numbers) {
+    final sort = bySort[number];
+    final episode = byEpisode[number];
+    final match = sort == episode || (hasSortOnly && !hasEpisodeOnly)
+        ? sort
+        : (hasEpisodeOnly && !hasSortOnly ? episode : null);
+    final title = match?.displayName ?? '';
+    if (title.isNotEmpty) titles[number] = title;
+  }
+  return titles;
+}
+
 /// 一个源（构建并集格子的输入）
 class UnionSource {
   final String id;

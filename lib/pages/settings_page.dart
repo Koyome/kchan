@@ -1,26 +1,76 @@
 /// 设置页：数据源镜像 / 图片代理 / 播放源 / 外观 / 数据管理 / 关于
 library;
 
+import 'dart:io' show Platform, Process, ProcessException;
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../api/bangumi_api.dart';
+import '../api/self_check.dart';
+import '../api/update_service.dart';
 import '../api/danmaku_api.dart' show DandanCredentials;
 import '../api/follow_updates.dart';
 import '../api/kazumi_rules.dart' show BuiltinRules, RuleRegistry;
+import '../api/remote/remote_config.dart';
 import '../api/rule_update.dart';
 import '../api/source_groups.dart';
+import '../api/source_health.dart';
+import '../api/super_resolution.dart';
 import '../api/system_proxy.dart';
 import '../api/video_sources.dart';
 import '../store/local_store.dart';
 import '../theme.dart';
+import '../widgets/app_logo.dart';
+import '../widgets/loading.dart';
+import '../widgets/solar_icon.dart';
+
+enum _SettingsSection {
+  sources('播放线路', 'playlist', Icons.playlist_play),
+  playback('播放', 'play-circle', Icons.play_circle_outline),
+  danmaku('弹幕', 'chat-round', Icons.subtitles_outlined),
+  appearance('外观', 'palette', Icons.palette_outlined),
+  data('本地数据', 'database', Icons.storage_outlined),
+  network('网络自检', 'wi-fi-router', Icons.wifi),
+  about('关于', 'info-circle', Icons.info_outline);
+
+  const _SettingsSection(this.title, this.icon, this.fallback);
+  final String title;
+  final String icon;
+  final IconData fallback;
+}
 
 class SettingsPage extends StatefulWidget {
-  const SettingsPage({super.key});
+  const SettingsPage({super.key}) : _section = null;
+  const SettingsPage._category(this._section);
+  final _SettingsSection? _section;
   @override
   State<SettingsPage> createState() => _SettingsPageState();
 }
 
 class _SettingsPageState extends State<SettingsPage> {
+  static const _links = MethodChannel('me.koyome.kchan/links');
+
+  Future<void> _openLink(String url) async {
+    try {
+      if (useWindowsPresentation) {
+        await Process.start('rundll32', ['url.dll,FileProtocolHandler', url]);
+        return;
+      }
+      await _links.invokeMethod<void>('open', url);
+      return;
+    } on PlatformException {
+      // The system could not resolve an activity for the link.
+    } on MissingPluginException {
+      // The running app has no native link handler.
+    } on ProcessException {
+      // The system could not start its link handler.
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('无法打开链接，请检查默认浏览器。')),
+    );
+  }
   final _customBaseCtl = TextEditingController();
   final _imgPrefixCtl = TextEditingController();
   final _danmakuIdCtl = TextEditingController();
@@ -30,11 +80,124 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _probing = false;
   List<({String base, int latencyMs})>? _probeResult;
 
+  // ── 网络自检（v2.1.12）──
+  bool _checking = false;
+  List<SelfCheckItem>? _checks;
+
+  // ── 应用内更新（v2.1.12）──
+  bool _updating = false;
+  String _updateMsg = '';
+
+  // ── 远程配置（主题/补丁）──
+  bool _remoteChecking = false;
+
+  Future<void> _checkRemoteConfig() async {
+    if (_remoteChecking) return;
+    setState(() => _remoteChecking = true);
+    final r = await RemoteConfig.instance.check(force: true);
+    if (!mounted) return;
+    setState(() => _remoteChecking = false);
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(r.message),
+      duration: const Duration(seconds: 3),
+    ));
+  }
+
+  Future<void> _checkAppUpdate() async {
+    if (_updating) return;
+    setState(() {
+      _updating = true;
+      _updateMsg = '正在检查…';
+    });
+    try {
+      final cur = await UpdateService.currentVersion();
+      final info = await UpdateService.check();
+      if (!mounted) return;
+      if (info == null) {
+        setState(() {
+          _updating = false;
+          _updateMsg = '已是最新版本（v${cur.isEmpty ? "?" : cur}）';
+        });
+        return;
+      }
+      final sizeMb = info.size > 0
+          ? '${(info.size / 1024 / 1024).toStringAsFixed(1)} MB'
+          : '';
+      final go = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('发现新版本 v${info.version}'),
+          content: Text('当前 v${cur.isEmpty ? "?" : cur} → v${info.version}\n'
+              '${info.assetName}\n$sizeMb\n\n'
+              '${Platform.isWindows ? "在浏览器下载 ZIP，解压后运行。" : "下载完成后会调起系统安装器，点「安装」即可覆盖更新（数据保留）。"}'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('稍后')),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(Platform.isWindows ? '下载 ZIP' : '下载并安装'),
+            ),
+          ],
+        ),
+      );
+      if (go != true) {
+        if (mounted) setState(() { _updating = false; _updateMsg = '已取消'; });
+        return;
+      }
+      if (Platform.isWindows) {
+        await UpdateService.openWindowsPackage(info);
+        if (mounted) setState(() {
+          _updating = false;
+          _updateMsg = '已在浏览器打开 Windows 下载链接';
+        });
+        return;
+      }
+      setState(() => _updateMsg = '下载中 0%');
+      final f = await UpdateService.download(info, onProgress: (p) {
+        if (!mounted) return;
+        setState(() => _updateMsg = '下载中 ${(p * 100).toStringAsFixed(0)}%');
+      });
+      if (!mounted) return;
+      setState(() => _updateMsg = '正在调起安装器…');
+      await UpdateService.install(f);
+      if (!mounted) return;
+      setState(() {
+        _updating = false;
+        _updateMsg = '已调起安装器，请点「安装」完成更新';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _updating = false;
+        _updateMsg = '更新失败：$e';
+      });
+    }
+  }
+
+  Future<void> _runSelfCheck() async {
+    if (_checking) return;
+    setState(() {
+      _checking = true;
+      _checks = null;
+    });
+    List<SelfCheckItem> r;
+    try {
+      r = await runNetworkSelfCheck();
+    } catch (e) {
+      r = [SelfCheckItem('自检', false, '$e', 0)];
+    }
+    if (!mounted) return;
+    setState(() {
+      _checking = false;
+      _checks = r;
+    });
+  }
+
   /// 设置页里已展开的「线路大类」（v1.9.3）
   final Set<SourceKind> _expandedKinds = {};
 
   /// 规则库更新（v2.1.0）：手动刷新中的转圈与最近一次结果
   bool _ruleUpdating = false;
+  late final Future<String> _aboutVersion = UpdateService.currentVersion();
   RuleUpdateReport? _ruleReport;
 
   /// 追番更新检测（v2.1.0）：手动检测中的转圈
@@ -91,562 +254,744 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final section = widget._section;
+    if (useAndroidPresentation && section == null) return _categoryIndex(cs);
     return Scaffold(
-      appBar: AppBar(titleSpacing: 16, title: const Text('设置')),
+        appBar: AppBar(
+        titleSpacing: section == null ? 16 : null,
+        title: Text(section?.title ?? '设置'),
+      ),
       body: AnimatedBuilder(
         animation: Store.settings,
         builder: (context, _) => ListView(
           padding: const EdgeInsets.only(bottom: 32),
           children: [
-            // ---- 数据源 ----
-            K.sectionLabel('数据源', cs.onSurface),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '番剧元数据来自 Bangumi。其官方接口 api.bgm.tv / next.bgm.tv '
-                    '在中国大陆实测**完全不可达**（15s 超时）。\n'
-                    '内置顺序按 2026-10-13 本机实测速度排列，最快的排最前，'
-                    '请求时多个镜像**同时竞速、谁先成功用谁**。\n'
-                    '自建反代请填在下方（会自动排在第一位）。',
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(height: 1.6),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: _customBaseCtl,
-                    decoration: const InputDecoration(
-                      labelText: '自建反代 / 自定义镜像（优先使用）',
-                      hintText: 'https://bgm.kchan.top',
-                      helperText: '填根地址即可（不要带 /v0）。可填多个做冗余（换行分隔）—— 一个被限速时另一个顶上',
-                      prefixIcon: Icon(Icons.dns_outlined, size: 18),
-                    ),
-                    onSubmitted: (v) => Store.settings.setApiBases(Store.settings.apiBases, custom: v.trim()),
-                  ),
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      FilledButton(
-                        onPressed: () => Store.settings.setApiBases(Store.settings.apiBases, custom: _customBaseCtl.text.trim()),
-                        child: const Text('保存'),
-                      ),
-                      const SizedBox(width: 10),
-                      OutlinedButton.icon(
-                        onPressed: _probing ? null : _probe,
-                        icon: _probing
-                            ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 1.6))
-                            : const Icon(Icons.network_check, size: 17),
-                        label: const Text('连通性检测'),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  Text('当前请求顺序', style: Theme.of(context).textTheme.labelSmall?.copyWith(fontSize: 10.5, letterSpacing: 1)),
-                  const SizedBox(height: 6),
-                  for (final b in BangumiApiHolder.api.bases)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 5),
-                      child: Row(
-                        children: [
-                          Icon(Icons.circle, size: 6, color: cs.outline),
-                          const SizedBox(width: 8),
-                          Expanded(child: Text(b, style: const TextStyle(fontFamily: K.monoFamily, fontFamilyFallback: K.monoFallback, fontSize: 11.5))),
-                          if (_probeResult != null)
-                            ..._latencyBadge(b),
-                        ],
-                      ),
-                    ),
-                  const SizedBox(height: 6),
-                  Text(
-                    '注：api.kazumi.fyi 只实现了 next.bgm.tv 的 /p1 协议，'
-                    'K酱 会自动改写路径（/v0/subjects/{id} → /p1/subjects/{id}）；'
-                    '搜索（POST）与封面它不支持，会由其它镜像与图片反代接管。',
-                    style: Theme.of(context).textTheme.labelSmall?.copyWith(fontSize: 10, height: 1.6),
-                  ),
-                ],
-              ),
-            ),
-
-            // ---- 网络与代理 ----
-            K.sectionLabel('网络出口（代理）', cs.onSurface),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('api.bgm.tv / next.bgm.tv 与部分线路站点在大陆不可直连。'
-                      '开着 Clash 等系统代理时打开「跟随系统代理」即可让全部请求走代理'
-                      '（与 Kazumi 的行为一致）。',
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(height: 1.6)),
-                  const SizedBox(height: 8),
-                  SwitchListTile.adaptive(
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text('跟随系统代理'),
-                    subtitle: Text(systemProxyDescription),
-                    value: Store.settings.proxyFollowSystem,
-                    onChanged: (v) => Store.settings.setProxy(
-                        followSystem: v,
-                        manualEnabled: Store.settings.proxyManualEnabled,
-                        manualUrl: _proxyUrlCtl.text.trim()),
-                  ),
-                  SwitchListTile.adaptive(
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text('手动指定代理'),
-                    subtitle: const Text('例：127.0.0.1:7890（优先级高于系统代理）'),
-                    value: Store.settings.proxyManualEnabled,
-                    onChanged: (v) => Store.settings.setProxy(
-                        followSystem: Store.settings.proxyFollowSystem,
-                        manualEnabled: v,
-                        manualUrl: _proxyUrlCtl.text.trim()),
-                  ),
-                  if (Store.settings.proxyManualEnabled) ...[
-                    const SizedBox(height: 6),
-                    TextField(
-                      controller: _proxyUrlCtl,
-                      decoration: const InputDecoration(
-                        labelText: '代理地址',
-                        hintText: '127.0.0.1:7890',
-                        prefixIcon: Icon(Icons.shuffle_on_outlined, size: 18),
-                      ),
-                      onSubmitted: (v) => Store.settings.setProxy(
-                          followSystem: Store.settings.proxyFollowSystem,
-                          manualEnabled: true,
-                          manualUrl: v.trim()),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-
-            // ---- 图片 ----
-            K.sectionLabel('封面图片', cs.onSurface),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('Bangumi 图床 lain.bgm.tv 实测**20s 超时**（同样被封锁）。\n'
-                      '「自动镜像」按实测速度依次尝试：'
-                      'wsrv.nl（660ms）→ images.weserv.nl（1.3s）→ API 镜像的 /pic/ 路径（2.7s）→ 直连。'
-                      '任一张图加载失败会自动换下一个候选。\n'
-                      '有自建反代时选「自定义代理」并填入地址（同一个 Worker 即可，它会自动走图片分支）。',
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(height: 1.6)),
-                  const SizedBox(height: 10),
-                  SegmentedButton<int>(
-                    segments: const [
-                      ButtonSegment(value: 0, label: Text('自动镜像')),
-                      ButtonSegment(value: 1, label: Text('直连')),
-                      ButtonSegment(value: 2, label: Text('自定义代理')),
-                    ],
-                    selected: {Store.settings.imageProxyMode},
-                    onSelectionChanged: (s) => Store.settings.setImageProxy(s.first, _imgPrefixCtl.text.trim()),
-                  ),
-                  if (Store.settings.imageProxyMode == 2) ...[
-                    const SizedBox(height: 10),
-                    TextField(
-                      controller: _imgPrefixCtl,
-                      maxLines: 3,
-                      minLines: 1,
-                      keyboardType: TextInputType.multiline,
-                      decoration: const InputDecoration(
-                        labelText: '图片反代地址（可填多个，做冗余保险）',
-                        hintText: 'https://kchan-bgm.你的子域.workers.dev\n'
-                            'https://wsrv.nl/?url=',
-                        helperText: '一行一个。按顺序尝试，某个挂了会自动跳到下一个'
-                            '（各自独立熔断 10 分钟），所以第一个填自建、'
-                            '后面跟公共反代最稳。\n'
-                            '填「站根地址」或「?url= 前缀」两种写法都支持。',
-                        helperMaxLines: 4,
-                        prefixIcon: Icon(Icons.image_outlined, size: 18),
-                      ),
-                      onSubmitted: (v) => Store.settings.setImageProxy(2, v.trim()),
-                    ),
-                    const SizedBox(height: 8),
-                    // 保存按钮：多行输入没法靠回车提交（回车是换行）
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: FilledButton.icon(
-                        onPressed: () {
-                          Store.settings
-                              .setImageProxy(2, _imgPrefixCtl.text.trim());
-                          final n = ImageProxy.customImageBases.length;
-                          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                              content: Text(n == 0
-                                  ? '已保存（但没有解析出有效地址，请检查是否以 http 开头）'
-                                  : '已保存 $n 个图片反代，按顺序自动降级')));
-                        },
-                        icon: const Icon(Icons.save_outlined, size: 17),
-                        label: const Text('保存反代列表'),
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-
-            // ---- 播放源 ----
-            K.sectionLabel('播放源（线路）', cs.onSurface),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('K酱本身不存储任何视频，仅聚合各第三方站点的公开播放地址。',
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(height: 1.6)),
-                  const SizedBox(height: 10),
-                  _sourceGroupSection(cs),
-                ],
-              ),
-            ),
-
-            // ---- 弹幕 ----
-            K.sectionLabel('弹幕', cs.onSurface),
-            SwitchListTile(
-              title: const Text('播放时加载弹幕', style: TextStyle(fontSize: 14)),
-              subtitle: Text(
-                // 【修】原来只判 `danmakuAppId.isEmpty`（用户手填的字段），
-                // 于是**打了内置凭证的包也显示「哔哩哔哩（免配置）」**，
-                // 手机上看起来就像「弹弹play 没接入」。
-                // 正确判据是 DandanCredentials.resolve 的结果：
-                // 用户填了用用户的，没填用编译期注入的。
-                () {
-                  final (id, _) = DandanCredentials.resolve(
-                    Store.settings.danmakuAppId,
-                    Store.settings.danmakuAppSecret,
-                  );
-                  if (id.isEmpty) {
-                    return '当前来源：哔哩哔哩（免配置）\n'
-                        '填入下方弹弹play凭证后会优先使用它';
-                  }
-                  final builtin = DandanCredentials.builtinAppId.isNotEmpty &&
-                      Store.settings.danmakuAppId.isEmpty;
-                  return builtin
-                      ? '当前来源：弹弹play（内置凭证，开箱即用）+ 哔哩哔哩兜底'
-                      : '当前来源：弹弹play（已配置）+ 哔哩哔哩兜底';
-                }(),
-                style: const TextStyle(fontSize: 11.5),
-              ),
-              value: Store.settings.danmakuEnabled,
-              activeThumbColor: K.accent,
-              onChanged: (v) => Store.settings.setDanmakuEnabled(v),
-            ),
-            // ---- 弹幕聚合实例（覆盖率关键）----
-            //
-            // 为什么放在最前面：B站单源实测只覆盖约 85%
-            // （进击的巨人 / 我推的孩子 / Code Geass R2 等版权受限的番拿不到）。
-            // 自建 danmu_api 聚合实例后，这些番都能拿到弹幕。
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
-              child: Text(
-                '弹幕聚合实例（强烈建议 · 免费）',
-                style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: Store.settings.danmakuApiBaseUrl.isNotEmpty
-                        ? K.accent
-                        : cs.onSurface.withValues(alpha: 0.75)),
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
-              child: Text(
-                Store.settings.danmakuApiBaseUrl.isNotEmpty
-                    ? '已配置：聚合「爱优腾芒哔巴」等十多个源的弹幕，覆盖率最高'
-                    : '默认只用 B站（免配置），但其番剧库只收录约八成作品，'
-                        '进击的巨人 / 我推的孩子 / Code Geass 这类会没有弹幕。\n'
-                        '部署一个免费聚合实例即可让这些番也有弹幕：'
-                        '打开 github.com/huangxd-/danmu_api 按 README 一键部署到 '
-                        'Vercel / Netlify / Cloudflare，然后把地址填在下面。',
-                style: TextStyle(
-                    fontSize: 11,
-                    height: 1.5,
-                    color: cs.onSurface.withValues(alpha: 0.55)),
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _danmakuAggCtl,
-                      decoration: const InputDecoration(
-                        labelText: '聚合实例地址',
-                        hintText: 'https://你的实例.vercel.app',
-                        prefixIcon: Icon(Icons.hub_outlined, size: 18),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Padding(
-                    padding: const EdgeInsets.only(top: 4),
-                    child: FilledButton(
-                      onPressed: () async {
-                        await Store.settings
-                            .setDanmakuApiBaseUrl(_danmakuAggCtl.text);
-                        if (!context.mounted) return;
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text(_danmakuAggCtl.text.trim().isEmpty
-                                ? '已清空，只用 B站弹幕'
-                                : '已保存，下次播放生效'),
-                          ),
-                        );
-                        setState(() {});
-                      },
-                      child: const Text('保存'),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            if (Store.settings.danmakuEnabled)
+            if (section == null || section == _SettingsSection.sources) ...[
+              if (!Platform.isAndroid) K.sectionLabel('播放源（线路）', cs.onSurface),
               Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                padding: const EdgeInsets.symmetric(horizontal: 16),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    // 不透明度
-                    Row(
-                      children: [
-                        const SizedBox(
-                            width: 64,
-                            child: Text('不透明度',
-                                style: TextStyle(fontSize: 12.5))),
-                        Expanded(
-                          child: Slider(
-                            value: Store.settings.danmakuOpacity,
-                            min: 0.1,
-                            max: 1.0,
-                            divisions: 18,
-                            label:
-                                '${(Store.settings.danmakuOpacity * 100).round()}%',
-                            activeColor: K.accent,
-                            onChanged: (v) => Store.settings.setDanmakuOpacity(v),
-                          ),
-                        ),
-                        SizedBox(
-                          width: 44,
-                          child: Text(
-                            '${(Store.settings.danmakuOpacity * 100).round()}%',
-                            style: const TextStyle(fontSize: 12),
-                            textAlign: TextAlign.right,
-                          ),
-                        ),
-                      ],
+                    // 【v2.1.12】按用户要求：不再显示「播放源（线路）」的说明文字
+                    ListenableBuilder(
+                      listenable: SourceRegistry.revision,
+                      builder: (_, _) => _sourceGroupSection(cs),
                     ),
-                    // 字号
-                    Row(
-                      children: [
-                        const SizedBox(
-                            width: 64,
-                            child: Text('弹幕字号',
-                                style: TextStyle(fontSize: 12.5))),
-                        Expanded(
-                          child: Slider(
-                            value: Store.settings.danmakuFontSize,
-                            min: 10,
-                            max: 40,
-                            divisions: 30,
-                            label:
-                                '${Store.settings.danmakuFontSize.round()}',
-                            activeColor: K.accent,
-                            onChanged: (v) =>
-                                Store.settings.setDanmakuFontSize(v),
-                          ),
+                  ],
+                ),
+              ),
+            ],
+
+            if (section == null || section == _SettingsSection.danmaku) ...[
+              if (!Platform.isAndroid) K.sectionLabel('弹幕', cs.onSurface),
+              SwitchListTile(
+                title: const Text('播放时加载弹幕', style: TextStyle(fontSize: 14)),
+                subtitle: Platform.isAndroid ? null : Text(
+                  // 【修】原来只判 `danmakuAppId.isEmpty`（用户手填的字段），
+                  // 于是**打了内置凭证的包也显示「哔哩哔哩（免配置）」**，
+                  // 手机上看起来就像「弹弹play 没接入」。
+                  // 正确判据是 DandanCredentials.resolve 的结果：
+                  // 用户填了用用户的，没填用编译期注入的。
+                  () {
+                    final (id, _) = DandanCredentials.resolve(
+                      Store.settings.danmakuAppId,
+                      Store.settings.danmakuAppSecret,
+                    );
+                    if (id.isEmpty) {
+                      return '当前来源：哔哩哔哩（免配置）\n'
+                          '填入下方弹弹play凭证后会优先使用它';
+                    }
+                    final builtin = DandanCredentials.builtinAppId.isNotEmpty &&
+                        Store.settings.danmakuAppId.isEmpty;
+                    return builtin
+                        ? '当前来源：弹弹play（内置凭证，开箱即用）+ 哔哩哔哩兜底'
+                        : '当前来源：弹弹play（已配置）+ 哔哩哔哩兜底';
+                  }(),
+                  style: const TextStyle(fontSize: 11.5),
+                ),
+                value: Store.settings.danmakuEnabled,
+                activeThumbColor: K.accent,
+                onChanged: (v) => Store.settings.setDanmakuEnabled(v),
+              ),
+              // ---- 弹幕聚合实例（覆盖率关键）----
+              //
+              // 为什么放在最前面：B站单源实测只覆盖约 85%
+              // （进击的巨人 / 我推的孩子 / Code Geass R2 等版权受限的番拿不到）。
+              // 自建 danmu_api 聚合实例后，这些番都能拿到弹幕。
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+                child: Text(
+                  Platform.isAndroid ? '弹幕聚合' : '弹幕聚合实例（强烈建议 · 免费）',
+                  style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: Store.settings.danmakuApiBaseUrl.isNotEmpty
+                          ? K.accent
+                          : cs.onSurface.withValues(alpha: 0.75)),
+                ),
+              ),
+              if (!Platform.isAndroid)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+                child: Text(
+                  Store.settings.danmakuApiBaseUrl.isNotEmpty
+                      ? '已配置：聚合「爱优腾芒哔巴」等十多个源的弹幕，覆盖率最高'
+                      : '默认只用 B站（免配置），但其番剧库只收录约八成作品，'
+                          '进击的巨人 / 我推的孩子 / Code Geass 这类会没有弹幕。\n'
+                          '部署一个免费聚合实例即可让这些番也有弹幕：'
+                          '打开 github.com/huangxd-/danmu_api 按 README 一键部署到 '
+                          'Vercel / Netlify / Cloudflare，然后把地址填在下面。',
+                  style: TextStyle(
+                      fontSize: 11,
+                      height: 1.5,
+                      color: cs.onSurface.withValues(alpha: 0.55)),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _danmakuAggCtl,
+                        decoration: const InputDecoration(
+                          labelText: '聚合实例地址',
+                          hintText: 'https://你的实例.vercel.app',
+                          prefixIcon: Icon(Icons.hub_outlined, size: 18),
                         ),
-                        SizedBox(
-                          width: 44,
-                          child: Text(
-                            '${Store.settings.danmakuFontSize.round()}',
-                            style: const TextStyle(fontSize: 12),
-                            textAlign: TextAlign.right,
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
+                    const SizedBox(width: 8),
                     Padding(
-                      padding: const EdgeInsets.only(top: 4, bottom: 8),
-                      child: Text(
-                        '说明：B站弹幕只覆盖其番剧库已收录的作品；'
-                        '未收录的番会显示「未找到弹幕」，不影响播放。',
-                        style: TextStyle(
-                            fontSize: 11,
-                            color: cs.onSurface.withValues(alpha: 0.55)),
+                      padding: const EdgeInsets.only(top: 4),
+                      child: FilledButton(
+                        onPressed: () async {
+                          await Store.settings
+                              .setDanmakuApiBaseUrl(_danmakuAggCtl.text);
+                          if (!context.mounted) return;
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(_danmakuAggCtl.text.trim().isEmpty
+                                  ? '已清空，只用 B站弹幕'
+                                  : '已保存，下次播放生效'),
+                            ),
+                          );
+                          setState(() {});
+                        },
+                        child: const Text('保存'),
                       ),
                     ),
                   ],
                 ),
               ),
-
-            // ---- 弹弹play 凭证（可选，审核通过后填入即生效）----
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
-              child: Text(
-                '弹弹play（可选 · 待审核）',
-                style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: cs.onSurface.withValues(alpha: 0.75)),
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
-              child: Text(
-                '弹弹play 接口需要开放平台凭证（实测无凭证一律 403）。'
-                '到 doc.dandanplay.com/open 注册应用，把两项填在这里即可启用；'
-                '未填写时自动只用 B站。',
-                style: TextStyle(
-                    fontSize: 11,
-                    color: cs.onSurface.withValues(alpha: 0.55)),
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Column(
-                children: [
-                  TextField(
-                    controller: _danmakuIdCtl,
-                    decoration: const InputDecoration(
-                      labelText: 'AppId',
-                      hintText: '弹弹play开放平台 AppId',
-                      prefixIcon: Icon(Icons.key_outlined, size: 18),
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    controller: _danmakuSecretCtl,
-                    obscureText: true,
-                    decoration: const InputDecoration(
-                      labelText: 'AppSecret',
-                      hintText: '弹弹play开放平台 AppSecret',
-                      prefixIcon: Icon(Icons.lock_outline, size: 18),
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: FilledButton(
-                      onPressed: () {
-                        Store.settings.setDanmakuCredentials(
-                            _danmakuIdCtl.text, _danmakuSecretCtl.text);
-                        ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('弹幕凭证已保存')));
-                      },
-                      child: const Text('保存凭证'),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-
-            // ---- 播放 ----
-            K.sectionLabel('播放', cs.onSurface),
-            SwitchListTile(
-              title: const Text('播完自动标记已看', style: TextStyle(fontSize: 14)),
-              subtitle: const Text('观看进度超过 80% 或播放结束时自动记录', style: TextStyle(fontSize: 11.5)),
-              value: Store.settings.autoNext,
-              activeThumbColor: K.accent,
-              onChanged: (v) => setState(() => Store.settings.setAutoNext(v)),
-            ),
-
-            // ---- 外观 ----
-            K.sectionLabel('外观', cs.onSurface),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: SegmentedButton<int>(
-                segments: const [
-                  ButtonSegment(value: 0, label: Text('跟随系统'), icon: Icon(Icons.brightness_auto, size: 16)),
-                  ButtonSegment(value: 1, label: Text('浅色'), icon: Icon(Icons.light_mode, size: 16)),
-                  ButtonSegment(value: 2, label: Text('深色'), icon: Icon(Icons.dark_mode, size: 16)),
-                ],
-                selected: {Store.settings.themeMode},
-                onSelectionChanged: (s) => Store.settings.setThemeMode(s.first),
-              ),
-            ),
-
-            // ---- 数据 ----
-            K.sectionLabel('本地数据', cs.onSurface),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Column(
-                children: [
-                  _dataRow('收藏', '${Store.favorites.map.length} 部'),
-                  _dataRow('进度记录', '${Store.progress.map.length} 部'),
-                  _dataRow('观看历史', '${Store.history.items.length} 条'),
-                  const SizedBox(height: 12),
-                  SizedBox(
-                    width: double.infinity,
-                    child: OutlinedButton.icon(
-                      onPressed: () async {
-                        final ok = await showDialog<bool>(
-                          context: context,
-                          builder: (ctx) => AlertDialog(
-                            title: const Text('清除全部本地数据？'),
-                            content: const Text('将删除本机的收藏、观看进度与历史记录。此操作不可撤销。'),
-                            actions: [
-                              TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
-                              FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('确认清除')),
-                            ],
-                          ),
-                        );
-                        if (ok == true) {
-                          await Store.clearAllUserData();
-                          if (context.mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已清除本地数据')));
-                          }
-                        }
-                      },
-                      icon: const Icon(Icons.delete_outline, size: 17),
-                      label: const Text('清除全部本地数据'),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-
-            // ---- 关于 ----
-            K.sectionLabel('关于', cs.onSurface),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
+              if (Store.settings.danmakuEnabled)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Container(
-                        width: 42,
-                        height: 42,
-                        decoration: BoxDecoration(color: K.accent, borderRadius: BorderRadius.circular(11)),
-                        alignment: Alignment.center,
-                        child: const Text('K', style: TextStyle(color: Colors.white, fontSize: 24, fontWeight: FontWeight.w700, height: 1.1)),
-                      ),
-                      const SizedBox(width: 12),
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+                      // 不透明度
+                      Row(
                         children: [
-                          const Text('K酱', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
-                          Text('$kAppVersion · 追番客户端', style: Theme.of(context).textTheme.bodySmall?.copyWith(fontSize: 11.5)),
+                          const SizedBox(
+                              width: 64,
+                              child: Text('不透明度',
+                                  style: TextStyle(fontSize: 12.5))),
+                          Expanded(
+                            child: Slider(
+                              value: Store.settings.danmakuOpacity,
+                              min: 0.1,
+                              max: 1.0,
+                              divisions: 18,
+                              label:
+                                  '${(Store.settings.danmakuOpacity * 100).round()}%',
+                              activeColor: K.accent,
+                              onChanged: (v) => Store.settings.setDanmakuOpacity(v),
+                            ),
+                          ),
+                          SizedBox(
+                            width: 44,
+                            child: Text(
+                              '${(Store.settings.danmakuOpacity * 100).round()}%',
+                              style: const TextStyle(fontSize: 12),
+                              textAlign: TextAlign.right,
+                            ),
+                          ),
                         ],
+                      ),
+                      // 字号
+                      Row(
+                        children: [
+                          const SizedBox(
+                              width: 64,
+                              child: Text('弹幕字号',
+                                  style: TextStyle(fontSize: 12.5))),
+                          Expanded(
+                            child: Slider(
+                              value: Store.settings.danmakuFontSize,
+                              min: 10,
+                              max: 40,
+                              divisions: 30,
+                              label:
+                                  '${Store.settings.danmakuFontSize.round()}',
+                              activeColor: K.accent,
+                              onChanged: (v) =>
+                                  Store.settings.setDanmakuFontSize(v),
+                            ),
+                          ),
+                          SizedBox(
+                            width: 44,
+                            child: Text(
+                              '${Store.settings.danmakuFontSize.round()}',
+                              style: const TextStyle(fontSize: 12),
+                              textAlign: TextAlign.right,
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (!Platform.isAndroid)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4, bottom: 8),
+                        child: Text(
+                          '说明：B站弹幕只覆盖其番剧库已收录的作品；'
+                          '未收录的番会显示「未找到弹幕」，不影响播放。',
+                          style: TextStyle(
+                              fontSize: 11,
+                              color: cs.onSurface.withValues(alpha: 0.55)),
+                        ),
                       ),
                     ],
                   ),
-                  const SizedBox(height: 14),
-                  Text(
-                    '数据来源：Bangumi 番组计划（bgm.tv）\n'
-                    '播放来源：各第三方动漫站点的公开资源，仅供个人学习交流使用\n'
-                    '本应用不提供、不存储任何视频内容，所有记录仅保存在本机',
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(height: 1.75),
-                  ),
-                ],
+                ),
+
+              // ---- 弹弹play 凭证（可选，审核通过后填入即生效）----
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+                child: Text(
+                  Platform.isAndroid ? '弹弹play' : '弹弹play（可选 · 待审核）',
+                  style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: cs.onSurface.withValues(alpha: 0.75)),
+                ),
               ),
-            ),
+              if (!Platform.isAndroid)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+                child: Text(
+                  '弹弹play 接口需要开放平台凭证（实测无凭证一律 403）。'
+                  '到 doc.dandanplay.com/open 注册应用，把两项填在这里即可启用；'
+                  '未填写时自动只用 B站。',
+                  style: TextStyle(
+                      fontSize: 11,
+                      color: cs.onSurface.withValues(alpha: 0.55)),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Column(
+                  children: [
+                    TextField(
+                      controller: _danmakuIdCtl,
+                      decoration: const InputDecoration(
+                        labelText: 'AppId',
+                        hintText: '弹弹play开放平台 AppId',
+                        prefixIcon: Icon(Icons.key_outlined, size: 18),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: _danmakuSecretCtl,
+                      obscureText: true,
+                      decoration: const InputDecoration(
+                        labelText: 'AppSecret',
+                        hintText: '弹弹play开放平台 AppSecret',
+                        prefixIcon: Icon(Icons.lock_outline, size: 18),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: FilledButton(
+                        onPressed: () {
+                          Store.settings.setDanmakuCredentials(
+                              _danmakuIdCtl.text, _danmakuSecretCtl.text);
+                          ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(content: Text('弹幕凭证已保存')));
+                        },
+                        child: const Text('保存凭证'),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+
+            if (section == null || section == _SettingsSection.playback) ...[
+              if (!Platform.isAndroid) K.sectionLabel('播放', cs.onSurface),
+              SwitchListTile(
+                title: Text(Platform.isAndroid || Platform.isWindows ? '自动连播' : '播完自动标记已看',
+                    style: const TextStyle(fontSize: 14)),
+                subtitle: Platform.isAndroid ? null : Text(
+                  Platform.isWindows ? '播放结束后自动切换到下一集' : '观看进度超过 80% 或播放结束时自动记录',
+                  style: const TextStyle(fontSize: 11.5),
+                ),
+                value: Store.settings.autoNext,
+                activeThumbColor: K.accent,
+                onChanged: (v) => setState(() => Store.settings.setAutoNext(v)),
+              ),
+              SwitchListTile(
+                title: const Text('广告过滤', style: TextStyle(fontSize: 14)),
+                subtitle: const Text(
+                  '播放前移除已识别的广告分片，包括已核验的同域名中插',
+                  style: TextStyle(fontSize: 11.5),
+                ),
+                value: Store.settings.adFilterEnabled,
+                activeThumbColor: K.accent,
+                onChanged: Store.settings.setAdFilterEnabled,
+              ),
+              if (SuperResolution.supported) ..._superResolutionSettings(),
+            ],
+
+            if (section == null || section == _SettingsSection.appearance) ...[
+              if (!Platform.isAndroid) K.sectionLabel('外观', cs.onSurface),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: SegmentedButton<int>(
+                  segments: const [
+                    ButtonSegment(value: 0, label: Text('跟随系统'), icon: Icon(Icons.brightness_auto, size: 16)),
+                    ButtonSegment(value: 1, label: Text('浅色'), icon: Icon(Icons.light_mode, size: 16)),
+                    ButtonSegment(value: 2, label: Text('深色'), icon: Icon(Icons.dark_mode, size: 16)),
+                  ],
+                  selected: {Store.settings.themeMode},
+                  onSelectionChanged: (s) => Store.settings.setThemeMode(s.first),
+                ),
+              ),
+              // 【v2.2.0】远程主题：合并进「外观」，不再单独占一节；
+              // 补丁状态不对用户展示（仍照常校验/应用/回滚）。
+              Padding(
+                padding: const EdgeInsets.only(left: 16, right: 16, top: 6),
+                child: AnimatedBuilder(
+                  animation: RemoteConfig.instance,
+                  builder: (context, _) {
+                    final rc = RemoteConfig.instance;
+                    final active = rc.activeTheme;
+                    final configured = rc.configuredTheme;
+                    String line;
+                    if (active != null && active.builtin) {
+                      line = '当前：${active.name}（内置配色，常驻）';
+                    } else if (active != null) {
+                      final f = active.from;
+                      final to = active.to;
+                      final range = (f == null && to == null)
+                          ? '长期'
+                          : '${f == null ? "即日" : "${f.month}月${f.day}日"}'
+                              ' – ${to == null ? "长期" : "${to.month}月${to.day}日"}';
+                      line = '生效中：${active.name}（$range）';
+                    } else if (Store.settings.themeChoice == 'default') {
+                      line = configured == null
+                          ? '默认配色（纸墨朱红）'
+                          : '已选择原主题（节日主题「${configured.name}」已关闭）';
+                    } else if (configured != null) {
+                      line = '「${configured.name}」已配置，未到生效时间，当前为默认配色';
+                    } else {
+                      line = '默认配色（纸墨朱红）';
+                    }
+                    final monochrome = useAndroidPresentation || useWindowsPresentation;
+                    if (monochrome) line = active?.name ?? '黑白';
+                    final bad = rc.status == RemoteConfigStatus.error ||
+                        rc.status == RemoteConfigStatus.rolledBack;
+                    final chips = <Widget>[
+                      _themeChip('auto', '自动'),
+                      _themeChip('default', monochrome ? '黑白' : '原主题'),
+                      for (final t in rc.themes)
+                        _themeChip(
+                          t.id,
+                          t.isActiveAt(DateTime.now()) ? t.name : '${t.name}（未到时间）',
+                        ),
+                    ];
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      leading: Icon(Icons.palette_outlined,
+                          size: 20, color: K.accent),
+                      title: const Text('界面主题',
+                          style: TextStyle(fontSize: 14)),
+                      subtitle: Text(line,
+                          style: TextStyle(
+                              fontSize: 11.5,
+                              color: bad ? cs.error : cs.onSurfaceVariant)),
+                      trailing: _remoteChecking
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: KLoadingMark(strokeWidth: 2))
+                          : IconButton(
+                              tooltip: '检查主题更新',
+                              visualDensity: VisualDensity.compact,
+                              onPressed: _checkRemoteConfig,
+                              icon: const Icon(Icons.refresh, size: 18),
+                            ),
+                    ),
+                        Padding(
+                          padding: const EdgeInsets.only(left: 2, bottom: 4),
+                          child: Wrap(spacing: 8, runSpacing: 6, children: chips),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+              ),
+            ],
+
+            if (section == null || section == _SettingsSection.data) ...[
+              if (!Platform.isAndroid) K.sectionLabel('本地数据', cs.onSurface),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Column(
+                  children: [
+                    _dataRow('收藏', '${Store.favorites.map.length} 部'),
+                    _dataRow('进度记录', '${Store.progress.map.length} 部'),
+                    _dataRow('观看历史', '${Store.history.items.length} 条'),
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        onPressed: () async {
+                          final ok = await showDialog<bool>(
+                            context: context,
+                            builder: (ctx) => AlertDialog(
+                              title: const Text('清除全部本地数据？'),
+                              content: const Text('将删除本机的收藏、观看进度与历史记录。此操作不可撤销。'),
+                              actions: [
+                                TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+                                FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('确认清除')),
+                              ],
+                            ),
+                          );
+                          if (ok == true) {
+                            await Store.clearAllUserData();
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已清除本地数据')));
+                            }
+                          }
+                        },
+                        icon: const Icon(Icons.delete_outline, size: 17),
+                        label: const Text('清除全部本地数据'),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+
+            if (section == null || section == _SettingsSection.network) ...[
+              if (!Platform.isAndroid) K.sectionLabel('网络自检', cs.onSurface),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '一次测通数据源、封面图、弹幕三条链路，\n'
+                            '出问题时先点这里，就能看出是哪一段断了。',
+                            style: Theme.of(context)
+                                .textTheme
+                                .bodySmall
+                                ?.copyWith(fontSize: 12, height: 1.5),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        TextButton(
+                          onPressed: _checking ? null : _runSelfCheck,
+                          child: Text(_checking ? '检测中…' : '开始自检'),
+                        ),
+                      ],
+                    ),
+                    if (_checks != null) ...[
+                      const SizedBox(height: 6),
+                      for (final c in _checks!)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 3),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Icon(
+                                c.ok ? Icons.check_circle : Icons.cancel,
+                                size: 15,
+                                color: c.ok ? K.accent : cs.error,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: RichText(
+                                  text: TextSpan(
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      height: 1.45,
+                                      color: cs.onSurface,
+                                    ),
+                                    children: [
+                                      TextSpan(
+                                          text: c.label,
+                                          style: const TextStyle(
+                                              fontWeight: FontWeight.w600)),
+                                      TextSpan(
+                                          text: '  ${c.detail}'
+                                              '${c.ms > 0 ? " · ${c.ms}ms" : ""}',
+                                          style: TextStyle(
+                                              color: c.ok
+                                                  ? cs.onSurfaceVariant
+                                                  : cs.error)),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      const SizedBox(height: 4),
+                      if (!Platform.isAndroid) Text(
+                        '提示：弹幕是**直连** api.dandanplay.net 与 B站 的，'
+                        '不走自建反代；如果这里失败而上面都正常，'
+                        '说明是手机网络到这两个服务的问题。',
+                        style: Theme.of(context)
+                            .textTheme
+                            .bodySmall
+                            ?.copyWith(fontSize: 11, height: 1.5),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(height: 18),
+            ],
+
+            if (section == null || section == _SettingsSection.about) ...[
+              if (!useAndroidPresentation) K.sectionLabel('关于', cs.onSurface),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        // 【项1】应用内 Logo 与桌面图标保持一致（同一张图）
+                        // 走 rootBundle + Image.memory，绕开手工资产阶段的 manifest 问题
+                        const AppLogo(size: 42),
+                        const SizedBox(width: 12),
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text('K酱', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
+                            FutureBuilder<String>(
+                              future: _aboutVersion,
+                              builder: (context, snapshot) {
+                                final version = snapshot.data;
+                                return Text(
+                                  '${version == null || version.isEmpty ? kAppVersion : 'v$version'} · 追番客户端',
+                                  style: Theme.of(context).textTheme.bodySmall?.copyWith(fontSize: 11.5),
+                                );
+                              },
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    if (useAndroidPresentation || useWindowsPresentation) ...[
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(Icons.language_rounded, size: 20),
+                        title: const Text('项目主页'),
+                        trailing: const Icon(Icons.open_in_new_rounded, size: 16),
+                        onTap: () => _openLink('https://kchan.top/'),
+                      ),
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(Icons.code_rounded, size: 20),
+                        title: const Text('源代码'),
+                        subtitle: const Text('点个 Star 支持一下吧'),
+                        trailing: const Icon(Icons.open_in_new_rounded, size: 16),
+                        onTap: () => _openLink('https://github.com/Koyome/kchan'),
+                      ),
+                    ],
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.description_outlined, size: 20),
+                      title: const Text('开源许可'),
+                      trailing: const Icon(Icons.chevron_right, size: 18),
+                      onTap: () => showLicensePage(
+                        context: context,
+                        applicationName: 'K酱',
+                        useRootNavigator: true,
+                      ),
+                    ),
+                    // 【v2.1.12】应用内更新
+                    if (!Platform.isIOS)
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      leading: const Icon(Icons.system_update_alt, size: 20),
+                      title: const Text('检查更新', style: TextStyle(fontSize: 14)),
+                      subtitle: _updateMsg.isEmpty
+                          ? Text(
+                              Platform.isWindows ? '检查 Windows 发布包' : '修 bug、加线路后可直接在应用内升级',
+                              style: const TextStyle(fontSize: 11.5))
+                          : Text(_updateMsg,
+                              style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: _updateMsg.startsWith('更新失败')
+                                      ? cs.error
+                                      : null)),
+                      trailing: _updating
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: KLoadingMark(strokeWidth: 2))
+                          : const Icon(Icons.chevron_right, size: 18),
+                      onTap: _updating ? null : _checkAppUpdate,
+                    ),
+                    // 【项8】问题反馈 + 联系方式 + 口号
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      leading: const Icon(Icons.mail_outline, size: 20),
+                      title: const Text('问题反馈',
+                          style: TextStyle(fontSize: 14)),
+                      subtitle: const Text('2056415316@qq.com',
+                          style: TextStyle(fontSize: 11.5)),
+                      trailing: const Icon(Icons.copy_rounded, size: 16),
+                      onTap: () async {
+                        await Clipboard.setData(
+                            const ClipboardData(text: '2056415316@qq.com'));
+                        if (!mounted) return;
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text('邮箱已复制：2056415316@qq.com'),
+                            duration: Duration(seconds: 2),
+                          ),
+                        );
+                      },
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.only(top: 2, bottom: 4),
+                      child: Text(
+                        '—— 技术宅拯救世界',
+                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                              fontSize: 11.5,
+                              letterSpacing: .3,
+                              color: K.accent.withValues(alpha: .85),
+                            ),
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    // ── 免责声明（简略）──
+                    Text('免责声明',
+                        style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                            fontSize: 13, fontWeight: FontWeight.w700)),
+                    const SizedBox(height: 4),
+                    Text(
+                      '本应用不提供、不存储、不制作任何音视频内容；'
+                      '所有播放地址均来自第三方公开页面，版权归原权利人所有。\n'
+                      '仅供个人学习交流，请于 24 小时内删除，喜欢请支持正版。\n'
+                      '因使用本应用产生的任何后果由使用者自行承担。',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          fontSize: 11.5, height: 1.7,
+                          color: cs.onSurfaceVariant),
+                    ),
+                    const SizedBox(height: 14),
+                    // ── 致谢 ──
+                    Text('致谢',
+                        style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                            fontSize: 13, fontWeight: FontWeight.w700)),
+                    const SizedBox(height: 4),
+                    Text(
+                      '· 番组数据：Bangumi 番组计划（bgm.tv）\n'
+                      '· 弹幕来源：弹弹play、哔哩哔哩\n'
+                      '· 播放内核：libmpv / media_kit、ExoPlayer / fvp\n'
+                      '· 线路规则：Kazumi（KazumiRules）\n'
+                      '· 站点解析：各第三方动漫站点\n'
+                      '· 感谢所有开源作者与无偿维护者',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          fontSize: 11.5, height: 1.75,
+                          color: cs.onSurfaceVariant),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+
+
           ],
         ),
       ),
     );
+  }
+
+  Widget _categoryIndex(ColorScheme cs) => Scaffold(
+    appBar: AppBar(title: const Text('设置')),
+    body: ListView.separated(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
+      itemCount: _SettingsSection.values.length,
+      separatorBuilder: (_, _) => const SizedBox(height: 8),
+      itemBuilder: (context, index) {
+        final section = _SettingsSection.values[index];
+        return Material(
+          color: cs.surfaceContainerHighest,
+          borderRadius: BorderRadius.circular(16),
+          clipBehavior: Clip.antiAlias,
+          child: ListTile(
+            contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 5),
+            leading: SolarIcon(section.icon, fallback: section.fallback),
+            title: Text(section.title, style: const TextStyle(fontWeight: FontWeight.w600)),
+            trailing: Icon(Icons.chevron_right_rounded, color: cs.onSurfaceVariant),
+            onTap: () => Navigator.of(context).push<void>(
+              MaterialPageRoute(builder: (_) => SettingsPage._category(section)),
+            ),
+          ),
+        );
+      },
+    ),
+  );
+
+  List<Widget> _superResolutionSettings() {
+    final settings = Store.settings;
+    final mode = SuperResolutionMode.fromStorage(settings.superResolutionMode);
+    return [
+      ListTile(
+        title: const Text('超分辨率', style: TextStyle(fontSize: 14)),
+        subtitle: Text('Anime4K · ${mode.desc}'),
+        trailing: DropdownButton<SuperResolutionMode>(
+          value: mode == SuperResolutionMode.lightweight && !Platform.isWindows
+              ? SuperResolutionMode.off
+              : mode,
+          items: [
+            for (final option in SuperResolutionMode.values)
+              if (Platform.isWindows || option != SuperResolutionMode.lightweight)
+                DropdownMenuItem(value: option, child: Text(option.label)),
+          ],
+          onChanged: (option) {
+            if (option != null) {
+              settings.setSuperResolutionMode(option.storageValue);
+            }
+          },
+        ),
+      ),
+      SwitchListTile(
+        title: const Text('掉帧时自动降档', style: TextStyle(fontSize: 14)),
+        subtitle: const Text('质量档持续掉帧时切到效率档'),
+        value: settings.superResolutionAutoDowngrade,
+        onChanged: settings.setSuperResolutionAutoDowngrade,
+      ),
+    ];
   }
 
   // ═══════════════ 规则库在线更新（v2.1.0）═══════════════
@@ -765,7 +1110,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   padding: EdgeInsets.symmetric(horizontal: 12),
                   child: SizedBox(
                       width: 16, height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 1.8)),
+                      child: KLoadingMark(strokeWidth: 1.8)),
                 )
               else
                 TextButton(
@@ -835,7 +1180,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   padding: EdgeInsets.symmetric(horizontal: 12),
                   child: SizedBox(
                       width: 16, height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 1.8)),
+                      child: KLoadingMark(strokeWidth: 1.8)),
                 )
               else
                 TextButton(
@@ -893,31 +1238,24 @@ class _SettingsPageState extends State<SettingsPage> {
 
   Widget _sourceGroupSection(ColorScheme cs) {
     final all = SourceRegistry.sources;
+    final activeNames = SourceRegistry.active.map((s) => s.name).toSet();
     // 按大类分组
     final byKind = <SourceKind, List<VideoSource>>{};
     for (final s in all) {
       final c = SourceClassifier.classify(s.rule);
       byKind.putIfAbsent(c.kind, () => []).add(s);
     }
-    final enabledCount = all.where((s) => s.enabled).length;
-    final activeCount = SourceRegistry.active.length;
-    final suppressed = SourceRegistry.suppressedByGroup;
-
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            'K酱本身不存储任何视频，仅聚合各第三方站点的公开播放地址。\n'
-            '规则库共 ${all.length} 条（来自 Kazumi 官方 KazumiRules）；'
-            '当前勾选 $enabledCount 条，因「大类」被关闭而暂不参与聚合的有 $suppressed 条，'
-            '实际参与聚合 $activeCount 条。',
-            style: Theme.of(context).textTheme.bodySmall?.copyWith(height: 1.6),
-          ),
-          const SizedBox(height: 10),
+          // 【v2.1.12】说明与规则库计数文案已按要求移除，只留功能卡片
           // ── 规则库在线更新（v2.1.0）──
           _ruleUpdateCard(cs),
+          const SizedBox(height: 10),
+          Text('已启用 ${activeNames.length} 条 · 已加载 ${all.length} 条',
+              style: Theme.of(context).textTheme.labelMedium),
           const SizedBox(height: 10),
           // ── 追番更新检测（v2.1.0）──
           _followUpdateCard(cs),
@@ -929,7 +1267,7 @@ class _SettingsPageState extends State<SettingsPage> {
             children: [
               ActionChip(
                 avatar: const Icon(Icons.bolt, size: 15),
-                label: const Text('只留实测可用', style: TextStyle(fontSize: 11.5)),
+                label: const Text('仅启用内置实测', style: TextStyle(fontSize: 11.5)),
                 onPressed: () {
                   setState(() {
                     final verified =
@@ -993,7 +1331,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   fontSize: 11, letterSpacing: .8, color: cs.onSurfaceVariant)),
           const SizedBox(height: 6),
           for (final kind in SourceKind.values)
-            _kindGroupTile(kind, byKind[kind] ?? const [], cs),
+            _kindGroupTile(kind, byKind[kind] ?? const [], cs, activeNames),
           const SizedBox(height: 10),
           Text('地区（按网络可达性）',
               style: Theme.of(context).textTheme.labelMedium?.copyWith(
@@ -1019,11 +1357,10 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   /// 一个大类的折叠卡片：开关 + 该类的实测可用数 + 展开看单条源
-  Widget _kindGroupTile(SourceKind kind, List<VideoSource> list, ColorScheme cs) {
+  Widget _kindGroupTile(
+      SourceKind kind, List<VideoSource> list, ColorScheme cs, Set<String> activeNames) {
     final on = SourceRegistry.groupPrefs.allows(kind);
-    final verified = list
-        .where((s) => SourceClassifier.verifiedStats.containsKey(s.name))
-        .length;
+    final active = list.where((s) => activeNames.contains(s.name)).length;
     final expanded = _expandedKinds.contains(kind);
     return Container(
       margin: const EdgeInsets.only(bottom: 8),
@@ -1066,7 +1403,7 @@ class _SettingsPageState extends State<SettingsPage> {
                             style: const TextStyle(
                                 fontSize: 13.5, fontWeight: FontWeight.w600)),
                         Text(
-                          '${list.length} 条 · 实测可用 $verified 条',
+                          '${list.length} 条 · 已启用 $active 条',
                           style: TextStyle(
                               fontSize: 10.5, color: cs.onSurfaceVariant),
                         ),
@@ -1101,7 +1438,8 @@ class _SettingsPageState extends State<SettingsPage> {
                     Text('（该大类暂无规则）',
                         style: TextStyle(fontSize: 11.5, color: cs.outline))
                   else
-                    for (final s in list) _sourceTile(s, cs),
+                    for (final s in list)
+                      _sourceTile(s, cs, active: activeNames.contains(s.name)),
                 ],
               ),
             ),
@@ -1123,6 +1461,31 @@ class _SettingsPageState extends State<SettingsPage> {
     ];
   }
 
+  /// 主题选择 chip：选中态高亮，点击立即切换并持久化
+  Widget _themeChip(String id, String label) {
+    final cs = Theme.of(context).colorScheme;
+    final selected = Store.settings.themeChoice == id;
+    return ChoiceChip(
+      label: Text(label, style: const TextStyle(fontSize: 12)),
+      selected: selected,
+      visualDensity: VisualDensity.compact,
+      showCheckmark: false,
+      selectedColor: K.accent.withValues(alpha: .22),
+      side: BorderSide(
+        color: selected ? K.accent : cs.outlineVariant,
+        width: selected ? 1.2 : .6,
+      ),
+      labelStyle: TextStyle(
+        color: selected ? K.accent : cs.onSurfaceVariant,
+        fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+      ),
+      onSelected: (_) async {
+        await RemoteConfig.instance.selectTheme(id);
+        if (mounted) setState(() {});
+      },
+    );
+  }
+
   Widget _dataRow(String label, String value) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
@@ -1136,25 +1499,23 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  /// 单条源：名称 + 域名 + 实测状态徽标 + 开关
-  ///
-  /// 【v1.9.3】新增「实测」信息（耗时 / 线路数 / 分集数），
-  /// 并把实测失效的源显示为灰色 —— 用户一眼就知道哪些真的能播。
-  Widget _sourceTile(VideoSource s, ColorScheme cs) {
-    final c = SourceClassifier.classify(s.rule);
-    final stat = SourceClassifier.verifiedStats[s.name];
-    final dead = SourceClassifier.knownDead.contains(s.name);
-    final usable = stat != null;
-    final dim = !s.enabled || dead;
+  Widget _sourceTile(VideoSource s, ColorScheme cs, {required bool active}) {
+    final latency = SourceHealth.latencyOf(s.name);
+    final (status, statusColor) = switch ((s.supported, s.enabled, active)) {
+      (false, _, _) => ('当前版本不支持', cs.onSurfaceVariant),
+      (true, false, _) => ('已关闭', cs.onSurfaceVariant),
+      (true, true, false) => ('被分组过滤', cs.onSurfaceVariant),
+      _ when SourceHealth.isDegraded(s.name) => ('近期搜索失败', cs.error),
+      _ when latency != null => ('近期搜索 $latency ms', cs.primary),
+      _ => ('已启用', cs.primary),
+    };
 
     return Container(
       margin: const EdgeInsets.only(bottom: 6),
       padding: const EdgeInsets.fromLTRB(10, 6, 4, 6),
       decoration: BoxDecoration(
         border: Border.all(
-            color: usable
-                ? K.accent.withValues(alpha: .35)
-                : (dead ? cs.outlineVariant : cs.outlineVariant),
+            color: active ? cs.primary.withValues(alpha: .35) : cs.outlineVariant,
             width: .8),
         borderRadius: BorderRadius.circular(K.radiusSm),
       ),
@@ -1172,22 +1533,12 @@ class _SettingsPageState extends State<SettingsPage> {
                         style: TextStyle(
                           fontSize: 13,
                           fontWeight: FontWeight.w500,
-                          color: dim ? cs.onSurface.withValues(alpha: .45) : null,
+                          color: active ? null : cs.onSurfaceVariant,
                         ),
                       ),
                     ),
                     const SizedBox(width: 6),
-                    // 实测徽标
-                    if (usable)
-                      _miniBadge(
-                        '${stat.latencyMs}ms'
-                        '${stat.roads > 1 ? " · ${stat.roads}线路" : ""}',
-                        K.accent,
-                      )
-                    else if (dead)
-                      _miniBadge('实测失效', cs.error.withValues(alpha: .8))
-                    else
-                      _miniBadge('未测', cs.onSurfaceVariant),
+                    _miniBadge(status, statusColor),
                   ],
                 ),
                 const SizedBox(height: 1),
@@ -1205,10 +1556,10 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
           ),
           Switch(
-            value: s.enabled,
+            value: s.enabled && s.supported,
             activeThumbColor: K.accent,
             materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            onChanged: (v) {
+            onChanged: !s.supported ? null : (v) {
               setState(() => SourceRegistry.setEnabled(s.name, v));
               _persistSourcePrefs();
             },

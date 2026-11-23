@@ -121,6 +121,7 @@ class Subject {
 /// 条目详情（含 infobox）
 class SubjectDetail extends Subject {
   final String summary;
+  final Map<String, int> tagCounts;
   final Map<String, String> infobox; // 扁平化后的键值
   final List<String> aliases;
   final String platform;
@@ -141,6 +142,7 @@ class SubjectDetail extends Subject {
     super.totalEpisodes,
     super.tags,
     this.summary = '',
+    this.tagCounts = const {},
     this.infobox = const {},
     this.aliases = const [],
     this.platform = '',
@@ -186,6 +188,17 @@ class SubjectDetail extends Subject {
       }
     }
     final coll = j['collection'] is Map ? j['collection'] as Map<String, dynamic> : const <String, dynamic>{};
+    final rawTags = j['tags'];
+    final tagCounts = <String, int>{};
+    if (rawTags is List) {
+      for (final entry in rawTags.whereType<Map>()) {
+        final name = entry['name'];
+        final count = entry['count'];
+        if (name is String && count is num && count >= 0) {
+          tagCounts[name] = count.toInt();
+        }
+      }
+    }
     return SubjectDetail(
       id: base.id,
       name: base.name,
@@ -199,6 +212,7 @@ class SubjectDetail extends Subject {
       eps: base.eps,
       totalEpisodes: base.totalEpisodes,
       tags: base.tags,
+      tagCounts: tagCounts,
       summary: (j['summary']?.toString() ?? '').trim(),
       infobox: box,
       aliases: aliases,

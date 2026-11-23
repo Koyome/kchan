@@ -19,8 +19,14 @@ library;
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Platform;
 
+import 'android_sniffer.dart';
+import 'ad_detect.dart';
 import 'diag_log.dart';
+import 'playback_probe.dart';
+import 'resolve_gate.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:http/http.dart' as http;
 
 import 'kazumi_rules.dart';
@@ -119,6 +125,13 @@ Future<ResolvedStream> withAdRanges(ResolvedStream s, String referer) async {
   );
 }
 
+/// 广告扫描结果缓存（5 分钟）
+///
+/// 【v2.1.16】换线路 / 重进播放 / 看门狗重建都会重新解析，播放列表没变时
+/// 重复扫描既费流量又拖慢起播；命中缓存直接给区间。
+final Map<String, ({DateTime at, List<({int startMs, int endMs})> ranges})>
+    _adScanMemo = {};
+
 /// 【v1.8.0 · 对齐 Kazumi 的 adBlocker】扫描 HLS 播放列表里的**注入广告块**。
 ///
 /// 背景（实测）：资源站 CDN 会在原片的 m3u8 里插一整块广告分片：
@@ -133,6 +146,14 @@ Future<List<({int startMs, int endMs})>> scanInjectedAds(
   int depth = 0,
 }) async {
   if (depth > 1) return const []; // 主列表只下钻一层，避免循环引用
+  // 【v2.1.16】同一地址 5 分钟内只扫一次：换线路/重进播放/看门狗重建
+  // 都会重新解析，重复扫描既费流量又拖慢起播。
+  final cacheKey = '$playlistUrl|${headers['Referer'] ?? ''}';
+  final memo = _adScanMemo[cacheKey];
+  if (memo != null &&
+      DateTime.now().difference(memo.at) < const Duration(minutes: 5)) {
+    return memo.ranges;
+  }
   final client = http.Client();
   try {
     final res = await client
@@ -150,11 +171,20 @@ Future<List<({int startMs, int endMs})>> scanInjectedAds(
     // 但外层包在 try/catch 里时，异常不会被这个 catch 捕获，
     // 且静态分析会报 unawaited_return_in_try_block —— 属于隐患，补上 await。
     if (!text.contains('#EXTINF') && text.contains('#EXT-X-STREAM-INF')) {
-      final m = RegExp(r'^\s*([^\s#][^\s]*\.m3u8[^\s]*)', caseSensitive: false)
+      // 【v2.1.11 · 修「前贴广告永远识别不到」】
+      //
+      // 这条正则要匹配主列表里的**任意一行**子列表地址，但没开 multiLine 时
+      // Dart 的 `^` 只匹配整个字符串开头 —— 而真实主列表第一行永远是
+      // `#EXTM3U`，所以永远匹配不到子列表 → 只发了主列表一次请求就返回空
+      // → 广告区间永远是 []，自动跳过前贴从来没生效过。
+      final m = RegExp(r'^\s*([^\s#][^\s]*\.m3u8[^\s]*)',
+              caseSensitive: false, multiLine: true)
           .firstMatch(text);
       if (m != null) {
         final sub = Uri.parse(playlistUrl).resolve(m.group(1)!).toString();
-        return await scanInjectedAds(sub, headers, depth: depth + 1);
+        final r = await scanInjectedAds(sub, headers, depth: depth + 1);
+        _adScanMemo[cacheKey] = (at: DateTime.now(), ranges: r);
+        return r;
       }
       return const [];
     }
@@ -165,64 +195,14 @@ Future<List<({int startMs, int endMs})>> scanInjectedAds(
         .where((l) => l.isNotEmpty)
         .toList();
 
-    // 解析成 (时长秒, 是否紧跟 DISCONTINUITY)
-    final segs = <({double dur, bool disc})>[];
-    var pendingDisc = false;
-    for (final l in lines) {
-      if (l.startsWith('#EXT-X-DISCONTINUITY')) {
-        pendingDisc = true;
-        continue;
-      }
-      if (l.startsWith('#EXTINF')) {
-        final d = double.tryParse(l.split(':')[1].split(',')[0]) ?? 0;
-        segs.add((dur: d, disc: pendingDisc));
-        pendingDisc = false;
-      }
-    }
-    if (segs.isEmpty) return const [];
-
-    final injected = text.toLowerCase().contains('ad-injected') ||
-        text.toLowerCase().contains('ad-insert') ||
-        text.toLowerCase().contains('sponsor');
-
-    // ② 找出「被 DISCONTINUITY 包起来的块」：从带 disc 标记的片段开始，
-    //    到下一个带 disc 标记的片段之前结束。
-    final marks = <int>[];
-    for (var i = 0; i < segs.length; i++) {
-      if (segs[i].disc) marks.add(i);
-    }
-    if (marks.length < 2 && !injected) return const [];
-
-    final ranges = <({int startMs, int endMs})>[];
-    var acc = 0.0;
-    final startAt = <double>[];
-    for (final s in segs) {
-      startAt.add(acc);
-      acc += s.dur;
-    }
-    for (var k = 0; k + 1 < marks.length; k++) {
-      final a = marks[k], b = marks[k + 1];
-      final chunk = segs.sublist(a, b);
-      if (chunk.length < 2 || chunk.length > 40) continue;
-      // 判据：时长整齐（最大值-最小值 < 0.05s）→ 典型的广告切片
-      var mn = 1e9, mx = -1e9;
-      for (final c in chunk) {
-        if (c.dur < mn) mn = c.dur;
-        if (c.dur > mx) mx = c.dur;
-      }
-      final uniform = (mx - mn) < 0.05;
-      if (!uniform && !injected) continue;
-      final st = startAt[a], en = startAt[b];
-      if (en - st < 1) continue;
-      ranges.add((
-        startMs: (st * 1000).round(),
-        endMs: (en * 1000).round(),
-      ));
-    }
+    // 统一走「共享的广告识别」（缓存代理剔除广告用的是同一份实现，
+    // 避免两边判据不一致导致「扫到了却没剔」）
+    final ranges = detectAdRanges(text);
     if (ranges.isNotEmpty) {
       kLog('[广告] 播放列表含注入广告 ${ranges.length} 段: '
           '${ranges.map((r) => '${(r.startMs / 1000).toStringAsFixed(1)}~${(r.endMs / 1000).toStringAsFixed(1)}s').join(', ')}');
     }
+    _adScanMemo[cacheKey] = (at: DateTime.now(), ranges: ranges);
     return ranges;
   } catch (_) {
     return const [];
@@ -301,6 +281,15 @@ bool looksLikeAdUrl(String u) {
       l.contains('advert') ||
       l.contains('admaster') ||
       l.contains('/ads/');
+}
+
+void _traceRejectedMedia(String via, String page, String media) {
+  if (!PlaybackProbe.tracingAds) return;
+  PlaybackProbe.log(
+    'AD_REJECT',
+    'via=$via page=${PlaybackProbe.origin(page)} '
+    'media=${PlaybackProbe.origin(media)} rule=looksLikeAdUrl',
+  );
 }
 
 /// 从任意文本里扫出媒体地址（兜底用）
@@ -542,13 +531,39 @@ class DirectHttpResolver {
   }
 
   /// 返回 null 表示这个源用不了纯 HTTP，需要走 WebView
-  Future<ResolvedStream?> tryResolve(String pageUrl, String referer, {String cookie = ''}) async {
+  /// 桌面 UA 拿到空壳（<1KB）时，换**手机 UA** 再抓一次。
+  ///
+  /// 实测 7sefun：同样的播放页，桌面 UA 返回 0 字节（反爬），
+  /// 手机 UA 返回 31KB 正常 HTML —— 只差一个 UA，解析结果天壤之别。
+  Future<String> _fetchWithUaFallback(String pageUrl, Map<String, String> headers) async {
+    Future<String> once(String ua) async {
+      final res = await _c
+          .get(Uri.parse(pageUrl), headers: {...headers, 'User-Agent': ua})
+          .timeout(const Duration(seconds: 12));
+      return utf8.decode(res.bodyBytes, allowMalformed: true);
+    }
+
+    var html = await once(_uaDesktop);
+    if (html.length >= 1024) return html;
     try {
-      final html = await gateAwareGet(pageUrl, (headers) async {
-        final res = await _c
-            .get(Uri.parse(pageUrl), headers: headers)
-            .timeout(const Duration(seconds: 12));
-        return utf8.decode(res.bodyBytes, allowMalformed: true);
+      final mobile = await once(_uaMobile);
+      if (mobile.length > html.length) {
+        kLog('[Resolver] 桌面 UA 只拿到 ${html.length}B，手机 UA 拿到 ${mobile.length}B');
+        html = mobile;
+      }
+    } catch (_) {}
+    return html;
+  }
+
+  Future<ResolvedStream?> tryResolve(
+    String pageUrl,
+    String referer, {
+    String cookie = '',
+    bool noWwwRetried = false,
+  }) async {
+    try {
+      final html = await gateAwareGet(pageUrl, (headers) {
+        return _fetchWithUaFallback(pageUrl, headers);
       }, {
         'User-Agent': _uaDesktop,
         'Accept-Language': 'zh-CN,zh;q=0.9',
@@ -640,6 +655,16 @@ class DirectHttpResolver {
       return null;
     } catch (e) {
       kLog('[Resolver] 纯HTTP解析失败: $e');
+      // 【v2.1.18】有的源把 www 子域打挂了（实测 sorani 的 www 恒 502）：
+      // 失败且主机带 www 时，去掉 www 重试一次。
+      if (!noWwwRetried) {
+        final u = Uri.tryParse(pageUrl);
+        if (u != null && u.host.startsWith('www.')) {
+          final alt = u.replace(host: u.host.substring(4)).toString();
+          kLog('[Resolver] 去 www 重试: $alt');
+          return tryResolve(alt, referer, cookie: cookie, noWwwRetried: true);
+        }
+      }
       return null;
     }
   }
@@ -647,11 +672,8 @@ class DirectHttpResolver {
   /// 从播放页里找出 iframe 播放器地址（下一步交给 WebView）
   Future<String?> findPlayerIframe(String pageUrl, String referer, {String cookie = ''}) async {
     try {
-      final html = await gateAwareGet(pageUrl, (headers) async {
-        final res = await _c
-            .get(Uri.parse(pageUrl), headers: headers)
-            .timeout(const Duration(seconds: 12));
-        return utf8.decode(res.bodyBytes, allowMalformed: true);
+      final html = await gateAwareGet(pageUrl, (headers) {
+        return _fetchWithUaFallback(pageUrl, headers);
       }, {
         'User-Agent': _uaDesktop,
         if (referer.isNotEmpty) 'Referer': referer,
@@ -734,6 +756,30 @@ class DirectHttpResolver {
         return bestUrl;
       }
       return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// jx「云播放器」类 iframe 页（`.../m3u8/?url=age_xxx`）把直链**明文**写在
+  /// HTML 里：`var Vurl = 'https://vip.ffzy-plays.com/..../index.m3u8';`
+  ///
+  /// 也就是说这类"看起来要跑 JS"的源，纯 HTTP 取一次就能拿到 m3u8 ——
+  /// 本轮 AGE 就是靠这个从"解析失败"变成秒开。
+  Future<String?> m3u8FromIframePage(String iframeUrl, String referer) async {
+    try {
+      final html = await gateAwareGet(iframeUrl, (headers) {
+        return _fetchWithUaFallback(iframeUrl, headers);
+      }, {
+        'User-Agent': _uaDesktop,
+        if (referer.isNotEmpty) 'Referer': referer,
+      });
+      final m = RegExp(r"""Vurl["']?\s*[:=]\s*["']([^"']+)["']""").firstMatch(html);
+      final u = m?.group(1)?.trim();
+      if (u != null && u.toLowerCase().contains('.m3u8')) return u;
+      // 兜底：页面里任意一条 m3u8
+      final m2 = RegExp(r"""https?://[^\s"'<>]+\.m3u8[^\s"'<>]*""").firstMatch(html);
+      return m2?.group(0);
     } catch (_) {
       return null;
     }
@@ -873,17 +919,249 @@ class UnsupportedWebViewResolver implements WebViewResolver {
 /// 但带 `manualPageUrl` 的结果，UI 据此提示用户「用浏览器打开」，
 /// 从而彻底避免「点了完全没反应 / 完全看不了」。
 class PlayResolver {
+  /// 【v2.2.0】从剧集页 URL 里提取「本集编号」，给原生嗅探打分用。
+  ///
+  /// 站点常见形态（实测）：
+  ///   `/play/2742-1-1/`    → 1（线路1-第1集）
+  ///   `/episode/01`        → 1
+  ///   `/2023/12345-1.html` → 1
+  ///   `/vodplay/xxx-2-3/`  → 3（线路2-第3集）
+  /// 取「路径里最后一个 1~4 位数字段」，排除年份/分辨率这类明显不是集数的值。
+  static String episodeHintOf(String url) {
+    try {
+      final u = Uri.parse(url);
+      final segs = <String>[
+        ...u.pathSegments,
+        ...u.queryParameters.entries
+            .where((e) => e.key.toLowerCase().contains('ep'))
+            .map((e) => e.value),
+      ];
+      final nums = <int>[];
+      final re = RegExp(r'(?:^|[^0-9])([0-9]{1,4})(?=[^0-9]|$)');
+      for (final s in segs) {
+        for (final m in re.allMatches(s)) {
+          final v = int.tryParse(m.group(1) ?? '');
+          if (v == null) continue;
+          if (v > 1900 && v < 2100) continue;      // 年份
+          if (v == 720 || v == 1080 || v == 2160) continue; // 分辨率
+          nums.add(v);
+        }
+      }
+      if (nums.isEmpty) return '';
+      return nums.last.toString();
+    } catch (_) {
+      return '';
+    }
+  }
+
   final DirectHttpResolver _http = DirectHttpResolver();
   final WebViewResolver webview;
 
-  PlayResolver({required this.webview});
+  PlayResolver({required this.webview, this.isCancelled});
+
+  final bool Function()? isCancelled;
+  bool get _cancelled => isCancelled?.call() ?? false;
+
+  /// 【v2.1.12】多个候选页面并发跑 WebView，谁先给出真地址用谁。
+  ///
+  /// 说明：
+  ///  · 总等待 = **单个** `timeout`（不是 N 个超时相加）；
+  ///  · 广告地址不算命中（继续等其它候选）；
+  ///  · 全部失败/超时返回 null，由调用方回退到「手动播放页」。
+  Future<ResolvedStream?> _raceWebviewCandidates(
+    List<String> candidates, {
+    required String referer,
+    required bool legacy,
+    required Duration timeout,
+    required void Function(String adUrl) onAd,
+  }) async {
+    if (candidates.isEmpty) return null;
+
+    // 【v2.1.12 · 真机教训】候选必须**串行**。
+    //
+    // androidControllerFactory 返回的是播放页那**同一个** WebView，
+    // 两个候选并发会互相抢导航，还可能各自触发一次播放 ——
+    // 表现就是「解析不稳定」+「两路声音叠加」。
+    // 速度交给原生嗅探（请求层拦截），不靠并发抢时间。
+    for (final target in candidates) {
+      if (_cancelled || !webview.available) break;
+      kLog('[Resolver] 解析候选: $target');
+      try {
+        final s = await webview.resolve(
+          target,
+          referer: referer,
+          legacy: legacy,
+          timeout: timeout,
+        );
+        if (!s.isEmpty) {
+          if (looksLikeAdUrl(s.url)) {
+            _traceRejectedMedia('webview', target, s.url);
+            onAd(s.url);
+            continue;
+          }
+          return s;
+        }
+      } catch (e) {
+        kLog('[Resolver] WebView 尝试失败 ($target): $e');
+      }
+    }
+    return null;
+  }
+
+  /// 【v2.1.18 · 源站修复】已知坏掉的主机 → 可用主机。
+  ///
+  /// 实测 `www.sorani.net` 一律 **502 Bad Gateway**（不带 www 的 `sorani.net`
+  /// 正常返回 200），而规则里 episodePage 用的是 www —— 这就是 sorani
+  /// 「解析几乎必失败」的直接原因之一。上游规则更新会覆盖本地 JSON，
+  /// 所以这里再做一层运行时兜底，保证规则被覆盖后依然能用。
+  static const Map<String, String> _hostFixups = {
+    'www.sorani.net': 'sorani.net',
+  };
+
+  /// 把已知坏主机替换成可用主机（对 URL 与 Referer 都适用）
+  static String applyHostFixup(String url) {
+    if (url.isEmpty) return url;
+    try {
+      final u = Uri.parse(url);
+      final fixed = _hostFixups[u.host];
+      if (fixed == null) return url;
+      final out = u.replace(host: fixed).toString();
+      if (out != url) {
+        kLog('[Resolver] 主机修复: ${u.host} → $fixed');
+      }
+      return out;
+    } catch (_) {
+      return url;
+    }
+  }
+
+  /// 只走 WebView 的解析（给「播放页是 SPA」的源用）。
+  ///
+  /// 与主流程共用同一把并发闸门与候选逻辑，区别只是**不做纯 HTTP 探测**：
+  /// sorani 这类站点的播放页首屏就要 15 秒，HTML 里又没有媒体地址，
+  /// HTTP 探测纯属浪费超时预算。
+  Future<ResolvedStream?> _webviewOnly(
+    KazumiRule rule,
+    String episodeUrl,
+    String referer, {
+    required bool legacy,
+    required Duration timeout,
+    required bool background,
+  }) async {
+    if (_cancelled || !webview.available) return null;
+
+    // 【v2.1.19 · 实测结论】SPA 源**不要**先嗅探：
+    // sorani 的直链是**短时效签名地址**（实测解析后 20 秒就 403「已经过期」），
+    // 嗅探 12 秒基本必然不命中，反而把有效期耗光 → 拿到地址也已过期。
+    // 直接进 WebView，把总耗时压到最低。
+
+    final lock = ResolveGate.instance
+        .acquire(foreground: !background, wait: const Duration(seconds: 25));
+    var held = lock != null;
+    if (lock != null) {
+      try {
+        await lock;
+      } catch (_) {
+        held = false;
+      }
+    }
+    if (!held && !kIsWeb && Platform.isWindows) return null;
+    ResolvedStream? hit;
+    try {
+      hit = await _raceWebviewCandidates(
+        [episodeUrl],
+        referer: referer,
+        legacy: legacy,
+        timeout: timeout,
+        onAd: (u) => kLog('[Resolver] WebView 命中是广告地址，弃用: $u'),
+      );
+    } finally {
+      if (held) ResolveGate.instance.release();
+    }
+    if (hit == null || hit.isEmpty) return null;
+    kLog('[Resolver] WebView（SPA 直入）命中: ${hit.url}');
+    return ResolvedStream(
+      url: hit.url,
+      type: hit.type,
+      headers: {
+        ...hit.headers,
+        if (referer.isNotEmpty && !hit.headers.containsKey('Referer'))
+          'Referer': referer,
+        // CDN 常按 UA 判定；带手机 UA 与 Referer 一起过防盗链
+        if (!hit.headers.containsKey('User-Agent')) 'User-Agent': _uaMobile,
+      },
+      via: hit.via.isEmpty ? 'WebView 解析' : hit.via,
+      manualPageUrl: episodeUrl,
+    );
+  }
 
   Future<ResolvedStream> resolveEpisode({
     required String episodeUrl,
     required KazumiRule rule,
     Duration webviewTimeout = const Duration(seconds: 25),
+    /// 【v2.1.12】后台预取专用：跳过原生嗅探（它要占 2.5 秒且会抢带宽）
+    bool background = false,
   }) async {
-    final referer = rule.referer.isNotEmpty ? rule.referer : rule.baseURL;
+    final raw = await _resolveEpisodeCore(
+      episodeUrl: episodeUrl,
+      rule: rule,
+      webviewTimeout: webviewTimeout,
+      background: background,
+    );
+    if (_cancelled) return const ResolvedStream(url: '');
+    return _sanitizeReferer(raw);
+  }
+
+  /// 【v2.2.0 · DM84 修复】这些视频 CDN 的防盗链是「禁止带 Referer」而不是「验证 Referer」。
+  ///
+  /// 实测（curl + 真机）：
+  ///   groupvideo.photo.qq.com（DM84 的腾讯群视频 CDN）
+  ///     · 不带 Referer → 200 OK, 58MB, video/mp4 ✅
+  ///     · 任何 Referer（hhjx.hhplayer.com / dmbus.cc / 空串）→ **404** ❌
+  ///
+  /// 解析器默认把解析页的 Referer 传给视频地址（对绝大多数 CDN 是对的），
+  /// 但对这类「反 Referer」CDN 反而致命 —— mpv 拿到地址后 Failed to open，
+  /// 然后触发同源重试 → 又解析 → 又 404 → 死循环。
+  /// 这里在返回给播放器之前把 Referer 剥掉。
+  static ResolvedStream _sanitizeReferer(ResolvedStream s) {
+    if (s.isEmpty) return s;
+    final host = Uri.tryParse(s.url)?.host.toLowerCase() ?? '';
+    if (host.isEmpty) return s;
+    const noReferer = [
+      'groupvideo.photo.qq.com',
+      'video.dispatch.tc.qq.com',
+      'ugc.video.qq.com',
+    ];
+    final hit = noReferer.any((p) => host == p || host.endsWith('.$p'));
+    if (!hit) return s;
+    final cleaned = <String, String>{
+      for (final e in s.headers.entries)
+        if (e.key.toLowerCase() != 'referer') e.key: e.value,
+    };
+    if (cleaned.length == s.headers.length) return s;
+    kLog('[Resolver] $host 防盗链=禁带 Referer（实测 404），已剥离，'
+        '否则 mpv Failed to open');
+    return ResolvedStream(
+      url: s.url,
+      type: s.type,
+      headers: cleaned,
+      via: s.via,
+      manualPageUrl: s.manualPageUrl,
+      adRanges: s.adRanges,
+    );
+  }
+
+  Future<ResolvedStream> _resolveEpisodeCore({
+    required String episodeUrl,
+    required KazumiRule rule,
+    Duration webviewTimeout = const Duration(seconds: 25),
+    bool background = false,
+  }) async {
+    // 【v2.1.18】坏主机修复（sorani 的 www 恒 502）
+    if (_cancelled) return const ResolvedStream(url: '');
+    episodeUrl = applyHostFixup(episodeUrl);
+    final referer = applyHostFixup(
+        rule.referer.isNotEmpty ? rule.referer : rule.baseURL);
     final legacy = rule.useLegacyParser || rule.api == '1';
     kLog('[Resolver] 解析 ${rule.name} 的 $episodeUrl (legacy=$legacy)');
 
@@ -900,47 +1178,167 @@ class PlayResolver {
       }
     }
 
-    // ── ① 纯 HTTP：页面里直接有媒体地址 ──
-    ResolvedStream? jxHint; // jx 云播：已知播放器地址，但必须跑 JS
-    try {
-      final httpHit = await _http.tryResolve(episodeUrl, referer, cookie: rule.cookie);
-      // 【v1.8.0 实测】站点会把**广告视频**直接写在播放页里（实测 sbdl.cc /
-      // 7sefun 都命中 v1.adkwai.com 的 .mp4）。这类地址能播但播的是广告，
-      // 不能当命中 → 判为广告后继续走浏览器解析找真正的正片地址。
-      // （判定函数已提升为模块级 `looksLikeAdUrl`，WebView 路径共用。）
-      if (httpHit != null && !httpHit.isEmpty) {
-        if (looksLikeAdUrl(httpHit.url)) {
-          kLog('[Resolver] 纯HTTP命中的是广告地址，弃用: ${httpHit.url}');
-        } else {
-          kLog('[Resolver] 纯HTTP命中: ${httpHit.url}');
-          return httpHit;
-        }
-      }
-      // 【实测新增】jx 云播源：tryResolve 会把「已推导出的播放器地址」
-      // 放在 manualPageUrl 里（url 为空）。记下来，直接当 WebView 的首选目标，
-      // 省掉一次 findPlayerIframe 抓取，命中率也更高。
-      if (httpHit != null && httpHit.isEmpty && httpHit.manualPageUrl != null) {
-        jxHint = httpHit;
-        kLog('[Resolver] jx 云播地址: ${httpHit.manualPageUrl}');
-      }
-    } catch (e) {
-      kLog('[Resolver] 纯HTTP异常: $e');
+    // 【v2.1.18 · 解析提速】API 型 SPA（search/chapter 都走 JSON 接口，
+    // 播放页是前端渲染）——播放页 HTML 里**不可能**有媒体地址，
+    // 再去抓一次（实测 sorani 一次要 15 秒）纯属浪费，还会把超时全部吃掉。
+    // 这类源直接进 WebView。
+    // 【v2.1.19 · sorani 提速】分集走 JSON 接口的源（sorani / xfdmnext / milimili …），
+    // 播放页是纯前端渲染的 SPA：实测 sorani 一次首字节就要 15 秒，
+    // 且 HTML 里**不可能**有媒体地址 —— 再去抓一次白白浪费 15~30 秒，
+    // 还会把 WebView 的超时预算吃光。这类源直接进 WebView。
+    final apiChapterSpa =
+        rule.usesApiChapter && !rule.chapterApiConfig.request.isEmpty;
+    if (apiChapterSpa) {
+      kLog('[Resolver] 分集走 API 的 SPA 源：跳过纯 HTTP 探测');
+
+      final hit = await _webviewOnly(rule, episodeUrl, referer,
+          legacy: legacy, timeout: webviewTimeout, background: background);
+      if (hit != null) return hit;
+      return ResolvedStream(
+        url: '',
+        headers: {if (referer.isNotEmpty) 'Referer': referer},
+        via: '需 WebView（SPA）',
+        manualPageUrl: episodeUrl,
+      );
     }
 
-    // ── ② 找出播放器 iframe（jx 已推导出就跳过） ──
-    String? iframeUrl = jxHint?.manualPageUrl;
-    if (iframeUrl == null || iframeUrl.isEmpty) {
-      try {
-        iframeUrl = await _http.findPlayerIframe(episodeUrl, referer, cookie: rule.cookie);
-      } catch (_) {}
-      kLog('[Resolver] 播放器 iframe: $iframeUrl');
+    // 【v2.2.0 · DM84 提速】tryResolve 和 findPlayerIframe **并行**跑。
+    //
+    // 原来是串行：先 tryResolve（拿页面找直链，~1.2s）→ 没有再
+    // findPlayerIframe（**再取一次同一页**找 iframe，~1.2s）= 白等 1.2 秒。
+    // 两个函数互不依赖（各自独立取页、各自解析），并行完全不冲突；
+    // 谁先有用谁的结果：直链命中直接返回，否则用 iframe 进 WebView。
+    ResolvedStream? httpHit;
+    String? iframeFound;
+    await Future.wait([
+      _http
+          .tryResolve(episodeUrl, referer, cookie: rule.cookie)
+          .then((v) => httpHit = v)
+          .catchError((e) {
+        kLog('[Resolver] 纯HTTP异常: $e');
+        return null;
+      }),
+      _http
+          .findPlayerIframe(episodeUrl, referer, cookie: rule.cookie)
+          .then((v) => iframeFound = v)
+          .catchError((_) => null),
+    ]);
+    if (_cancelled) return const ResolvedStream(url: '');
+    // 【v1.8.0 实测】站点会把**广告视频**直接写在播放页里（实测 sbdl.cc /
+    // 7sefun 都命中 v1.adkwai.com 的 .mp4）。这类地址能播但播的是广告，
+    // 不能当命中 → 判为广告后继续走浏览器解析找真正的正片地址。
+    if (httpHit != null && !httpHit!.isEmpty) {
+      if (looksLikeAdUrl(httpHit!.url)) {
+        _traceRejectedMedia('http', episodeUrl, httpHit!.url);
+        kLog('[Resolver] 纯HTTP命中的是广告地址，弃用: ${httpHit!.url}');
+      } else {
+        kLog('[Resolver] 纯HTTP命中: ${httpHit!.url}');
+        return httpHit!;
+      }
+    }
+    // jx 云播：已知播放器地址，但必须跑 JS
+    ResolvedStream? jxHint;
+    if (httpHit != null && httpHit!.isEmpty && httpHit!.manualPageUrl != null) {
+      jxHint = httpHit;
+      kLog('[Resolver] jx 云播地址: ${httpHit!.manualPageUrl}');
+    }
+
+    // ── ② 播放器 iframe（并行结果已在 iframeFound 里） ──
+    String? iframeUrl = jxHint?.manualPageUrl ?? iframeFound;
+    if (iframeUrl != null && iframeUrl.isNotEmpty) {
+      kLog('[Resolver] 播放器 iframe（并行命中）: $iframeUrl');
+      // 【2026-11-15】先试「iframe 页里有明文 m3u8」这条路（jx 的 /m3u8/ 就是），
+      // 命中直接起播，省掉整段 WebView 解析。
+      final direct = await _http.m3u8FromIframePage(iframeUrl, referer);
+      if (direct != null &&
+          direct.toLowerCase().contains('.m3u8')) {
+        if (looksLikeAdUrl(direct)) {
+          _traceRejectedMedia('iframe', iframeUrl, direct);
+        } else {
+          kLog('[Resolver] iframe 页内直链命中: $direct');
+          return ResolvedStream(
+            url: direct,
+            type: 'application/x-mpegURL',
+            headers: _http._headersFor(direct, referer),
+            via: 'iframe页内直链',
+          );
+        }
+      }
     }
 
     // 兜底页面：iframe 优先（那是真正能播的页面），其次原始播放页
     final manual = (iframeUrl != null && iframeUrl.isNotEmpty) ? iframeUrl : episodeUrl;
 
+    // ══════════════════════════════════════════════════════════════════
+    // 【v2.1.12 · Android 原生嗅探】对齐电脑端 CDP 的能力
+    //
+    // JS 钩子进不了跨域 iframe，只能靠「让页面播放」来触发请求 ——
+    // 那正是「声音先出来 / 声音重叠」的根源。
+    //
+    // 原生 WebView 的 `shouldInterceptRequest` 能看到**每一个**请求
+    // （含跨域 iframe），命中 .m3u8/.mp4 立刻回传并当场销毁 WebView：
+    //   · 不需要页面真的播放出声音
+    //   · 不需要等 11 秒超时
+    // 拿不到再回退下面的旧方案（fvp/浏览器兜底仍然保留）。
+    // ══════════════════════════════════════════════════════════════════
+    // 【v2.1.12】已经发现 jx 播放器 iframe 时，嗅探必然不命中（地址在跨域
+    // iframe 里、要跑 JS 才出现），再等 2.5 秒纯属浪费 —— 直接跳过。
+    // 【v2.1.12】停用原生嗅探：
+    // 它允许自动播放（否则抓不到地址），等于又开了一路音源 ——
+    // 「关掉视频后还有声音」就是它和解析 WebView 一起造成的。
+    // 现在解析统一走「纯 HTTP + 解析 WebView（注入静音 + 拿到即清空）」。
+    final needBrowser = iframeUrl != null && iframeUrl.isNotEmpty;
+    // 【v2.2.0】重新启用原生嗅探（用户要求「加强原生嗅探，拿到正确的那一集」）。
+    //
+    // 以前禁用它是因为它会出声；现在原生侧做了两件事：
+    //   ① onPageStarted 就给 HTMLMediaElement.play 挂静音钩子（播放即静音）；
+    //   ② 命中后立刻 destroy WebView。
+    // 另外加了「集数提示 + 打分窗口」：不会再把预告/下一集/广告当成目标。
+    if (!_cancelled && !kIsWeb && Platform.isAndroid && !background && !needBrowser) {
+      final swNative = Stopwatch()..start();
+      // 嗅探要么很快命中（请求一发出就能看到），要么就不会命中。
+      // 给它 5 秒上限，避免和后面的 WebView 串行叠加成 20 秒。
+      // 【v2.1.12】嗅探靠请求层拦截，命中是**秒级**的；
+      // 等 5 秒纯属浪费（每个失败线路都白等）。压到 2.5 秒。
+      // 【v2.2.0】窗口 1.8s / 上限 2.0s：实测命中的都在 1s 内，
+      // 没命中就是没命中，不能让每条线路白等 2.5s。
+      final snifferTimeout = webviewTimeout > const Duration(milliseconds: 2000)
+          ? const Duration(milliseconds: 2000)
+          : webviewTimeout;
+      final hour = PlayResolver.episodeHintOf(episodeUrl);
+      final hit = await AndroidSniffer.sniff(
+        episodeUrl,
+        timeout: snifferTimeout,
+        hint: hour,
+      );
+      if (_cancelled) return const ResolvedStream(url: '');
+      // 【v2.2.0】埋点：命中率与耗时直接看日志就知道这条通道值不值得留
+      kLog('[嗅探] ${hit == null ? "未命中" : "命中"}'
+          '（${swNative.elapsedMilliseconds}ms，集数提示="$hour"，页面='
+          '${Uri.tryParse(episodeUrl)?.host}）');
+      if (hit != null && hit.isNotEmpty) {
+        if (looksLikeAdUrl(hit)) {
+          _traceRejectedMedia('nativeSniffer', episodeUrl, hit);
+          kLog('[Resolver] 原生嗅探命中的是广告地址，弃用: $hit');
+        } else {
+          kLog('[Resolver] 原生嗅探命中: $hit（${swNative.elapsedMilliseconds}ms）');
+          return ResolvedStream(
+            url: hit,
+            type: hit.toLowerCase().contains('.m3u8')
+                ? 'application/x-mpegURL'
+                : 'video/mp4',
+            headers: {if (referer.isNotEmpty) 'Referer': referer},
+            via: '原生嗅探',
+            manualPageUrl: manual,
+          );
+        }
+      } else {
+        kLog('[Resolver] 原生嗅探未命中（${swNative.elapsedMilliseconds}ms），回退 WebView');
+      }
+    }
+
     // ── ③ WebView 解析 ──
-    if (webview.available) {
+    if (!_cancelled && webview.available) {
       // 【实测更正 · 很重要】
       // 早前以为「把 jx 播放器地址作为顶层文档加载成功率最高」，**这是错的**。
       // 实测抓 `player.gugu3.com` 的源码发现它开头就有反盗链检查：
@@ -952,48 +1350,70 @@ class PlayResolver {
       // （Kazumi 的 useWebview 走的也是这个路径：加载播放页，而不是播放器页。）
       //
       // jx 地址作为第二候选，只对**没有反盗链**的播放器有效，留着不吃亏。
+      // 【v2.1.12】安卓上只试原始播放页。
+      //
+      // 实测 jx 播放器页（如 lmm85）有反盗链：直接加载会被它自己跳走，
+      // 必然等满一整个超时；在手机上叠加起来就是「一条坏线路 20+ 秒」。
+      // 桌面端仍保留双候选（那边的 CDP 能处理）。
+      // 【v2.1.19 · 提速关键】直接**先加载 jx 播放器页**：
+      // 实测 moonci 播放页里 `<player/?url=<jx>>` 这层是站内代理（同源），
+      // 它几秒内就会去拉 mp4；而外层播放页要等整页渲染，常常 10s+。
+      // 失败再回退原始播放页（原来的顺序），稳快兼顾。
       final candidates = <String>[
-        episodeUrl, // 首选：原始播放页（iframe 上下文，绕过 self!==top 反盗链）
         if (iframeUrl != null && iframeUrl.isNotEmpty) iframeUrl,
+        episodeUrl,
       ];
       final tried = <String>{};
       // WebView 命中的广告地址（记录下来：所有候选都只出广告时，至少要告诉
       // 用户「这个源的正片地址没解析出来」，而不是拿广告充数）
       final adHits = <String>[];
-      for (final target in candidates) {
-        if (target.isEmpty || !tried.add(target)) continue;
+      // 【v2.1.12 · 解析提速】候选页面**并发**解析。
+      //
+      // 旧实现串行：先原播放页（等满一个超时），再 jx 播放器页（再等一个）。
+      // 手机端超时 11 秒 → 最坏 22 秒以上，用户全程盯着「解析播放地址…」。
+      // 现在两条同时开跑，谁先给出**非广告**地址就用谁。
+      // 【v2.1.18 · 解析闸门】WebView 全局串行，避免并发把彼此的超时预算吃光
+      ResolvedStream? hit;
+      final lock = ResolveGate.instance
+          .acquire(foreground: !background, wait: const Duration(seconds: 25));
+      var held = lock != null;
+      if (lock != null) {
         try {
-          final s = await webview.resolve(
-            target,
+          await lock;
+        } catch (_) {
+          held = false; // 排队超时：按「没拿到锁」处理，不阻塞用户
+        }
+      }
+      try {
+        if (held || kIsWeb || !Platform.isWindows) {
+          hit = await _raceWebviewCandidates(
+            candidates.where((c) => c.isNotEmpty && tried.add(c)).toList(),
             referer: referer,
             legacy: legacy,
             timeout: webviewTimeout,
+            onAd: (u) {
+              kLog('[Resolver] WebView 命中是广告地址，弃用: $u');
+              adHits.add(u);
+            },
           );
-          if (!s.isEmpty) {
-            // 【v1.9.3】过滤广告：实测「星际牛仔」那次，正片还没嗅探到，
-            // 先来的 v1.adkwai.com 广告 mp4 就被当成命中直接起播了。
-            if (looksLikeAdUrl(s.url)) {
-              kLog('[Resolver] WebView 命中的是广告地址，弃用: ${s.url}');
-              adHits.add(s.url);
-              continue; // 试下一个候选目标
-            }
-            kLog('[Resolver] WebView 命中: ${s.url}');
-            return ResolvedStream(
-              url: s.url,
-              type: s.type,
-              headers: {
-                ...s.headers,
-                // 解析器若已给出更精确的 Referer（如 jx 清单域名）就别覆盖
-                if (referer.isNotEmpty && !s.headers.containsKey('Referer'))
-                  'Referer': referer,
-              },
-              via: s.via.isEmpty ? 'WebView 解析' : s.via,
-              manualPageUrl: manual,
-            );
-          }
-        } catch (e) {
-          kLog('[Resolver] WebView 尝试失败 ($target): $e');
         }
+      } finally {
+        if (held) ResolveGate.instance.release();
+      }
+      if (hit != null && !hit.isEmpty) {
+        kLog('[Resolver] WebView 命中: ${hit.url}');
+        return ResolvedStream(
+          url: hit.url,
+          type: hit.type,
+          headers: {
+            ...hit.headers,
+            // 解析器若已给出更精确的 Referer（如 jx 清单域名）就别覆盖
+            if (referer.isNotEmpty && !hit.headers.containsKey('Referer'))
+              'Referer': referer,
+          },
+          via: hit.via.isEmpty ? 'WebView 解析' : hit.via,
+          manualPageUrl: manual,
+        );
       }
       if (adHits.isNotEmpty) {
         kLog('[Resolver] 该源只解析到 ${adHits.length} 个广告地址，未找到正片 → 判为失败');

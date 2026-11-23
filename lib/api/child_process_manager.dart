@@ -98,7 +98,12 @@ class ChildProcessManager {
       if (_tracked[i].reaped) return;
       _tracked[i].reaped = true;
     }
-    await killTree(pid, tag: tag);
+    final tracked = i < 0 ? null : _tracked[i];
+    try {
+      await killTree(pid, tag: tag);
+    } finally {
+      if (tracked != null) _tracked.remove(tracked);
+    }
   }
 
   /// 回收**所有**已登记且尚未释放的进程（应用退出时调用）
@@ -107,10 +112,8 @@ class ChildProcessManager {
     if (pending.isEmpty) return;
     kLog('[进程] 开始回收 ${pending.length} 个子进程树');
     for (final t in pending) {
-      t.reaped = true;
-      await killTree(t.pid, tag: t.tag);
+      await release(t.pid, tag: t.tag);
     }
-    _tracked.clear();
   }
 
   /// 清扫**上一次运行遗留**的浏览器进程。

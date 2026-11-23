@@ -4,15 +4,21 @@ library;
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import '../widgets/loading.dart';
 
 import '../api/follow_updates.dart';
+import '../api/subject_scores.dart';
 import '../store/local_store.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import 'detail_page.dart';
 
 class LibraryPage extends StatefulWidget {
-  const LibraryPage({super.key});
+  const LibraryPage({super.key, this.embedded = false});
+
+  /// 嵌入「我的」页时不再自带 AppBar，只用一条细工具条
+  final bool embedded;
+
   @override
   State<LibraryPage> createState() => _LibraryPageState();
 }
@@ -69,32 +75,28 @@ class _LibraryPageState extends State<LibraryPage> {
   }
   }
 
+  List<Widget> _actions() => [
+        IconButton(
+          onPressed: _scanning ? null : _scan,
+          icon: _scanning
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: KLoadingMark(strokeWidth: 2),
+                )
+              : const Icon(Icons.refresh, size: 20),
+          tooltip: '检测新一集',
+        ),
+        if (!useAndroidPresentation) IconButton(
+          onPressed: () => setState(() => _grid = !_grid),
+          icon: Icon(_grid ? Icons.view_list_outlined : Icons.grid_view_outlined, size: 20),
+          tooltip: _grid ? '列表' : '网格',
+        ),
+      ];
+
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        titleSpacing: 16,
-        title: const Text('追番'),
-        actions: [
-          IconButton(
-            onPressed: _scanning ? null : _scan,
-            icon: _scanning
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : const Icon(Icons.refresh, size: 20),
-            tooltip: '检测新一集',
-          ),
-          IconButton(
-            onPressed: () => setState(() => _grid = !_grid),
-            icon: Icon(_grid ? Icons.view_list_outlined : Icons.grid_view_outlined, size: 20),
-            tooltip: _grid ? '列表' : '网格',
-          ),
-        ],
-      ),
-      body: AnimatedBuilder(
+    final body = AnimatedBuilder(
         animation: Listenable.merge([Store.favorites, Store.progress, Store.followUpdates]),
         builder: (context, _) {
           final target = _statusFor(_tab);
@@ -139,16 +141,113 @@ class _LibraryPageState extends State<LibraryPage> {
                         title: '追番列表还是空的',
                         sub: '在番剧详情页选择「在看 / 想看」即可加入',
                       )
-                    : (_grid ? _gridView(list) : _listView(list)),
+                    : useAndroidPresentation || (useWindowsPresentation && !_grid)
+                        ? _posterList(list)
+                        : (_grid ? _gridView(list) : _listView(list)),
               ),
             ],
           );
         },
-      ),
+      );
+
+    if (!widget.embedded) {
+      return Scaffold(
+        appBar: AppBar(
+          titleSpacing: 16,
+          title: const Text('追番'),
+          actions: _actions(),
+        ),
+        body: body,
+      );
+    }
+    return Column(
+      children: [
+        SizedBox(
+          height: 32,
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: _actions(),
+          ),
+        ),
+        Expanded(child: body),
+      ],
+    );
+  }
+
+  Widget _posterList(List<FavEntry> entries) {
+    final windows = useWindowsPresentation;
+    return ListView.separated(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+      itemCount: entries.length,
+      separatorBuilder: (_, _) => const SizedBox(height: 8),
+      itemBuilder: (context, index) {
+        final entry = entries[index];
+        final subject = entry.subject;
+        final progress = Store.progress.map[subject.id];
+        final episodes = subject.totalEpisodes > 0 ? subject.totalEpisodes : subject.eps;
+        final update = Store.followUpdates.of(subject.id);
+        final theme = Theme.of(context);
+        if (subject.score <= 0) SubjectScores.instance.observe([subject.id]);
+        return Card(
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: () => _open(context, entry),
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Stack(
+                    children: [
+                      KCover(url: subject.images.cover, width: windows ? 84 : 62, height: windows ? 118 : 87, radius: 8, subjectId: subject.id),
+                      if (update?.hasUpdate == true)
+                        const Positioned(right: 5, top: 5, child: _NewEpisodeDot(size: 11)),
+                    ],
+                  ),
+                  const SizedBox(width: 13),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(subject.displayName, style: windows
+                            ? theme.textTheme.titleMedium?.copyWith(fontSize: 18, fontWeight: FontWeight.w600)
+                            : theme.textTheme.titleSmall),
+                        const SizedBox(height: 4),
+                        AnimatedBuilder(
+                          animation: SubjectScores.instance,
+                          builder: (_, _) {
+                            final score = SubjectScores.instance.scoreOf(subject.id, subject.score);
+                            return Text(
+                              score > 0 ? '评分 ${score.toStringAsFixed(1)}' : '暂无评分',
+                              style: windows ? theme.textTheme.bodyMedium : theme.textTheme.bodySmall,
+                            );
+                          },
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          [
+                            entry.status.label,
+                            if (update != null && update.hasUpdate)
+                              '更新至第 ${_fmtSort(update.latestSort)} 集'
+                            else if (episodes > 0 && progress != null)
+                              '已看 ${progress.watchedCount}/$episodes 集',
+                          ].join(' · '),
+                          style: theme.textTheme.bodySmall,
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 
   Widget _gridView(List<FavEntry> list) {
+    if (useWindowsPresentation) return _windowsGrid(list);
     return GridView.builder(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
       gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
@@ -198,7 +297,7 @@ class _LibraryPageState extends State<LibraryPage> {
                 padding: const EdgeInsets.only(top: 3),
                 child: Text(
                   '更新至第 ${_fmtSort(upd.latestSort)} 集',
-                  style: const TextStyle(fontSize: 10, color: K.accent, height: 1.3),
+                  style: TextStyle(fontSize: 10, color: K.accent, height: 1.3),
                 ),
               )
             else if (total > 0 && prog != null)
@@ -210,6 +309,48 @@ class _LibraryPageState extends State<LibraryPage> {
         );
       },
     );
+  }
+
+  Widget _windowsGrid(List<FavEntry> list) {
+    const gap = 14.0;
+    return LayoutBuilder(builder: (context, constraints) {
+      final width = (constraints.maxWidth - 32).clamp(1.0, double.infinity);
+      final columns = (width / SubjectCard.windowsTargetWidth).round().clamp(1, 16);
+      final cellWidth = (width - (columns - 1) * gap) / columns;
+      return GridView.builder(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: columns,
+          crossAxisSpacing: gap,
+          mainAxisSpacing: gap,
+          mainAxisExtent: SubjectCard.gridHeightFor(context, cellWidth) +
+              MediaQuery.textScalerOf(context).scale(16) + 8,
+        ),
+        itemCount: list.length,
+        itemBuilder: (_, index) {
+          final entry = list[index];
+          final subject = entry.subject;
+          final progress = Store.progress.map[subject.id];
+          final total = subject.totalEpisodes > 0 ? subject.totalEpisodes : subject.eps;
+          final update = Store.followUpdates.of(subject.id);
+          final info = update?.hasUpdate == true
+              ? '更新至第 ${_fmtSort(update!.latestSort)} 集'
+              : (total > 0 && progress != null ? '${progress.watchedCount} / $total 集' : '');
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SubjectCard(subject: subject, width: cellWidth, onTap: () => _open(context, entry)),
+              if (info.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(info, maxLines: 1, overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.bodySmall),
+                ),
+            ],
+          );
+        },
+      );
+    });
   }
 
   Widget _listView(List<FavEntry> list) {

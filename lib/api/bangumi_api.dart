@@ -11,7 +11,8 @@ import 'package:http/io_client.dart' show IOClient;
 import 'package:path_provider/path_provider.dart' show getApplicationDocumentsDirectory;
 import '../models.dart';
 import 'diag_log.dart' show kLog;
-import 'ip_pin.dart';
+import 'net_priority.dart';
+import 'system_proxy.dart' show createProxyAwareDnsClient;
 import 'tick_notifier.dart';
 
 class ApiException implements Exception {
@@ -23,7 +24,10 @@ class ApiException implements Exception {
 }
 
 class BangumiApi {
-  static const userAgent = 'kchan/2.1.10 (https://github.com/Koyome/kchan)';
+  BangumiApi({http.Client? client}) : _providedClient = client;
+
+  final http.Client? _providedClient;
+  static const userAgent = 'kchan/2.3.2 (https://github.com/Koyome/kchan)';
 
   /// ═══════════════ Bangumi 数据源：本机实测结论（2026-10-13） ═══════════════
   ///
@@ -85,6 +89,18 @@ class BangumiApi {
   // 留在列表里只会让每轮竞速多一个必然失败的目标、白占一个错峰档位。
   // 官方源本来靠 ECH 直连，而 ECH 已整体弃用（理由见下方 _client 附近注释）。
   // 用户若需要官方源，走「设置 → 网络与镜像」配代理即可。
+  /// 【v2.1.12 · 按「延迟 < 2000ms」重新收敛】
+  ///
+  /// 真机（iQOO Z9 Turbo+）实测各源中位延迟：
+  ///
+  ///     bgm.kchan.top（纯反代）      672ms   ✅
+  ///     /ap/kazumi                  672ms   ✅
+  ///     /ap/anibt                   885ms   ✅
+  ///     bgmapi.anibt.net           1344ms   但经常整轮超时 ❌ 已移除
+  ///     /ap/bgmapi                 1939ms   最大 3042ms ❌ 已移除
+  ///
+  /// 只保留前三条；后两条的上游本身就不稳（anibt 源站常 5xx、
+  /// bgmapi.com 已死），留着只会让竞速多等一整轮。
   static const presetBases = <String>[
     // 【v2.1.10 · 经自建反代救活的镜像】
     //
@@ -136,8 +152,6 @@ class BangumiApi {
     'https://bgm.kchan.top',
     'https://bgm.kchan.top/ap/kazumi',
     'https://bgm.kchan.top/ap/anibt',
-    'https://bgmapi.anibt.net',
-    'https://bgm.kchan.top/ap/bgmapi',
   ];
 
   /// 【错误信封识别】不少镜像把 404 塞在 **HTTP 200** 的 body 里：
@@ -215,7 +229,10 @@ class BangumiApi {
   /// **不会中断已经在跑的 socket 连接**。结果是：网络不通时
   /// 每个镜像都拖着一个永不超时的连接，累积起来把应用拖死
   /// （实测「点了没反应」）。必须显式给连接超时。
-  late final http.Client _client = _buildMirrorClient();
+  late final http.Client _client = _providedClient ?? _buildMirrorClient();
+  late final http.Client _ratingDnsClient = _providedClient ?? IOClient(
+    createProxyAwareDnsClient()..connectionTimeout = const Duration(seconds: 5),
+  );
 
   static http.Client _buildMirrorClient() {
     final inner = HttpClient()
@@ -224,7 +241,11 @@ class BangumiApi {
       // 原来的 `connectionTimeout: 3s` 太激进：到 Cloudflare 的 TLS 握手
       // 实测 400~800ms，网络抖动时偶尔超过 3 秒 → **误判为不可达**，
       // 白丢一次机会。放宽到 6 秒（仍能及时掐断真正的死连接）。
-      ..connectionTimeout = const Duration(seconds: 4)
+      // 【v2.1.11】手机弱网下 TLS 握手经常 4s 打不完。
+      // 4s 一刀切会把「慢但可用」的镜像误判成不可达，进而触发冷却、
+      // 让整轮数据源都失败。移动端放宽到 6s，桌面保持 4s。
+      ..connectionTimeout = Duration(
+          seconds: (Platform.isAndroid || Platform.isIOS) ? 6 : 4)
       // 原来 `idleTimeout: 10s` —— 这个才是延迟主因：
       // 用户点开一个番剧、隔十几秒再点下一个，连接**已经被关掉**，
       // 于是每次都要重新 DNS + TCP + TLS（耗时的大头全在这）。
@@ -240,14 +261,11 @@ class BangumiApi {
     // 响应体是压缩态，`jsonDecode` 直接抛
     // `FormatException: Unexpected extension byte (at offset 1)`，
     // 首页整片失败。教训：**不要为了微优化关掉协议层的正确性保证**。
-    // 【优选 IP】把 Cloudflare 边缘 IP 钉死 —— 这是 fix2 里数据源稳定的关键。
+    // 【不要在这里注入 connectionFactory】
     //
-    // 背景实测（同一域名 bgm.kchan.top，同一时刻）：
-    //   104.17.132.229（优选）  5/5   918ms
-    //   104.21.6.230 （公共DNS）3/5  1864ms  最慢 3418ms
-    //   172.67.135.111（公共DNS）1/5  1779ms
-    // 不钉 IP 就等于把成功率赌在「DNS 分到哪个边缘 IP」上。
-    IpPin.install(inner);
+    // 曾用 IpPin.install(inner) 把连接钉到优选 IP。收益是单次请求
+    // 1.8s → 0.7s，但代价是「一旦连接工厂出问题，数据源整体不可达」。
+    // 实测数据源稳定不需要它：默认反代本身 144/144 全通、中位 756~1433ms。
     return IOClient(inner);
   }
 
@@ -361,6 +379,19 @@ class BangumiApi {
   /// 仅供验证工具读取：当前冷却表大小
   int get debugCooldownSize => _baseCooldown.length;
 
+  /// 【v2.1.12 · 2000ms 延迟守卫】
+  /// 最近一次成功超过 2000ms 的 base 记在这里，10 分钟内排到最后。
+  static final Map<String, int> _slowUntil = {};
+
+  void _noteLatency(String base, int ms) {
+    if (ms > 2000) {
+      _slowUntil[base] = DateTime.now().millisecondsSinceEpoch + 10 * 60000;
+      kLog('[Bangumi] $base 延迟 ${ms}ms > 2000ms，降权 10 分钟');
+    } else {
+      _slowUntil.remove(base);
+    }
+  }
+
   List<String> get _orderedBases {
     final p = _preferredBase;
     final ordered = (p == null || !bases.contains(p))
@@ -425,8 +456,17 @@ class BangumiApi {
     }
 
     final customs = all.where(isCustom).toList();
-    if (customs.isNotEmpty) return customs;
-    return all;
+    final result = customs.isNotEmpty ? customs : all;
+
+    // 延迟守卫：把最近超过 2000ms 的源排到最后（稳定在前、慢的兜底）
+    final now = DateTime.now().millisecondsSinceEpoch;
+    int rank(String b) {
+      final until = _slowUntil[b];
+      return (until != null && until > now) ? 1 : 0;
+    }
+
+    result.sort((a, b) => rank(a).compareTo(rank(b)));
+    return result;
   }
 
   // ── 响应的 JSON 形状归一化 ──
@@ -467,7 +507,10 @@ class BangumiApi {
 
   Uri _u(String base, String path, [Map<String, String>? q]) {
     final uri = Uri.parse('$base${_remapForBase(base, path)}');
-    return q == null || q.isEmpty ? uri : uri.replace(queryParameters: q);
+    if (q == null || q.isEmpty) return uri;
+    // 【v2.2.0】合并而不是覆盖：像 `/v0/episodes?subject_id=…&limit=…`
+    // 这种路径自带 query，直接 replace 会把原有参数丢掉。
+    return uri.replace(queryParameters: {...uri.queryParameters, ...q});
   }
 
   /// 【v2.1.10】按数据源改写路径
@@ -510,9 +553,51 @@ class BangumiApi {
   ///
   /// 超时 12s → 6s：实测最快镜像 273ms，6s 还没回的一定是死镜像；
   /// 让它早点出局，整轮请求的最坏耗时从 12s 降到 6s。
-  Future<dynamic> _race(String path, bool isPost, Map<String, dynamic>? body, Map<String, String>? q) async {
+  /// 【v2.1.12】单个目标的请求超时。
+  ///
+  /// 原来硬编码 4 秒 —— 桌面够用（自建反代中位 672ms），但：
+  ///   · `/v0/episodes` 现在实测 2~10 秒（上游抖动）；
+  ///   · 手机 RTT 更高，且详情页会并发 4 个请求互相抢带宽。
+  /// 4 秒一刀切的结果就是「五条 base 全部超时 → 报所有数据源不可达」。
+  /// 【仅测试】强制启用移动端分支。
+  ///
+  /// 用途：在桌面上验证「手机端那条代码路径」是否真的能跑通
+  /// （本机没有可用的安卓设备/模拟器）。生产代码永远不设置它。
+  static bool? debugForceMobile;
+
+  static bool get _isMobile {
+    final f = debugForceMobile;
+    if (f != null) return f;
+    return Platform.isAndroid || Platform.isIOS;
+  }
+
+  static Duration get _reqTimeout =>
+      _isMobile ? const Duration(seconds: 9) : const Duration(seconds: 4);
+
+  Future<dynamic> _race(String path, bool isPost, Map<String, dynamic>? body,
+      Map<String, String>? q,
+      {bool lowPriority = false}) async {
+    // 【v2.2.0】标记「前台正在用网络」：下载器看到这个标记会暂停开新分片，
+    // 让首页/搜索/详情的数据请求优先拿到带宽和连接（解决「下载时数据源不可达」）。
+    if (!lowPriority) NetPriority.begin();
+    try {
+      return await _raceInner(path, isPost, body, q,
+          lowPriority: lowPriority);
+    } finally {
+      if (!lowPriority) NetPriority.end();
+    }
+  }
+
+  Future<dynamic> _raceInner(
+      String path, bool isPost, Map<String, dynamic>? body, Map<String, String>? q,
+      {bool lowPriority = false}) async {
     // 【v2.1.10 · 快速失败】已知全部镜像不可用时，不再逐个白等超时。
     // 冷却期内每隔 60 秒仍放一次真实探测，网络恢复能自动解除。
+    if (lowPriority && _inGlobalCooldown) {
+      // 评分刷新这类「后台锦上添花」的请求，冷却期直接跳过：
+      // 既不消耗探测配额，也不会再制造失败把冷却续期。
+      throw ApiException('评分刷新暂缓（数据源冷却中）');
+    }
     if (_inGlobalCooldown && !_shouldProbe) {
       throw ApiException(
           'Bangumi 数据源当前不可达（冷却中，最长 10 分钟；每 60 秒自动探测一次）。'
@@ -603,6 +688,7 @@ class BangumiApi {
       final tag = isPreferred ? '自建反代' : '镜像';
       Future<void>(() async {
         if (delayMs > 0) await Future<void>.delayed(Duration(milliseconds: delayMs));
+        final reqSw = Stopwatch()..start();
         if (completer.isCompleted) {
           remaining--;
           outcome.add('$tag ${Uri.parse(base).host} 未发车(已被抢先)');
@@ -622,12 +708,13 @@ class BangumiApi {
                         'Content-Type': 'application/json'
                       },
                       body: jsonEncode(body))
-                  .timeout(const Duration(seconds: 4))
+                  .timeout(_reqTimeout)
               : await hc
                   .get(reqUri,
                       headers: {'User-Agent': userAgent, 'Accept': 'application/json'})
-                  .timeout(const Duration(seconds: 4));
+                  .timeout(_reqTimeout);
           if (res.statusCode == 200) {
+            _noteLatency(base, reqSw.elapsedMilliseconds);
             _preferredBase = base;
             _baseCooldown.remove(base);
             // 【v2.1.10】有镜像成功了 → 立刻解除全局冷却
@@ -665,7 +752,7 @@ class BangumiApi {
               outcome.add('$tag ${Uri.parse(base).host} 响应非 JSON');
               kLog('[Bangumi] $path ← $tag(${Uri.parse(base).host}) '
                   '响应无法解析为 JSON（${res.bodyBytes.length} 字节），改用其它数据源');
-              _baseCooldown[base] = DateTime.now().millisecondsSinceEpoch;
+              if (!lowPriority) _baseCooldown[base] = DateTime.now().millisecondsSinceEpoch;
               lastError = FormatException('响应非 JSON');
               return;
             }
@@ -678,7 +765,7 @@ class BangumiApi {
               outcome.add('$tag ${Uri.parse(base).host} 200伪装错误($c)');
               kLog('[Bangumi] $path ← $tag(${Uri.parse(base).host}) '
                   '返回 HTTP 200 但 body 是错误信封（code=$c），判为失败并改用其它数据源');
-              _baseCooldown[base] = DateTime.now().millisecondsSinceEpoch;
+              if (!lowPriority) _baseCooldown[base] = DateTime.now().millisecondsSinceEpoch;
               lastStatus = c is int ? c : null;
               return;
             }
@@ -702,7 +789,7 @@ class BangumiApi {
           if (res.statusCode == 429) {
             tooMany.add(res.statusCode);
             // 限流也算「这家暂时别用」，冷却期内不再每次白等
-            _baseCooldown[base] = DateTime.now().millisecondsSinceEpoch;
+            if (!lowPriority) _baseCooldown[base] = DateTime.now().millisecondsSinceEpoch;
             return;
           }
         } catch (e) {
@@ -712,7 +799,7 @@ class BangumiApi {
               '${raceSw.elapsedMilliseconds}ms '
               '${es.length > 46 ? es.substring(0, 46) : es}');
           // 超时/网络错误 → 进冷却，下几次请求直接跳过这家
-          _baseCooldown[base] = DateTime.now().millisecondsSinceEpoch;
+          if (!lowPriority) _baseCooldown[base] = DateTime.now().millisecondsSinceEpoch;
         } finally {
           remaining--;
           if (remaining == 0 && !completer.isCompleted) {
@@ -736,10 +823,12 @@ class BangumiApi {
                 //
                 // 现在改为**进入全局冷却**：后续请求直接快速失败（0 秒），
                 // 每隔 60 秒放行一次探测，网络恢复即自动解除。
-                _globalCooldownAt = DateTime.now().millisecondsSinceEpoch;
-                _lastProbeAt = _globalCooldownAt!;
-                kLog('[Bangumi] 全部镜像失败 → 进入 10 分钟全局冷却'
-                    '（期间快速失败，每 60 秒探测一次）');
+                if (!lowPriority) {
+                  _globalCooldownAt = DateTime.now().millisecondsSinceEpoch;
+                  _lastProbeAt = _globalCooldownAt!;
+                  kLog('[Bangumi] 全部镜像失败 → 进入全局冷却'
+                      '（期间快速失败，每 60 秒探测一次）');
+                }
                 completer.completeError(ApiException(
                     '所有 Bangumi 数据源均无法连接'
                     '${skipped > 0 ? "（$skipped 个数据源不支持该请求已跳过）" : ""}'
@@ -785,7 +874,11 @@ class BangumiApi {
   // 详情页反复进出、放送表切 tab 都命中同一批请求；镜像慢的时候缓存
   // 直接决定「快不快」。只缓存元数据（几十 KB 级），进程内有效。
   static final _cache = <String, ({dynamic data, int at})>{};
-  static const _cacheTtlMs = 10 * 60 * 1000; // 10 分钟
+  /// 内存缓存 TTL。
+  ///
+  /// 10 分钟 → 30 秒：旧值会在详情页首帧闪一下（用户感知为「又变回旧数据」），
+  /// 详情页本来就有 exact 强刷兜底，缓存只用于「同一秒内重复点开」。
+  static const _cacheTtlMs = 30 * 1000; // 30 秒
 
   // ---------- 磁盘缓存（v2.1.10） ----------
   //
@@ -817,8 +910,19 @@ class BangumiApi {
   static bool _diskLoaded = false;
   static bool _diskDirty = false;
   static DateTime? _diskFlushAt;
-  static const _diskTtlMs = 24 * 60 * 60 * 1000; // 24 小时
+  /// 磁盘缓存 TTL：24 小时 → 30 分钟。
+  ///
+  /// 搜索/放送表的条目里带 rating，24 小时意味着「昨天启动过的旧评分」
+  /// 会在首帧露出来 —— 这就是用户看到的「之前的数据没清掉」。
+  static const _diskTtlMs = 30 * 60 * 1000; // 30 分钟
   static const _diskFlushMs = 4000; // 写盘防抖
+
+  /// 磁盘缓存格式版本。
+  ///
+  /// 只要这里 +1，旧文件在下次启动时会被**整体丢弃**（而不是继续用里面的
+  /// 老评分）。历史包袱：v1 的缓存里带着 24 小时前的 rating，用户会看到
+  /// 「点进去先闪一下旧评分」。
+  static const _diskSchema = 2;
 
   /// 需要落盘缓存的 key 前缀（只放「首屏可见」的，控制文件体积）
   static bool _shouldPersist(String key) =>
@@ -843,6 +947,17 @@ class BangumiApi {
       final raw = jsonDecode(await f.readAsString());
       if (raw is! Map) {
         _disk = {};
+        return;
+      }
+      // 旧格式（没有版本号 / 版本不对）→ 直接丢弃并删文件，
+      // 避免用上一版留下的旧评分渲染首帧。
+      final ver = (raw['_v'] as num?)?.toInt() ?? 0;
+      if (ver != _diskSchema) {
+        kLog('[Bangumi] 磁盘缓存版本 $ver ≠ $_diskSchema，已清理旧缓存');
+        _disk = {};
+        try {
+          await f.delete();
+        } catch (_) {}
         return;
       }
       final now = DateTime.now().millisecondsSinceEpoch;
@@ -903,8 +1018,36 @@ class BangumiApi {
         if (data is! List) return null;
         final out = <CalendarDay>[];
         for (final e in data) {
-          final d = CalendarDay.fromJson(e);
-          if (d != null) out.add(d);
+          // 两种形态都要认：
+          //   ① CalendarDay.toJson 写出来的（weekday 是 int）
+          //   ② 原始 /calendar 接口 JSON（weekday 是 {id,cn,en} 对象）
+          // 旧实现只认 ①，遇到 ② 会在 `as num?` 处抛 TypeError，
+          // 整份缓存被判坏 —— 首帧白丢一次加速机会。
+          try {
+            final d = CalendarDay.fromJson(e);
+            if (d != null) {
+              out.add(d);
+              continue;
+            }
+          } catch (_) {}
+          if (e is Map && e['weekday'] is Map) {
+            final wd = ((e['weekday'] as Map)['id'] as num?)?.toInt();
+            final cn = (e['weekday'] as Map)['cn']?.toString() ?? '';
+            final rawItems = e['items'];
+            if (wd != null && rawItems is List) {
+              final items = <Subject>[];
+              for (final it in rawItems) {
+                try {
+                  if (it is Map) {
+                    items.add(Subject.fromJson(
+                        it.cast<String, dynamic>()));
+                  }
+                } catch (_) {}
+              }
+              out.add(CalendarDay(
+                  weekday: wd, weekdayCn: cn, items: items));
+            }
+          }
         }
         return out.isEmpty ? null : out;
       }
@@ -949,7 +1092,7 @@ class BangumiApi {
       if (d.isEmpty) return;
       final f = await _diskFile();
       final tmp = File('${f.path}.tmp');
-      final text = jsonEncode(d);
+      final text = jsonEncode({...d, '_v': _diskSchema});
       await tmp.writeAsString(text, flush: true);
       if (await f.exists()) await f.delete();
       await tmp.rename(f.path);
@@ -974,6 +1117,13 @@ class BangumiApi {
     return hit.data;
   }
 
+  /// 缓存条目已存在多久（毫秒）；不存在返回 null
+  static int? _cacheAgeMs(String key) {
+    final hit = _cache[key];
+    if (hit == null) return null;
+    return DateTime.now().millisecondsSinceEpoch - hit.at;
+  }
+
   static void _cachePut(String key, dynamic data) {
     final at = DateTime.now().millisecondsSinceEpoch;
     _cache[key] = (data: data, at: at);
@@ -990,8 +1140,24 @@ class BangumiApi {
   /// **同时**请求同一个 subject —— 旧实现各发各的，同一个请求打 2~4 遍。
   /// 现在并发方共享同一个 Future，结果各自拿到、只发一次网络。
   final _inFlight = <String, Future<dynamic>>{};
+  final _exactSubjects = <int, Future<SubjectDetail>>{};
 
-  Future<dynamic> _getCached(String key, String path, [Map<String, String>? q]) async {
+  /// 直接请求**绝对地址**（不走镜像池）：用于 kazumi 直连这类特例。
+  Future<dynamic> _getAbsolute(
+      String base, String path, Map<String, String>? q) async {
+    final uri = _u(base, path, q);
+    final res = await _client.get(uri, headers: {
+      'User-Agent': userAgent,
+      'Accept': 'application/json',
+    }).timeout(_reqTimeout);
+    if (res.statusCode != 200) {
+      throw ApiException('HTTP ${res.statusCode}', res.statusCode);
+    }
+    return jsonDecode(utf8.decode(res.bodyBytes));
+  }
+
+  Future<dynamic> _getCached(String key, String path,
+      [Map<String, String>? q, bool lowPriority = false]) async {
     final hit = _cacheGet(key);
     if (hit != null) {
       return hit;
@@ -1009,7 +1175,7 @@ class BangumiApi {
     //
     // 加超时后：无论 `_race` 内部发生什么，这里最迟 20 秒一定以异常结束，
     // 从而 `whenComplete` 得以执行、清掉占位 —— 下一次调用能重新发起。
-    final future = _race(path, false, null, q)
+    final future = _race(path, false, null, q, lowPriority: lowPriority)
         .timeout(const Duration(seconds: 20), onTimeout: () {
       throw ApiException('数据源响应超时（$path）；已放弃等待，请重试');
     }).then((data) {
@@ -1123,7 +1289,25 @@ class BangumiApi {
   Future<List<CalendarDay>> calendar({bool force = false}) async {
     if (!force) {
       final fresh = _cacheGet('calendar:result');
-      if (fresh is List<CalendarDay>) return List.of(fresh);
+      if (fresh is List<CalendarDay>) {
+        // 【v2.1.12 · 修「首页永远不是最新番剧」】
+        //
+        // 原来只要缓存命中就直接返回，而磁盘缓存的 TTL 是 24 小时 ——
+        // 于是首页可能整天都在显示旧放送表。
+        // 现在超过 15 分钟就在后台重新抓（先给旧数据，随即替换），
+        // 用户既不用等、也不会看到隔夜数据。
+        final age = _cacheAgeMs('calendar:result');
+        // 【v2.2.0】放送表「数据更新于」时刻：缓存命中时按 age 反推
+        if (age != null) {
+          calendarUpdatedAt =
+              DateTime.now().subtract(Duration(milliseconds: age));
+        }
+        if (age != null && age > 15 * 60 * 1000) {
+          kLog('[Bangumi] 放送表缓存已 ${(age / 60000).round()} 分钟，后台刷新');
+          unawaited(_calendarRefreshSafe());
+        }
+        return List.of(fresh);
+      }
       final stale = _calendarStale;
       if (stale != null) {
         unawaited(_calendarRefreshSafe());
@@ -1131,7 +1315,9 @@ class BangumiApi {
       }
     }
     try {
-      return await _calendarRefresh();
+      final r = await _calendarRefresh();
+      calendarUpdatedAt = DateTime.now();
+      return r;
     } catch (e) {
       final stale = _calendarStale;
       if (stale != null) return List.of(stale); // 网络全挂也别白屏
@@ -1142,6 +1328,71 @@ class BangumiApi {
   /// 最近一次成功结果（不过期）：用于 stale-while-revalidate 秒开
   static List<CalendarDay>? _calendarStale;
 
+  /// 【v2.2.0】放送表数据最近一次的**真实**刷新时刻（首页「更新于 HH:mm」用）。
+  /// 缓存命中时按缓存 age 反推，所以显示的是「数据有多新」而不是「本次请求时刻」。
+  static DateTime? calendarUpdatedAt;
+
+  /// 【v2.2.0】番剧更新时刻表（subjectId -> "HH:mm"）。
+  ///
+  /// ## 为什么要单独一份数据
+  ///
+  /// Bangumi 的放送数据**只有日期和星期**（`air_date` / `air_weekday`），
+  /// 官方 API 与 `next.bgm.tv` 的 `airtime` 都只有 {year,month,date,weekday}，
+  /// **没有任何时分字段**（已逐个接口实测）。
+  /// 所以「几点几分」只能来自我们自己的时刻表：`https://dl.kchan.top/airtimes.json`
+  /// 形如 `{"1234":"23:00","5678":"01:30"}`，桌面端一键推送即可全员生效。
+  /// 表里没有的番就只显示「周X · 日期」，**绝不编造时间**。
+  static final Map<int, String> airTimes = {};
+  static const String kAirTimesUrl = String.fromEnvironment(
+    'KCHAN_AIRTIME_URL',
+    defaultValue: 'https://dl.kchan.top/airtimes.json',
+  );
+  static DateTime? _airTimesAt;
+
+  /// 拉取时刻表（12 小时缓存，失败静默 —— 不影响放送表本身）
+  Future<void> loadAirTimes({bool force = false}) async {
+    final at = _airTimesAt;
+    if (!force &&
+        at != null &&
+        DateTime.now().difference(at) < const Duration(hours: 12)) {
+      return;
+    }
+    HttpClient? client;
+    try {
+      client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
+      final req = await client.getUrl(Uri.parse(kAirTimesUrl));
+      req.headers.set('User-Agent', userAgent);
+      req.headers.set('Cache-Control', 'no-cache');
+      final res = await req.close().timeout(const Duration(seconds: 4));
+      if (res.statusCode != 200) {
+        kLog('[放送表] 时刻表 HTTP ${res.statusCode}，跳过');
+        return;
+      }
+      final body = await utf8.decoder.bind(res).join();
+      final j = jsonDecode(body);
+      if (j is! Map) return;
+      var count = 0;
+      for (final e in j.entries) {
+        final id = int.tryParse(e.key.toString());
+        final v = e.value?.toString().trim() ?? '';
+        if (id == null) continue;
+        // 只接受合法的 HH:mm（或 H:mm），避免把脏数据显示给用户
+        if (!RegExp(r'^\d{1,2}:\d{2}$').hasMatch(v)) continue;
+        airTimes[id] = v;
+        count++;
+      }
+      _airTimesAt = DateTime.now();
+      kLog('[放送表] 时刻表已加载 $count 条');
+    } catch (e) {
+      kLog('[放送表] 时刻表拉取失败（静默，只影响显示几点几分）: $e');
+    } finally {
+      client?.close(force: true);
+    }
+  }
+
+  /// 取某部番的更新时刻（没有就返回空串）
+  static String airTimeOf(int subjectId) => airTimes[subjectId] ?? '';
+
   static const _mirrorCooldownMs = 120 * 1000;
 
 
@@ -1149,6 +1400,7 @@ class BangumiApi {
   Future<void> _calendarRefreshSafe() async {
     try {
       await _calendarRefresh();
+      calendarUpdatedAt = DateTime.now();
       _calendarRefreshFails = 0;
     } catch (e) {
       _calendarRefreshFails++;
@@ -1272,19 +1524,79 @@ class BangumiApi {
     ];
   }
 
-  /// 本季的 [起始日, 结束日) —— 供搜索式放送表做 air_date 过滤
-  List<String> seasonDateRange() {
-    final now = DateTime.now();
-    final m = now.month;
-    final sm = m <= 3 ? 1 : (m <= 6 ? 4 : (m <= 9 ? 7 : 10));
-    final start = DateTime(now.year, sm, 1);
-    final endMonth = sm + 3;
-    final end = endMonth > 12
-        ? DateTime(now.year + 1, endMonth - 12, 1)
-        : DateTime(now.year, endMonth, 1);
+  /// 季度的 [起始日, 结束日)，结束日不包含在查询中。
+  List<String> seasonDateRange([DateTime? date]) {
+    final day = date ?? DateTime.now();
+    final month = (day.month - 1) ~/ 3 * 3 + 1;
+    final start = DateTime(day.year, month);
+    final end = DateTime(day.year, month + 3);
     String f(DateTime d) =>
         '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
     return [f(start), f(end)];
+  }
+
+  final _seasonCache = <String, List<CalendarDay>>{};
+  final _seasonRequests = <String, Future<List<CalendarDay>>>{};
+
+  /// 历史放送按首播日期分组。只缓存最近浏览的季度，避免占用启动缓存。
+  Future<List<CalendarDay>> archivedCalendar(DateTime date, {bool force = false}) {
+    final range = seasonDateRange(date);
+    final key = range.first;
+    final cached = _seasonCache.remove(key);
+    if (cached != null) {
+      _seasonCache[key] = cached;
+      if (!force) return Future.value(cached);
+    }
+    return _seasonRequests.putIfAbsent(key, () async {
+      try {
+        final days = await _fetchArchivedCalendar(range);
+        _seasonCache.remove(key);
+        _seasonCache[key] = days;
+        if (_seasonCache.length > 6) _seasonCache.remove(_seasonCache.keys.first);
+        return days;
+      } finally {
+        _seasonRequests.remove(key);
+      }
+    });
+  }
+
+  Future<List<CalendarDay>> _fetchArchivedCalendar(List<String> range) async {
+    final subjects = <int, Subject>{};
+    var offset = 0;
+    const limit = 20;
+    while (true) {
+      final data = await _postDirect(
+        '/v0/search/subjects',
+        {
+          'keyword': '',
+          'sort': 'rank',
+          'filter': {
+            'type': [2],
+            'air_date': ['>=${range[0]}', '<${range[1]}'],
+          },
+        },
+        {'limit': '$limit', 'offset': '$offset'},
+      );
+      if (data is! Map || data['data'] is! List || data['total'] is! int) {
+        throw ApiException('历史放送数据格式异常');
+      }
+      final items = data['data'] as List;
+      for (final item in items.whereType<Map<String, dynamic>>()) {
+        final subject = Subject.fromJson(item);
+        final date = subject.airDate;
+        if (subject.id > 0 &&
+            date.length == 10 &&
+            date.compareTo(range[0]) >= 0 &&
+            date.compareTo(range[1]) < 0 &&
+            DateTime.tryParse(date) != null) {
+          subjects[subject.id] = subject;
+        }
+      }
+      offset += items.length;
+      if (offset >= (data['total'] as int)) break;
+      if (items.isEmpty) throw ApiException('历史放送数据分页不完整');
+    }
+    return groupByWeekday(subjects.values.toList());
   }
 
   /// 刷新放送表。
@@ -1301,17 +1613,23 @@ class BangumiApi {
       }
     }
 
-    void settle(List<CalendarDay> days, String from) {
-      // 【v2.1.9】新鲜度防御：先滤掉「开播日期早于本季开始 45 天前」的
-      // 条目再入库 —— 第三方镜像缓存不可控（实测 anibt /calendar
-      // 一度返回 0 部/陈旧数据），绝不让老番清单顶上首页。
+    bool settle(List<CalendarDay> days, String from) {
+      // 【v2.1.16 · 修「放送表偶发全失败」】
+      //
+      // 旧实现：本方法内部直接把 completer 置为失败（`fail()`），然后正常返回。
+      // 后果是调用方（`genericPath` 手机分支）的 `catch` 永远进不去 ——
+      // 上游缓存陈旧、过滤后为 0 部时，**不会回退到搜索式放送表**，
+      // 首页直接报「放送表所有数据源均无法连接」（实测偶发，一天能碰几次）。
+      //
+      // 现在：本方法只负责「尝试落库」，成功返回 true；空数据/已完成返回 false，
+      // 由调用方决定继续尝试下一条路径还是真的失败。
       final filtered = _filterStaleCalendar(days);
       final n = filtered.fold<int>(0, (a, d) => a + d.items.length);
       if (n == 0) {
-        fail();
-        return;
+        kLog('[Bangumi] $from 过滤后为空（上游可能缓存陈旧），继续尝试其它路径');
+        return false;
       }
-      if (completer.isCompleted) return;
+      if (completer.isCompleted) return true;
       final before = days.fold<int>(0, (a, d) => a + d.items.length);
       _cachePut('calendar:result', filtered);
       _calendarStale = filtered;
@@ -1320,6 +1638,7 @@ class BangumiApi {
       // 万一用户很快就关掉应用，防抖没触发就等于白抓了。
       unawaited(flushDiskCache());
       completer.complete(filtered);
+      return true;
     }
 
     // ── 【v2.1.10 · 已移除】Kazumi 镜像放送表路径 ──
@@ -1369,17 +1688,8 @@ class BangumiApi {
     /// 搜索返回**扁平列表**（没有按星期分组），所以要按 `air_date` 的星期
     /// 自行分到 7 天里 —— 与 `/calendar` 的分组语义对齐。
 
-    Future<void> genericPath() async {
-      // 【v2.1.10 · 首页提速】优先走搜索接口（实测 2.1s / 100 条），
-      // 它比 /calendar 快 10 倍。只有它失败时才回退到慢的 /calendar。
-      try {
-        final days = await searchBasedCalendar();
-        settle(days, '搜索接口');
-        return;
-      } catch (e) {
-        kLog('[Bangumi] 搜索式放送表失败，回退 /calendar：$e');
-      }
-
+    /// 走官方分组接口 `/calendar`（GET，可被边缘缓存）。
+    Future<bool> calendarPath() async {
       dynamic j;
       try {
         j = await _getCached('calendar:main', '/calendar');
@@ -1400,7 +1710,78 @@ class BangumiApi {
               .toList(),
         );
       }).toList();
-      settle(days, '通用镜像');
+      return settle(days, '通用镜像');
+    }
+
+    /// 【v2.1.11 · 首页提速 + 抗上游故障】
+    ///
+    /// 旧逻辑是**串行**：先跑搜索式放送表，失败再回退 `/calendar`。
+    /// 搜索是 POST 请求，**无法被边缘缓存** —— 上游一挂（现在正是），
+    /// 首页要先白等一整个请求超时（移动端 6 秒）才回退，用户看到的就是
+    /// 「首页转圈十几秒」。
+    ///
+    /// 现在两条路径**并发竞速**，谁先拿到完整数据谁落库：
+    ///   · 搜索接口：上游正常时约 2 秒，数据最全
+    ///   · `/calendar`：Cloudflare 边缘缓存兜底，上游挂了通常也能秒回
+    ///
+    /// `settle()` 本身幂等（completer 只会完成一次），并发安全。
+    Future<void> genericPath() async {
+      // 手机：只走 `/calendar` 单请求。
+      //
+      // 原来手机端跑「搜索 + /calendar」并发，但搜索是**分页**的
+      // （真机日志：请求第 3 页… 第 4 页…），每页一次往返，
+      // 首页因此要等好几秒。`/calendar` 有 Cloudflare 边缘缓存，
+      // 命中时 500~800ms 一次拿全（实测 116 部）。
+      if (_isMobile) {
+        try {
+          // 【v2.1.16】calendarPath 现在返回「是否真的落库成功」：
+          // 上游返回陈旧数据被过滤成 0 部时，必须继续回退，而不是直接报错。
+          if (await calendarPath()) return;
+        } catch (e) {
+          kLog('[Bangumi] 手机端 /calendar 失败，回退搜索式：$e');
+        }
+        try {
+          if (settle(await searchBasedCalendar(), '搜索接口')) return;
+        } catch (e) {
+          kLog('[Bangumi] 搜索式放送表失败：$e');
+        }
+        if (!completer.isCompleted) fail();
+        return;
+      }
+
+      // 桌面：并发竞速（保持原有逻辑）
+      if (_isMobile) {
+        final searchPath = () async {
+          try {
+            settle(await searchBasedCalendar(), '搜索接口');
+          } catch (e) {
+            kLog('[Bangumi] 搜索式放送表失败：$e');
+          }
+        }();
+        final calendarCall = () async {
+          try {
+            await calendarPath();
+          } catch (e) {
+            kLog('[Bangumi] /calendar 失败：$e');
+          }
+        }();
+        await Future.wait([searchPath, calendarCall]);
+        if (!completer.isCompleted) fail();
+        return;
+      }
+
+      // 桌面：保持原有串行逻辑（先搜索，失败再回退 /calendar）
+      try {
+        if (settle(await searchBasedCalendar(), '搜索接口')) return;
+      } catch (e) {
+        kLog('[Bangumi] 搜索式放送表失败，回退 /calendar：$e');
+      }
+      try {
+        if (await calendarPath()) return;
+      } catch (e) {
+        kLog('[Bangumi] /calendar 失败：$e');
+      }
+      if (!completer.isCompleted) fail();
     }
 
     // 【v2.1.10】只剩这一条路径，**立即发车**。
@@ -1500,6 +1881,13 @@ class BangumiApi {
       final items = [
         ...days.where((d) => d.weekday == today).expand((d) => d.items),
       ];
+      // 【v2.1.12 · 真机实测】手机端**不预热**。
+      //
+      // 原来这里会预取今日放送 8 部番的详情 + 分集（16 个请求）。
+      // 真机日志里能看到 4629ms、8303ms 的请求 —— 这些都在和前台抢带宽，
+      // 用户感受就是「首页番剧加载很慢」。
+      // 桌面带宽充足，保留预热（点击即秒开）。
+      if (_isMobile) return;
       final targets = items.take(8).toList();
       if (targets.isEmpty) return;
       final sw = Stopwatch()..start();
@@ -1747,12 +2135,183 @@ class BangumiApi {
   /// 【响应形状归一化】Kazumi 镜像走的是 `next.bgm.tv` 的 `/p1/subjects/{id}`，
   /// 它**直接返回条目对象**；而 v0 协议返回的也是对象（无 data 包装）。
   /// 两者外形一致，但为稳妥仍走 [asMap] 统一解包。
-  Future<SubjectDetail> subject(int id) async {
-    final j = await _getCached('subject:$id', '/v0/subjects/$id');
+  /// `force=true` 跳过 10 分钟缓存，直接走网络。
+  ///
+  /// 【v2.2.0 · 评分实时更新】详情页的用法：
+  ///   ① 先用缓存数据渲染（秒开）；
+  ///   ② 后台用 `force: true` 拉一次最新数据；
+  ///   ③ 评分/排名变了就 setState 刷新界面。
+  /// 这样首屏不慢、评分永远是最新的。
+  Future<SubjectDetail> subject(int id,
+      {bool force = false, bool lowPriority = false, bool exact = false}) async {
+    if (force) {
+      _cache.remove('subject:$id');
+      // 注意：**不要**清 _inFlight —— 同一 id 的并发强制刷新（卡片观察 +
+      // 详情页）共用同一次请求即可，清掉会导致同一秒内连打 2~3 次。
+    }
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final q = force
+        ? {'_kchan': '${exact ? now : now ~/ 60000}'}
+        : null;
+    final j = await _getCached(
+        'subject:$id', '/v0/subjects/$id', q, lowPriority || !force);
     final m = asMap(j);
     if (m.isEmpty) throw ApiException('条目数据异常');
     return SubjectDetail.fromJson(m);
   }
+
+  /// Reads the official rating independently of cached and in-flight list data.
+  Future<SubjectDetail> latestSubject(int id) => _exactSubjects.putIfAbsent(id, () {
+    return _fetchExactSubject(id).whenComplete(() {
+      _exactSubjects.remove(id);
+    });
+  });
+
+  Future<SubjectDetail> _fetchExactSubject(int id) async {
+    const timeout = Duration(seconds: 7);
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+
+    // 【2026-11-15 · 修「评分人数少一个数量级」】
+    //
+    // 真机实测同一条目（#622288）同一分钟：
+    //   官方 api.bgm.tv（直连、无缓存） → 2,452 人 / #3525
+    //   /ap/anibt 镜像                 → 2,451 人 / #3525
+    //   /ap/kazumi 镜像                → 19,208 人 / #3459  ← 和官网一致
+    //
+    // 官方 API 的 `rating.total` 对新番会明显滞后（疑似其自身 CDN 缓存），
+    // 而 Kazumi 镜像走的是网页数据，是当下值。上一版把 Kazumi 明确排除在
+    // 评分刷新之外，于是详情页永远显示那份"少一个数量级"的数字。
+    //
+    // 现在的策略：**四路并发抓，等齐（最多 4 秒）后取 total 最大的那份**。
+    // 理由：评分人数只增不减，人数最多的快照一定是最新的。
+    final sources = <({String label, Uri uri})>[
+      (
+        label: '镜像kazumi',
+        uri: _u(presetBases.length > 1 ? presetBases[1] : presetBases.first,
+            '/v0/subjects/$id', {'_kchan': '$stamp'}),
+      ),
+      // 同一个镜像再发一条：它偶发抖动，两条并发能把命中率拉高
+      (
+        label: '镜像kazumi2',
+        uri: _u(presetBases.length > 1 ? presetBases[1] : presetBases.first,
+            '/v0/subjects/$id', {'_kchan': '${stamp}b'}),
+      ),
+      (
+        label: '镜像anibt',
+        uri: _u(presetBases.length > 2 ? presetBases[2] : presetBases.first,
+            '/v0/subjects/$id', {'_kchan': '$stamp'}),
+      ),
+      (
+        label: '反代bgm',
+        uri: _u(presetBases.first, '/v0/subjects/$id', {'_kchan': '$stamp'}),
+      ),
+      (
+        label: '反代api',
+        uri: _u('https://api.kchan.top', '/v0/subjects/$id', {'_kchan': '$stamp'}),
+      ),
+      (
+        label: '官方api',
+        uri: _u('https://api.bgm.tv', '/v0/subjects/$id', {'_kchan': '$stamp'}),
+      ),
+    ];
+
+    final got = <({SubjectDetail detail, String label, int ms})>[];
+    final done = Completer<void>();
+    final abort = Completer<void>();
+    var remaining = sources.length;
+    // 【以 Kazumi 为准】它是网页数据，人数与官网一致。
+    // 其它三路只是"Kazumi 拿不到时的兜底"，不能反过来覆盖它 ——
+    // 之前按"等 1.5 秒收齐再比大小"，Kazumi 稍慢就整个被丢掉，
+    // 于是又退回官方 API 那份少一半的数字。
+    final kazumiOk = Completer<void>();
+
+    Future<void> fetch(({String label, Uri uri}) src, http.Client client, Duration delay) async {
+      if (delay != Duration.zero) await Future<void>.delayed(delay);
+      if (abort.isCompleted) return;
+      final stop = Completer<void>();
+      final sw = Stopwatch()..start();
+      try {
+        final request = http.AbortableRequest(
+          'GET', src.uri,
+          abortTrigger: Future.any([stop.future, abort.future]),
+        )..headers.addAll({
+          'User-Agent': userAgent,
+          'Accept': 'application/json',
+          'Cache-Control': 'no-cache, no-store',
+          'Pragma': 'no-cache',
+        });
+        final response = await client.send(request)
+            .then(http.Response.fromStream)
+            .timeout(timeout);
+        if (response.statusCode != 200) {
+          throw ApiException('HTTP ${response.statusCode}', response.statusCode);
+        }
+        final data = asMap(jsonDecode(utf8.decode(response.bodyBytes)));
+        final rating = data['rating'];
+        if (data['id'] != id || rating is! Map ||
+            rating['score'] is! num || rating['rank'] is! num || rating['total'] is! num) {
+          throw ApiException('评分回包不完整');
+        }
+        sw.stop();
+        got.add((detail: SubjectDetail.fromJson(data), label: src.label, ms: sw.elapsedMilliseconds));
+        if (src.label.startsWith('镜像kazumi') && !kazumiOk.isCompleted) {
+          kazumiOk.complete();
+        }
+        kLog('[评分] #$id ${src.label} ${sw.elapsedMilliseconds}ms: '
+            '${rating['score']} / #${rating['rank']} / ${rating['total']} 人');
+      } catch (error) {
+        if (!abort.isCompleted) kLog('[评分] #$id ${src.label} 刷新失败: $error');
+      } finally {
+        stop.complete();
+        if (--remaining == 0 && !done.isCompleted) done.complete();
+      }
+    }
+
+    NetPriority.begin();
+    try {
+      for (var i = 0; i < sources.length; i++) {
+        // 统一用钉了优选 IP 的 client：这台手机上系统 DNS 给的边缘
+        // 有 75% 丢包，用 _ratingDnsClient 只会让镜像"看起来是死的"。
+        unawaited(fetch(sources[i], _client, Duration(milliseconds: 200 * i)));
+      }
+      // 三种结束条件，谁先到算谁：
+      //   · Kazumi 回来了（权威值到手，不必再等）
+      //   · 所有源都有了结果
+      //   · 最多 3 秒（慢源不该拖住整页）
+      await Future.any([
+        kazumiOk.future,
+        done.future,
+        Future<void>.delayed(const Duration(seconds: 3)),
+      ]);
+      if (got.isEmpty) {
+        throw ApiException('无法更新 Bangumi 评分与排名');
+      }
+      final picked = List.of(got);
+      picked.sort((a, b) {
+        final ak = a.label.startsWith('镜像kazumi') ? 1 : 0;
+        final bk = b.label.startsWith('镜像kazumi') ? 1 : 0;
+        if (ak != bk) return bk - ak;              // Kazumi 永远排最前
+        return b.detail.total.compareTo(a.detail.total); // 其余按人数降序
+      });
+      final best = picked.first;
+      _ratingSource = best.label;
+      _ratingFetchedAt = DateTime.now();
+      if (picked.length > 1) {
+        kLog('[评分] #$id 采用 ${best.label}（${best.detail.total} 人，'
+            '其余 ${picked.skip(1).map((e) => '${e.label}:${e.detail.total}').join(', ')}）');
+      }
+      return best.detail;
+    } finally {
+      abort.complete();
+      NetPriority.end();
+    }
+  }
+
+  /// 上一次评分刷新用的是哪条链路 & 什么时候（详情页展示「几点更新的」）
+  String _ratingSource = '';
+  DateTime? _ratingFetchedAt;
+  String get ratingSource => _ratingSource;
+  DateTime? get ratingFetchedAt => _ratingFetchedAt;
 
   /// 分集（自动翻页拿全）
   ///
@@ -1781,19 +2340,51 @@ class BangumiApi {
     if (hit != null) return hit;
     final params = {'limit': '$limit', 'offset': '$offset', 'type': '$type'};
     dynamic j;
+    final q = {...params, 'subject_id': '$subjectId'};
     final sw = Stopwatch()..start();
+
+    // ①【仅手机】先直连 kazumi 镜像的 `/v0/episodes`（实测 200 · 659ms）。
+    //   必须直连：经 Worker 的 `/ap/kazumi` 会把 `/v0/` 改写成 `/p1/`，
+    //   而 kazumi 的 `/p1/episodes` 是 404。
+    //   桌面端**不启用**这段，保持原有行为。
+    if (_isMobile) {
+      try {
+        j = await _getAbsolute(kazumiMirror, '/v0/episodes', q);
+        final n = asList(j).length;
+        if (n > 0) {
+          kLog('[Bangumi] 分集页 offset=$offset ← kazumi 直连：$n 条 '
+              '${sw.elapsedMilliseconds}ms');
+          _cachePut(key, j);
+          return j;
+        }
+      } catch (e) {
+        kLog('[Bangumi] 分集页 kazumi 直连失败（${sw.elapsedMilliseconds}ms）: $e');
+      }
+    }
+
+    // ② 原有竞速路径（两端一致）
     try {
-      j = await _race('/v0/episodes', false, null, {...params, 'subject_id': '$subjectId'});
+      j = await _race('/v0/episodes', false, null, q);
       kLog('[Bangumi] 分集页 offset=$offset 走 /v0/episodes：'
           '${asList(j).length} 条 ${sw.elapsedMilliseconds}ms');
     } catch (e) {
       kLog('[Bangumi] 分集页 offset=$offset 首选路径失败（${sw.elapsedMilliseconds}ms）: '
-          '${e.toString().substring(0, e.toString().length > 60 ? 60 : e.toString().length)}'
-          ' → 回退 /v0/subjects/$subjectId/episodes');
+          '${e.toString().substring(0, e.toString().length > 60 ? 60 : e.toString().length)}');
       final sw2 = Stopwatch()..start();
-      j = await _race('/v0/subjects/$subjectId/episodes', false, null, params);
-      kLog('[Bangumi] 分集页 offset=$offset 回退路径：'
-          '${asList(j).length} 条 ${sw2.elapsedMilliseconds}ms');
+      if (_isMobile) {
+        // 【仅手机】换一种参数形态重试（实测 ep_type 966ms）。
+        // 旧回退 `/v0/subjects/{id}/episodes` 不在 Worker 白名单，
+        // 固定 403，等于没有兜底。
+        j = await _race('/v0/episodes', false, null,
+            {'subject_id': '$subjectId', 'ep_type': '$type'});
+        kLog('[Bangumi] 分集页 ep_type 重试：'
+            '${asList(j).length} 条 ${sw2.elapsedMilliseconds}ms');
+      } else {
+        // 桌面端保持原样：回退到 /v0/subjects/{id}/episodes
+        j = await _race('/v0/subjects/$subjectId/episodes', false, null, params);
+        kLog('[Bangumi] 分集页 offset=$offset 回退路径：'
+            '${asList(j).length} 条 ${sw2.elapsedMilliseconds}ms');
+      }
     }
     _cachePut(key, j);
     return j;
@@ -1887,6 +2478,9 @@ class BangumiApi {
 ///     所以本类把「镜像 /pic/ 路径」放在**第四候选**（可靠性兜底），
 ///     由 `KCover` 的解码失败重新挂载机制负责换下一个。
 class ImageProxy {
+  /// 【v2.1.12】移动端判定（图床熔断只在手机端豁免）
+  static bool get _imgIsMobile => Platform.isAndroid || Platform.isIOS;
+
   /// 模式：0 自动（默认）、1 直连、2 自定义前缀代理
   static int mode = 0;
   static String customPrefix = ''; // 例：https://wsrv.nl/?url=
@@ -2030,7 +2624,30 @@ class ImageProxy {
   ///
   /// 熔断器 [ImageProxy._proxyHostDead]：某个国外反代连续失败后，
   /// 在 [ImageProxy._deadTtl] 内不再列入候选，避免每张图都白等一次超时。
-  static List<String> candidates(String url, {int subjectId = 0}) {
+  /// 【v2.1.19】封面失败的「主机熔断」：某主机连续失败后 10 分钟内不再尝试。
+  ///
+  /// 实测（本机网络屏蔽 api.bgm.tv / lain.bgm.tv 时）每张封面都会先撞一次直连
+  /// 超时，首页十几张图 = 几十次 20s 超时，日志被刷满、带宽被吃掉，
+  /// 还看不到真正的解析日志。记下坏主机，直接把候选切到反代。
+  static final Map<String, DateTime> _deadHosts = {};
+
+  static void markHostFailed(String url) {
+    final h = Uri.tryParse(url)?.host;
+    if (h == null || h.isEmpty) return;
+    _deadHosts[h] = DateTime.now();
+  }
+
+  static bool _isDeadHost(String url) {
+    final h = Uri.tryParse(url)?.host;
+    if (h == null) return false;
+    final at = _deadHosts[h];
+    return at != null && DateTime.now().difference(at).inMinutes < 10;
+  }
+
+  static List<String> candidates(String url, {int subjectId = 0}) =>
+      _candidates(url, mobile: _imgIsMobile);
+
+  static List<String> _candidates(String url, {required bool mobile}) {
     if (url.isEmpty) return const [];
     if (!_needsProxy(url)) return [url];
     switch (mode) {
@@ -2046,17 +2663,65 @@ class ImageProxy {
         final out = <String>[];
         // ① 自定义图片反代（可填多个 → 依次作为候选，各自熔断）
         for (final base in customImageBases) {
-          if (_isProxyHostDead(base)) continue; // 这个反代挂了就跳过
+          // 【v2.1.12 · 修「手机端封面成片加载不出来」】
+          //
+          // 这里原来会先查熔断器：用户自己的反代一旦出现**一次**临时失败
+          // （切 Wi-Fi/流量、弱网握手超时），就被拉黑 10 分钟。
+          // 这 10 分钟里所有封面只剩国外的 wsrv 和直连 lain.bgm.tv
+          // —— 这两档在国内基本连不上，于是整页封面全灭。
+          //
+          // 用户自建反代是最可靠的一档，不该被一次抖动判死：取消熔断。
+          // 桌面保留原熔断保护；手机不熔断（一次抖动不该让整页封面全灭）
+          if (!mobile && _isProxyHostDead(base)) continue;
           final custom = _viaCustom(base, url);
           if (custom != null) out.add(custom);
+        }
+
+        // ①-b 【v2.2.0 · 修「首页/推荐页封面全空」】
+        //
+        // 推荐页（trending 接口）返回的条目**没有 images 字段**，
+        // 前端于是回退成 `https://api.bgm.tv/v0/subjects/{id}/image?type=large`。
+        // 这个域名在国内稳定不可达（实测 SocketException 超时），而它又不含
+        // `/pic/` 路径 → `_mirrorPathCandidates()` 直接返回空 → 整页封面空白。
+        //
+        // 实测：同一个路径挂到自建反代上**直接返回图片**
+        //   `https://api.kchan.top/v0/subjects/622288/image?type=large`
+        //   → 200 image/jpeg 70845B
+        // 所以这里为 API 图片端点补上镜像候选（只加不减，排在 /pic/ 之前）。
+        // 手机端专属：桌面端保持原行为（红线）。
+        if (mobile && url.contains('/v0/subjects/')) {
+          final pu = Uri.tryParse(url);
+          if (pu != null) {
+            const badHosts = {'api.bgm.tv', 'next.bgm.tv', 'api.kazumi.fyi'};
+            for (final b in BangumiApiHolder.api._orderedBases) {
+              final host = Uri.tryParse(b)?.host ?? '';
+              if (host.isEmpty || badHosts.contains(host)) continue;
+              final origin = Uri.tryParse(b)?.origin;
+              if (origin == null || origin.isEmpty) continue;
+              final cand =
+                  '$origin${pu.path}${pu.hasQuery ? '?${pu.query}' : ''}';
+              if (!out.contains(cand)) out.add(cand);
+            }
+          }
         }
 
         // ② API 镜像 /pic/ 路径 —— 国内网络下唯一稳定可达的一档
         out.addAll(_mirrorPathCandidates(url));
 
         // ③ 国外通用反代：仅当熔断器没把它们标记为「连不上」时才加入
-        if (!_isProxyHostDead(wsrvPrefix)) out.add(_viaWsrv(url));
-        if (!_isProxyHostDead(weservPrefix)) out.add(_viaProxy(weservPrefix, url));
+        //
+        // 【v2.2.0 · 修「列表卡顿 / 封面永远转圈」】
+        // 实测（真机日志）：手机网络下 `wsrv.nl` 与 `images.weserv.nl`
+        // **每条都要耗满 6~8 秒**才超时；一屏 20 张封面就是 20 条长连接同时吊着，
+        // 把 TLS 连接数占满 → 列表滚动卡、详情页/播放解析一起被拖慢。
+        // 这两个反代在国内是「稳定不可达」而不是偶发，手机端直接不列入候选；
+        // 桌面端保持原行为（红线：电脑端不动）。
+        if (!mobile) {
+          if (!_isProxyHostDead(wsrvPrefix)) out.add(_viaWsrv(url));
+          if (!_isProxyHostDead(weservPrefix)) {
+            out.add(_viaProxy(weservPrefix, url));
+          }
+        }
 
         // ④ 直连原始地址
         out.add(url);
@@ -2068,6 +2733,26 @@ class ImageProxy {
             if (c.isNotEmpty && seen.add(c)) c
         ];
     }
+  }
+
+  static List<String> androidCoverCandidates(String url, {int subjectId = 0}) {
+    final original = Uri.tryParse(url);
+    final imageEndpoint = original?.host == 'api.bgm.tv' &&
+        RegExp(r'^/v0/subjects/\d+/image$').hasMatch(original!.path);
+    final source = imageEndpoint
+        ? original.replace(queryParameters: {...original.queryParameters, 'type': 'common'}).toString()
+        : url;
+    final ordered = _candidates(source, mobile: true);
+    if (mode != 0 || !_needsProxy(source) || ordered.isEmpty) return ordered;
+    final uri = Uri.parse(source);
+    final extra = <String>[];
+    if (uri.path.startsWith('/pic/') ||
+        RegExp(r'^/r/\d+/pic/').hasMatch(uri.path) || imageEndpoint) {
+      for (final host in ['bgm.kchan.top', 'api.kchan.top']) {
+        extra.add(uri.replace(scheme: 'https', host: host).toString());
+      }
+    }
+    return {...ordered.where((candidate) => candidate != source), ...extra, source}.toList();
   }
 
   /// 熔断：记录「连不上」的图片反代主机 → 到期时间

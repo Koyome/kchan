@@ -61,7 +61,12 @@ void installRuleAssetLoader(Future<String> Function(String key) loader) {
 }
 
 /// 本客户端支持的规则 api level（对齐 Kazumi `ApiEndpoints.apiLevel`）
-const int kSupportedRuleApiLevel = 8;
+/// 【v2.1.18】上游规则从 api 8 升级到 **api 9**（searchMode/chapterMode=api 的
+/// JSON 接口形式，本客户端早就支持 —— sorani 一直是这么跑的）。
+/// 之前卡在 8，导致 6 条已升级的规则（moonci/mgnacg/LMM/mutefun/giriGiriLove/dalvdm）
+/// **下载后直接被丢弃**（日志「下载内容无法解析为规则」），站点改版后这些线路
+/// 就永久失效了。上游 17 条规则里没有出现我们不认识的字段，因此直接支持到 9。
+const int kSupportedRuleApiLevel = 9;
 
 /// 规则模式：xpath（解析 HTML） / api（调 JSON 接口）
 class RuleMode {
@@ -187,11 +192,21 @@ class ApiSearchConfig {
   final String namePath;
   final String sourcePath;
 
+  /// 【api level 9】详情页地址模板（`@source` 用搜索结果的 id 替换）。
+  ///
+  /// 苹果CMS 的 suggest 接口只返回数字 id（`545`），不是 URL；
+  /// api 9 起规则用模板把它拼成 `https://site/anime/@source.html`。
+  /// 之前不认这个字段，直接把 `545` 当 URL 去抓 →
+  /// `Invalid argument(s): No host specified in URI 545`
+  /// （实测 moonci / LMM / dalvdm / mgnacg / mutefun 全部因此失败）。
+  final String sourceTemplate;
+
   const ApiSearchConfig({
     this.request = const ApiRequestConfig(),
     this.listPath = r'$.data[*]',
     this.namePath = r'$.name',
     this.sourcePath = r'$.url',
+    this.sourceTemplate = '',
   });
 
   factory ApiSearchConfig.fromJson(Map<String, dynamic>? j) {
@@ -201,6 +216,7 @@ class ApiSearchConfig {
       listPath: '${j['listPath'] ?? r'$.data[*]'}',
       namePath: '${j['namePath'] ?? r'$.name'}',
       sourcePath: '${j['sourcePath'] ?? r'$.url'}',
+      sourceTemplate: '${j['sourceTemplate'] ?? ''}',
     );
   }
 
@@ -209,6 +225,7 @@ class ApiSearchConfig {
         'listPath': listPath,
         'namePath': namePath,
         'sourcePath': sourcePath,
+        if (sourceTemplate.isNotEmpty) 'sourceTemplate': sourceTemplate,
       };
 }
 
@@ -356,6 +373,13 @@ class KazumiRule {
   /// 规则是否已被官方标记为废弃
   final bool deprecated;
 
+  /// 是否放宽该源域名的证书校验（默认 false）。
+  ///
+  /// 少数站点的证书链用了 Dart 根证书库不认的新根（实测 agedm.io 用
+  /// SSL.com 的 2022 新根），curl / 系统浏览器能过，但 Dart 握手直接失败。
+  /// 只对规则里显式写 true 的源放开，且仅限该源自己的域名。
+  final bool allowBadCert;
+
   /// 反爬配置
   final AntiCrawlerConfig antiCrawler;
 
@@ -401,6 +425,7 @@ class KazumiRule {
     this.usePost = false,
     this.useLegacyParser = false,
     this.deprecated = false,
+    this.allowBadCert = false,
     this.antiCrawler = const AntiCrawlerConfig(),
     this.adBlocker = false,
     this.searchMode = RuleMode.xpath,
@@ -432,6 +457,7 @@ class KazumiRule {
       usePost: b('usePost'),
       useLegacyParser: b('useLegacyParser'),
       deprecated: b('deprecated'),
+      allowBadCert: b('allowBadCert'),
       antiCrawler: AntiCrawlerConfig.fromJson(_map(j['antiCrawlerConfig'])),
       adBlocker: b('adBlocker'),
       searchMode: RuleMode.normalize(j['searchMode']),
@@ -491,6 +517,7 @@ class KazumiRule {
         'usePost': usePost,
         'useLegacyParser': useLegacyParser,
         'deprecated': deprecated,
+        'allowBadCert': allowBadCert,
         'adBlocker': adBlocker,
         'searchMode': searchMode,
         'chapterMode': chapterMode,
@@ -772,9 +799,28 @@ class KazumiParser {
       final title = _s(jsonPathFirst(node, cfg.namePath));
       final src = _s(jsonPathFirst(node, cfg.sourcePath));
       if (title.isEmpty || src.isEmpty) continue;
+      // api 9：把 id 拼成详情页 URL
+      String url;
+      if (cfg.sourceTemplate.isNotEmpty) {
+        url = cfg.sourceTemplate.replaceAll('@source', src);
+      } else if (!src.startsWith('http') &&
+          // 【v2.1.19】分集走 API 的源（sorani 等）需要的是**原始 id**：
+          // 拼成 `baseURL+id/` 会让 `@source` 变成 URL，章节接口直接 404。
+          (rule.chapterMode != RuleMode.api ||
+              rule.chapterApiConfig.request.isEmpty)) {
+        // 【v2.1.19】规则没给 sourceTemplate 时，苹果CMS 常见形态是
+        // `baseURL + id + /`（实测 mgnacg：https://www.mgnacg.com/media/1681/），
+        // 旧实现把裸 id 当 URL 去抓 → "No host specified in URI 1681"。
+        final base = rule.baseURL;
+        url = base.isEmpty
+            ? src
+            : (base.endsWith('/') ? '$base$src/' : '$base/$src/');
+      } else {
+        url = src;
+      }
       out.add(RuleSearchItem(
         title: title,
-        url: src,
+        url: url,
         episodeHint: _episodeFromTitle(title),
       ));
     }
@@ -893,9 +939,14 @@ class KazumiParser {
     final page = cfg.episodePage;
     if (page == null) return absolutize(rawUrl, rule.baseURL);
     if (page.url.trim().isEmpty) return '';
+    // 【v2.1.19】JSON 里的 1.0 是 double，直接拼进 URL 会变成 `/episode/1.0`，
+    // 站点要再 302 到 `/episode/01`（sorani 实测白等一轮 15s）。
+    // 整数值统一去掉 `.0`。
+    final cleanRaw = rawUrl.replaceAllMapped(
+        RegExp(r'^(\d+)\.0$'), (m) => m.group(1)!);
     final vars = <String, Object?>{
       ...rootVars,
-      'episodeUrl': rawUrl,
+      'episodeUrl': cleanRaw,
       'roadIndex': roadIndex,
       'roadNumber': roadIndex + 1,
       'episodeIndex': episodeIndex,
@@ -917,8 +968,12 @@ class KazumiParser {
       ...uri.queryParameters,
       ...renderedQuery,
     };
-    return absolutize(uri.replace(queryParameters: merged).toString(),
-        rule.baseURL);
+    // 查询为空时**不要**调 replace（会留下一个孤零零的 `?`，站点日志里
+    // 就是 `.../episode/1.0?`，部分站点会因此额外跳转一次）
+    final out = merged.isEmpty
+        ? uri.toString()
+        : uri.replace(queryParameters: merged).toString();
+    return absolutize(out, rule.baseURL);
   }
 
   // ─────────── 反爬检测（对齐 Kazumi detectsCaptchaChallenge） ───────────
@@ -1136,17 +1191,27 @@ class BuiltinRules {
   static List<KazumiRule> fallbackRules() => <KazumiRule>[
         // ignore: prefer_const_constructors
         KazumiRule(
-          api: '1',
+          // api=5 与官方规则一致：api=1 会被 play_resolver 当成老式 iframe
+          // （`legacy = useLegacyParser || api == '1'`），解析路径完全不同。
+          api: '5',
           name: 'AGE',
-          version: '1.5',
+          version: '2.3',
           baseURL: 'https://www.agedm.io/',
+          // 站点只认 ?query=（?keyword= 会返回首页列表，看起来"有结果"其实全无关）
           searchURL: 'https://www.agedm.io/search?query=@keyword',
           searchList: "//div[contains(@class,'cata_video_item')]",
-          searchName: "//a[contains(@href,'/detail/')]",
-          searchResult: "//a[contains(@href,'/detail/')]",
-          chapterRoads: '//div[2]/div/section/div/div[2]/div[2]/div[2]/div',
-          chapterResult: '//ul/li/a',
+          searchName: "//h5[contains(@class,'card-title')]/a",
+          searchResult: "//h5[contains(@class,'card-title')]/a",
+          // 只保留「非凡 / 暴风 / 计算云」三条线路（用户实测这三条能解析能播）。
+          // 用站点固定的 pane id 定位 —— 按 position() 取会落到别的节点上（实测取错）。
+          // 第 1 条「西瓜」走 jx /vip/，页内没有明文直链；第 4 条「无尽」实测不通。
+          chapterRoads:
+              "//div[@id='playlist-source-ffm3u8' or @id='playlist-source-bfzym3u8' "
+              "or @id='playlist-source-lzm3u8']",
+          chapterResult: "//a[contains(@class,'video_detail_spisode_link')]",
           useLegacyParser: false,
+          adBlocker: true,
+          allowBadCert: true,
         ),
         // ignore: prefer_const_constructors
         KazumiRule(
@@ -1191,20 +1256,61 @@ class RuleRegistry {
   /// 其余实测可用的源（TvTFun 3线路 84集、dmghg 2线路 50集 等）
   /// 在设置页「线路分组」里可一键开启；已知失效的源标灰但不删除。
   static const List<String> defaultEnabledNames = [
-    '7sefun',
-    'FQDM',
-    'MXdm',
-    // 【v2.1.1】gugu3 移出默认启用：2026-10-14 新番实测 8 部 0 命中、
-    // 每个请求都 >8s，站点半死——留着只会让每轮扫描/聚合白等它超时。
-    // 规则保留，用户仍可在设置里手动打开。
+    // ══════════════════════════════════════════════════════════════════
+    // 【v2.1.12 · 86 条规则全量实测后重排】
+    //
+    // 实测方法：逐条 GET searchURL（关键词「葬送的芙莉莲」）→ 取首个播放页
+    // → 检查是否直接含 m3u8/mp4。结果（2026-10-23）：
+    //
+    //   页面自带直链（真·秒解析）: 0 条  ← 这类站点已全部改成 JS 渲染
+    //   可达、需跑 JS:            11 条
+    //   搜索无结果（改版/锁搜索）: ~30 条
+    //   站点已死（超时/404）:      43 条
+    //
+    // → 结论：解析失败**是线路原因**（站点死掉或改版），不是播放器。
+    //   所以只保留「可达且有结果」的源，其余不再默认启用（规则仍保留，
+    //   用户可在设置里手动打开）。
+    //
+    // 按搜索延迟排序（括号内为实测）：
+    //   MXdm    659ms  ✅
+    //   aafun   910ms  ✅
+    //   FQDM    929ms  ✅（官方标 deprecated，但站点活着、结果正常）
+    //   ezdmw  1136ms  ✅（结果 39KB，内容最全）
+    //   mgnacg 1398ms  ✅（播放页仅 325ms）
+    //   moonci 4576ms  ⚠️ 可用但慢，排在最后
+    //   gpjda/sorani  本客户端历史命中率高，保留
+    //
+    // 已从默认移除：7sefun / DM84（本轮实测搜索 0 结果）
+    // ══════════════════════════════════════════════════════════════════
+    // 【v2.2.0 · 实测淘汰，别再往默认里加】
+    //  9ciyuan：搜索页 200 但**一条结果链接都没有**（结果靠 JS/接口异步加载），
+    //           纯 HTTP 解析恒为 0；加进来只会每条白烧 3~6 秒。
+    //  brovod ：页面确有 18 条 /detail/ 链接，但官方规则的 XPath 与现网 DOM 不匹配
+    //           → 解析 0 条。要用它必须重写规则并逐集验证。
+    //  ant    ：同上（30 条 /voddetail/ 链接，规则解析 0 条）。
+    // 三者实测均**未通过**，因此不进入默认列表（保住聚合速度）。
+    // 【v2.2.0 · 用户要求】DM84 放最前（解析速度优化到最好）
+    // xigua 已撤：CDN 有 429 限流 + 解析 23 秒 + 主列表分片在子列表上，
+    // 三重问题叠加导致「完全加载不出来」，不如不要。
+    // 【v2.2.2 · 用户要求】moonci、akianime 排最前；DM84 排最后。
+    // anime7 / akianime / baimao 均已实测可解析（搜索页与详情页 XPath 能命中）。
+    // 【v2.2.2】anime7（Cloudflare 拦截）与 baimao 按用户要求撤掉。
     'moonci',
-    'DM84',
-    // 【v2.1.2】86 条全量体检 + 双关键词复测后新增：
-    // sorani 24/28 集全通（~2.4s）、gpjda 24/28 集全通（~2.1s），
-    // 两条都稳定多线路；替换掉的是体检中超时/半死的 dmghg、fcdm、
-    // Fantuan（均复测一半超时）等。数据见 tool/probe_sources.dart。
+    'akianime',
+    'MXdm',
     'sorani',
+    'FQDM',
+    'ezdmw',
     'gpjda',
+    'DM84',
+    'AGE',
+    // 【2026-11-16】稀饭动漫：规则本来就在库里，只是没默认启用。
+    //   xfdmnext → next.xifanacg.com（api 模式，走 Supabase RPC）
+    //     真机实测：搜索 164ms 命中，分集接口 2 线路 × 28 集。
+    //   xfdmneo（dm1.xfdm.pro）PC 上能解析（2 线路 28 集），但手机上要等 19 秒
+    //     且最终 0 条（站点对移动端/WebView 不友好）→ **不默认启用**，
+    //     需要时在「设置 → 线路」里手动打开。
+    'xfdmnext',
   ];
 
   /// 首屏「优先聚合」的源数量上限。
@@ -1232,6 +1338,9 @@ class RuleRegistry {
         if (m is! Map) continue;
         final rule = KazumiRule.fromJson(m.cast<String, dynamic>());
         if (rule.name.isEmpty) continue;
+        // 【v2.1.19】用户要求下线这两条（mgnacg 是加密第三方播放器，
+        // 7sefun 反爬+加密，实测都拿不到稳定直链，留着只会浪费解析时间）
+        if (rule.name == 'mgnacg' || rule.name == '7sefun') continue;
         if (rule.requiresNewerClient) continue;
         final hasSearch = rule.searchURL.trim().isNotEmpty ||
             (rule.usesApiSearch && !rule.searchApiConfig.request.isEmpty);

@@ -99,6 +99,16 @@ class _AttrPred extends _Pred {
   const _AttrPred(this.kind, this.attr, this.value);
 }
 
+/// `[A or B or C]` —— 多条件取并集
+///
+/// 【为什么需要】AGE 的播放源 pane 是 `playlist-source-ffm3u8` /
+/// `bfzym3u8` / `lzm3u8` 等固定 id，只想取其中三条；原来的解析器不认识
+/// `or`，整条谓词直接解析失败 → 返回空列表 → 用户看到「未收录」。
+class _OrPred extends _Pred {
+  final List<_Pred> parts;
+  const _OrPred(this.parts);
+}
+
 /// `[position() > 1]` / `[position() >= 1]` 之类的位置条件
 ///
 /// 【为什么需要】官方规则 mengfan 的 `chapterResult` 是
@@ -307,6 +317,12 @@ class CompiledXPath {
   static _Pred _parsePred(String body, String whole) {
     if (body.isEmpty) throw XPathSyntaxError(whole, 'empty predicate');
 
+    // 顶层 ` or ` 拆成多段，取并集（括号/引号内的 or 不算）
+    final orParts = _splitOr(body);
+    if (orParts.length > 1) {
+      return _OrPred([for (final p in orParts) _parsePred(p, whole)]);
+    }
+
     final mIdx = _reInt.firstMatch(body);
     if (mIdx != null) return _IndexPred(int.parse(mIdx.group(1)!));
 
@@ -481,6 +497,11 @@ class CompiledXPath {
             for (final n in cur)
               if ((_textOf(n) ?? '').trim() == value) n
           ];
+        case _OrPred(:final parts):
+          cur = [
+            for (var i = 0; i < cur.length; i++)
+              if (parts.any((p) => _matchOne(cur[i], i + 1, p))) cur[i]
+          ];
         case _ChildPred(:final tag):
           cur = [
             for (final n in cur)
@@ -491,6 +512,58 @@ class CompiledXPath {
       if (cur.isEmpty) return const [];
     }
     return cur;
+  }
+
+  /// 单个节点对单个谓词求值（`_OrPred` 需要按节点逐条判断）
+  static bool _matchOne(dynamic n, int pos, _Pred p) {
+    switch (p) {
+      case _IndexPred():
+        return false;
+      case _PosPred():
+        return _posMatch(pos, p);
+      case _AttrPred():
+        return _attrMatch(n, p);
+      case _TextPred(:final value):
+        return (_textOf(n) ?? '').trim() == value;
+      case _ChildPred(:final tag):
+        return n is dom.Element &&
+            n.children.any((c) => c.localName == tag);
+      case _OrPred(:final parts):
+        return parts.any((q) => _matchOne(n, pos, q));
+    }
+    return false;
+  }
+
+  /// 在顶层按 ` or ` 切分（忽略引号与括号内的）
+  static List<String> _splitOr(String body) {
+    final out = <String>[];
+    final buf = StringBuffer();
+    var depth = 0;
+    var quote = '';
+    for (var i = 0; i < body.length; i++) {
+      final ch = body[i];
+      if (quote.isNotEmpty) {
+        buf.write(ch);
+        if (ch == quote) quote = '';
+        continue;
+      }
+      if (ch == '"' || ch == "'") {
+        quote = ch;
+        buf.write(ch);
+        continue;
+      }
+      if (ch == '(' || ch == '[') depth++;
+      if (ch == ')' || ch == ']') depth--;
+      if (depth == 0 && body.startsWith(' or ', i)) {
+        out.add(buf.toString().trim());
+        buf.clear();
+        i += 3;
+        continue;
+      }
+      buf.write(ch);
+    }
+    out.add(buf.toString().trim());
+    return out;
   }
 
   /// `position()` 比较（位置是 1 起的）

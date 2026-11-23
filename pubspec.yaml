@@ -1,7 +1,7 @@
-name: kchan
+﻿name: kchan
 description: "Kchan - Bangumi metadata + aggregated anime sources, local-first player"
 publish_to: 'none'
-version: 2.1.10+28
+version: 2.3.2+43
 
 environment:
   sdk: ^3.9.0
@@ -13,7 +13,7 @@ dependencies:
     sdk: flutter
 
   # 网络与解析
-  http: ^1.2.2
+  http: ^1.6.0
   # 本地存储
   shared_preferences: ^2.3.2
   path_provider: ^2.1.4
@@ -24,16 +24,21 @@ dependencies:
   # `media_kit` 与 `media_kit_video` **只是 Dart 层**，libmpv 的原生 .so
   # 由各平台的 `media_kit_libs_*_video` 包提供：
   #     media_kit_libs_android_video  → Android 的 libmpv.so（本行）
-  #     （Windows 用系统内自带的 libmpv-2.dll，见 build_win_kernel 的打包步骤）
+  #     media_kit_libs_windows_video  → Windows 的 libmpv 和 ANGLE
   # 之前只声明了 Dart 层，`package_config.json` 里查不到任何 libs_android 包，
   # 所以打出来的 APK 在 selectVideoTrack 之前就静默失败。
   media_kit_libs_android_video: ^1.3.8
+  media_kit_libs_ios_video: 1.1.4
+  media_kit_libs_windows_video: 1.0.11
   media_kit: ^1.2.6
-  media_kit_video: ^1.3.1
+  # Android surface handling in player_backend.dart uses the pinned controller.
+  media_kit_video: 1.3.1
   video_player: ^2.9.2
   fvp: ^0.39.0
   # 图片缓存
   cached_network_image: ^3.4.1
+  flutter_cache_manager: ^3.4.5
+  image: ^4.12.0
   # 规则引擎：XPath（对齐 Kazumi 的 JSON+XPath 规则格式）
   html: ^0.15.5
   # WebView：解析 jx 云播放器的真实播放地址（HTML 里是空的，必须跑 JS）
@@ -58,11 +63,18 @@ dev_dependencies:
   flutter_lints: ^4.0.0
 
 flutter:
+  config:
+    enable-swift-package-manager: false
   uses-material-design: true
 
   # Kazumi 规则库（运行期加载，AOT 树摇不会消除 JSON 资产）
   assets:
+    - LICENSE
     - assets/rules/kazumi_rules.json
+    - assets/icon/app_icon.png
+    - assets/ios/solar/
+    - assets/android/solar/
+    - assets/shaders/
 
   # 内置中文衬线 + 无衬线（Noto Serif SC / Noto Sans SC 静态子集）
   # 让标题呈现纸墨感、正文清晰，全平台字体一致，不依赖系统字体

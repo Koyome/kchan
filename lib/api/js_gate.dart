@@ -26,6 +26,7 @@ import 'package:flutter/foundation.dart';
 
 import 'diag_log.dart';
 import 'edge_cdp_resolver.dart';
+import 'resolve_gate.dart';
 
 /// 判断一段 HTML 是否是「JS 反爬闸门页」
 bool looksLikeJsGate(String html) {
@@ -164,14 +165,19 @@ class AndroidGateWebView extends JsGateFetcher {
 // ───────────────────── Windows：Edge CDP ─────────────────────
 
 class WindowsGateWebView extends JsGateFetcher {
+  String _cookies = '';
+
   @override
   bool get available => Platform.isWindows;
 
   @override
   Future<String?> fetchRendered(String url,
       {Duration wait = const Duration(seconds: 6)}) async {
+    _cookies = '';
     try {
-      return await EdgeCdpResolver.renderedHtml(url, wait: wait);
+      final page = await EdgeCdpResolver.renderedPage(url, wait: wait);
+      _cookies = page?.cookies ?? '';
+      return page?.html;
     } catch (e) {
       kLog('[JsGate] Windows 渲染失败: $e');
       return null;
@@ -179,13 +185,7 @@ class WindowsGateWebView extends JsGateFetcher {
   }
 
   @override
-  Future<String> readCookies(String url) async {
-    try {
-      return await EdgeCdpResolver.readCookies(url) ?? '';
-    } catch (_) {
-      return '';
-    }
-  }
+  Future<String> readCookies(String url) async => _cookies;
 }
 
 /// 平台工厂
@@ -199,10 +199,34 @@ JsGateFetcher createGateFetcher() {
 
 /// 用平台 JS 引擎解锁 [url] 的反爬闸门：
 /// 成功返回渲染后的 HTML，并顺手收割 cookie 进 [GateCookies]。
-Future<String?> bypassJsGate(String url, {String referer = ''}) async {
+Future<String?> bypassJsGate(
+  String url, {
+  String referer = '',
+  bool background = false,
+}) async {
   final fetcher = createGateFetcher();
   if (!fetcher.available) return null;
-  final html = await fetcher.fetchRendered(url);
+  // 【v2.1.19】解闸门同样要开 WebView：和「线路解析」共用一把闸门锁。
+  //
+  // **只捡空档、绝不排队**：解闸门是「锦上添花」，一旦排到别人后面，
+  // 会把用户真正要的播放解析堵住（实测追番检测里一条源解闸门要 50 秒）。
+  // 有人正在解析 → 本次直接跳过，让调用方走「无 cookie 直连」或 WebView 兜底。
+  final lock = ResolveGate.instance.acquire(foreground: false);
+  if (lock == null) {
+    kLog('[JsGate] 解析进行中，跳过本次解锁（避免堵住播放）');
+    return null;
+  }
+  try {
+    await lock;
+  } catch (_) {
+    return null;
+  }
+  final String? html;
+  try {
+    html = await fetcher.fetchRendered(url);
+  } finally {
+    ResolveGate.instance.release();
+  }
   if (html != null && !looksLikeJsGate(html)) {
     try {
       final ck = await fetcher.readCookies(url);

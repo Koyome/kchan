@@ -1,0 +1,409 @@
+/// 账号服务 HTTP 客户端（Cloudflare Worker + D1）
+///
+/// 与 `bgm.kchan.top` 完全独立的一个域：`me.kchan.top`。
+/// 这里只负责「发请求 / 解析错误」，不持有任何状态。
+library;
+
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:http/http.dart' as http;
+
+/// 账号接口主地址。第二个是 workers.dev 备用入口（自定义域证书没就绪时兜底）。
+const List<String> kAccountBases = [
+  'https://me.kchan.top',
+  'https://kchan-account.2056415316.workers.dev',
+];
+
+/// 账号服务错误（带业务码，便于 UI 给准确文案）
+class AccountException implements Exception {
+  final String code;
+  final String message;
+  final int status;
+
+  const AccountException(this.code, this.message, [this.status = 0]);
+
+  /// 登录态失效（要静默登出，不能弹「网络错误」）
+  bool get isUnauthorized => status == 401 || code == 'UNAUTHORIZED';
+
+  bool get isNetwork => code == 'NETWORK';
+
+  @override
+  String toString() => message;
+}
+
+class AccountUser {
+  final String id;
+  final String email;
+  final String name;
+  final int avatarVer;
+  final int createdAt;
+
+  /// 服务端下发的身份标识：'owner' = 站长认证，'' = 普通用户。
+  /// **只能由服务端决定**，客户端不参与判断（否则改个名字就能冒充）。
+  final String badge;
+
+  const AccountUser({
+    required this.id,
+    required this.email,
+    required this.name,
+    this.avatarVer = 0,
+    this.createdAt = 0,
+    this.badge = '',
+  });
+
+  /// 站长认证（只有站长本人的邮箱会拿到）
+  bool get isOwner => badge == 'owner';
+
+  AccountUser copyWith({String? name, int? avatarVer, String? badge}) => AccountUser(
+        id: id,
+        email: email,
+        name: name ?? this.name,
+        avatarVer: avatarVer ?? this.avatarVer,
+        createdAt: createdAt,
+        badge: badge ?? this.badge,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'email': email,
+        'name': name,
+        'avatarVer': avatarVer,
+        'createdAt': createdAt,
+        'badge': badge,
+      };
+
+  factory AccountUser.fromJson(Map<String, dynamic> j) => AccountUser(
+        id: j['id']?.toString() ?? '',
+        email: j['email']?.toString() ?? '',
+        name: j['name']?.toString() ?? '',
+        avatarVer: (j['avatarVer'] as num?)?.toInt() ?? 0,
+        createdAt: (j['createdAt'] as num?)?.toInt() ?? 0,
+        badge: j['badge']?.toString() ?? '',
+      );
+}
+
+class SessionInfo {
+  final String id;
+  final String device;
+  final int createdAt;
+  final int lastUsedAt;
+  final bool current;
+
+  const SessionInfo({
+    required this.id,
+    required this.device,
+    required this.createdAt,
+    required this.lastUsedAt,
+    required this.current,
+  });
+
+  factory SessionInfo.fromJson(Map<String, dynamic> j) {
+    // D1 里是 SQLite 的整数 0/1，但不同序列化可能给 bool —— 两种都认
+    final cur = j['current'];
+    return SessionInfo(
+      id: j['id']?.toString() ?? '',
+      device: j['device']?.toString() ?? '',
+      createdAt: (j['created_at'] as num?)?.toInt() ?? 0,
+      lastUsedAt: (j['last_used_at'] as num?)?.toInt() ?? 0,
+      current: cur == true || cur == 1 || cur == '1',
+    );
+  }
+}
+
+/// 一条待同步的记录
+class SyncRecord {
+  final String kind; // fav | progress | history
+  final String key;
+  final String payload;
+  final int updatedAt;
+  final bool deleted;
+  final int srvRev;
+
+  const SyncRecord({
+    required this.kind,
+    required this.key,
+    required this.payload,
+    required this.updatedAt,
+    this.deleted = false,
+    this.srvRev = 0,
+  });
+
+  String get id => '$kind:$key';
+
+  Map<String, dynamic> toPushJson() => {
+        'kind': kind,
+        'key': key,
+        'payload': payload,
+        'updatedAt': updatedAt,
+        'deleted': deleted,
+      };
+
+  factory SyncRecord.fromJson(Map<String, dynamic> j) {
+    // 服务端这个字段是 **布尔**（`!!r.deleted`），老版本客户端按 num 解析会崩，
+    // 所以两种都认——不要再写成 `as num?`。
+    final rawDeleted = j['deleted'];
+    final deleted = rawDeleted == true ||
+        rawDeleted == 1 ||
+        rawDeleted == '1' ||
+        rawDeleted == 'true';
+    return SyncRecord(
+      kind: j['kind']?.toString() ?? '',
+      key: j['key']?.toString() ?? '',
+      payload: j['payload'] is String
+          ? j['payload'] as String
+          : jsonEncode(j['payload'] ?? const {}),
+      updatedAt: (j['updatedAt'] as num?)?.toInt() ?? 0,
+      deleted: deleted,
+      srvRev: (j['srvRev'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class PullResult {
+  final List<SyncRecord> records;
+  final int cursor;
+  final bool hasMore;
+
+  const PullResult({
+    required this.records,
+    required this.cursor,
+    this.hasMore = false,
+  });
+}
+
+class AccountApi {
+  AccountApi._();
+  static final AccountApi instance = AccountApi._();
+
+  String? _base;
+
+  /// 全局复用：每次请求 new Client 会反复建连（§22.3 明确禁止）
+  http.Client? _client;
+  http.Client get _http => _client ??= http.Client();
+
+  String get base => _base ?? kAccountBases.first;
+
+  /// 探活：失败就切下一个候选地址（一小时内只试一次）
+  Future<void> _ensureBase() async {
+    if (_base != null) return;
+    for (final b in kAccountBases) {
+      try {
+        final r = await _http
+            .get(Uri.parse('$b/health'), headers: {'accept': 'application/json'})
+            .timeout(const Duration(seconds: 6));
+        if (r.statusCode == 200 && r.body.contains('kchan-account')) {
+          _base = b;
+          return;
+        }
+      } catch (_) {/* 试下一个 */}
+    }
+    _base = kAccountBases.first;
+  }
+
+  Future<Map<String, dynamic>> _json(
+    String method,
+    String path, {
+    Map<String, dynamic>? body,
+    String? token,
+    Duration timeout = const Duration(seconds: 20),
+  }) async {
+    await _ensureBase();
+    final uri = Uri.parse('$base$path');
+    final headers = <String, String>{
+      'accept': 'application/json',
+      if (body != null) 'content-type': 'application/json',
+      if (token != null && token.isNotEmpty) 'authorization': 'Bearer $token',
+    };
+    http.Response r;
+    try {
+      switch (method) {
+        case 'POST':
+          r = await _http
+              .post(uri, headers: headers, body: body == null ? null : jsonEncode(body))
+              .timeout(timeout);
+          break;
+        case 'PATCH':
+          r = await _http
+              .patch(uri, headers: headers, body: jsonEncode(body ?? const {}))
+              .timeout(timeout);
+          break;
+        case 'DELETE':
+          r = await _http
+              .delete(uri, headers: headers, body: body == null ? null : jsonEncode(body))
+              .timeout(timeout);
+          break;
+        default:
+          r = await _http.get(uri, headers: headers).timeout(timeout);
+      }
+    } on SocketException {
+      throw const AccountException('NETWORK', '连不上账号服务，检查一下网络');
+    } on HttpException {
+      throw const AccountException('NETWORK', '网络异常，请稍后再试');
+    } catch (e) {
+      if (e is AccountException) rethrow;
+      throw const AccountException('NETWORK', '网络超时，请稍后再试');
+    }
+
+    Map<String, dynamic>? data;
+    try {
+      final t = utf8.decode(r.bodyBytes);
+      if (t.trim().isNotEmpty) data = jsonDecode(t) as Map<String, dynamic>;
+    } catch (_) {/* 非 JSON（比如网关错误页） */}
+
+    if (r.statusCode >= 200 && r.statusCode < 300 && (data?['ok'] == true)) {
+      return data ?? const {};
+    }
+    final err = data?['error'];
+    final code = (err is Map ? err['code']?.toString() : null) ?? 'HTTP_${r.statusCode}';
+    final msg = (err is Map ? err['message']?.toString() : null) ??
+        (r.statusCode == 502 || r.statusCode == 522 || r.statusCode == 530
+            ? '账号服务暂时不可用（网关错误 $r.statusCode）'
+            : '请求失败（${r.statusCode}）');
+    throw AccountException(code, msg, r.statusCode);
+  }
+
+  /* ───────── 认证 ───────── */
+
+  Future<({String token, int expiresAt, AccountUser user})> register({
+    required String email,
+    required String password,
+    required String name,
+    String device = '',
+  }) async {
+    final j = await _json('POST', '/auth/register', body: {
+      'email': email,
+      'password': password,
+      'name': name,
+      'device': device,
+    });
+    return (
+      token: j['token']?.toString() ?? '',
+      expiresAt: (j['expiresAt'] as num?)?.toInt() ?? 0,
+      user: AccountUser.fromJson((j['user'] as Map?)?.cast<String, dynamic>() ?? const {}),
+    );
+  }
+
+  Future<({String token, int expiresAt, AccountUser user})> login({
+    required String email,
+    required String password,
+    String device = '',
+  }) async {
+    final j = await _json('POST', '/auth/login', body: {
+      'email': email,
+      'password': password,
+      'device': device,
+    });
+    return (
+      token: j['token']?.toString() ?? '',
+      expiresAt: (j['expiresAt'] as num?)?.toInt() ?? 0,
+      user: AccountUser.fromJson((j['user'] as Map?)?.cast<String, dynamic>() ?? const {}),
+    );
+  }
+
+  Future<void> logout(String token) => _json('POST', '/auth/logout', token: token);
+
+  Future<({AccountUser user, int expiresAt})> me(String token) async {
+    final j = await _json('GET', '/me', token: token);
+    return (
+      user: AccountUser.fromJson((j['user'] as Map?)?.cast<String, dynamic>() ?? const {}),
+      expiresAt: (j['expiresAt'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  Future<AccountUser> updateName(String token, String name) async {
+    final j = await _json('PATCH', '/me', token: token, body: {'name': name});
+    return AccountUser.fromJson((j['user'] as Map?)?.cast<String, dynamic>() ?? const {});
+  }
+
+  Future<void> changePassword(String token, String oldPassword, String newPassword) =>
+      _json('POST', '/me/password', token: token, body: {
+        'oldPassword': oldPassword,
+        'newPassword': newPassword,
+      });
+
+  Future<int> uploadAvatar(String token, List<int> bytes, {String mime = 'image/jpeg'}) async {
+    await _ensureBase();
+    try {
+      final r = await _http
+          .put(
+            Uri.parse('$base/me/avatar'),
+            headers: {
+              'authorization': 'Bearer $token',
+              'content-type': mime,
+            },
+            body: bytes,
+          )
+          .timeout(const Duration(seconds: 30));
+      Map<String, dynamic>? data;
+      try {
+        data = jsonDecode(utf8.decode(r.bodyBytes)) as Map<String, dynamic>;
+      } catch (_) {}
+      if (r.statusCode == 200 && data?['ok'] == true) {
+        return (data?['avatarVer'] as num?)?.toInt() ?? 1;
+      }
+      final err = data?['error'];
+      throw AccountException(
+        (err is Map ? err['code']?.toString() : null) ?? 'UPLOAD_FAILED',
+        (err is Map ? err['message']?.toString() : null) ?? '头像上传失败（${r.statusCode}）',
+        r.statusCode,
+      );
+    } on AccountException {
+      rethrow;
+    } catch (_) {
+      throw const AccountException('NETWORK', '头像上传失败，检查网络');
+    }
+  }
+
+  Future<int> deleteAvatar(String token) async {
+    final j = await _json('DELETE', '/me/avatar', token: token);
+    return (j['avatarVer'] as num?)?.toInt() ?? 0;
+  }
+
+  Future<List<SessionInfo>> sessions(String token) async {
+    final j = await _json('GET', '/me/sessions', token: token);
+    final list = (j['sessions'] as List?) ?? const [];
+    return [
+      for (final e in list.whereType<Map>())
+        SessionInfo.fromJson(e.cast<String, dynamic>()),
+    ];
+  }
+
+  Future<void> revokeSession(String token, String id) =>
+      _json('DELETE', '/me/sessions/$id', token: token);
+
+  Future<void> deleteAccount(String token, String password) =>
+      _json('DELETE', '/me', token: token, body: {'password': password});
+
+  /* ───────── 同步 ───────── */
+
+  Future<PullResult> pull(String token, {int since = 0, int limit = 500}) async {
+    final j = await _json(
+      'GET',
+      '/sync/pull?since=$since&limit=$limit',
+      token: token,
+      timeout: const Duration(seconds: 25),
+    );
+    final list = (j['records'] as List?) ?? const [];
+    return PullResult(
+      records: [
+        for (final e in list.whereType<Map>())
+          SyncRecord.fromJson(e.cast<String, dynamic>()),
+      ],
+      cursor: (j['cursor'] as num?)?.toInt() ?? since,
+      hasMore: j['hasMore'] == true,
+    );
+  }
+
+  Future<int> push(String token, List<SyncRecord> records) async {
+    if (records.isEmpty) return 0;
+    final j = await _json('POST', '/sync/push', token: token, body: {
+      'records': [for (final r in records) r.toPushJson()],
+    }, timeout: const Duration(seconds: 20));
+    return (j['accepted'] as num?)?.toInt() ?? 0;
+  }
+
+  /// 头像公开地址（带版本号，可长缓存）
+  String avatarUrl(String userId, int ver) =>
+      '$base/avatar/$userId?v=$ver';
+}

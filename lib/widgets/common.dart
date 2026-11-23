@@ -2,13 +2,16 @@
 library;
 
 import 'dart:async';
-import 'dart:io' show HttpClient, HttpHeaders;
+import 'dart:io' show HttpClient, HttpHeaders, Platform;
 
 import 'package:flutter/material.dart';
+import 'loading.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 
 import '../models.dart';
 import '../api/bangumi_api.dart';
+import '../api/subject_scores.dart';
+import '../api/ip_pin.dart';
 import '../api/diag_log.dart' show kLog;
 import '../store/local_store.dart';
 import '../theme.dart';
@@ -69,7 +72,13 @@ const int _kProbeFailLimit = 3;
 /// 旧值 3s 在手机移动网络下太紧（还叠加 DNS 解析、TLS 握手），
 /// 实测会导致「全部候选都探测失败」→ 退回直连 → 直连 20s 超时 → 一直空白。
 /// 放宽到 6s，同时下面用「并发 + 谁先成功用谁」保证整体不会更慢。
-const Duration _kProbeTimeout = Duration(seconds: 6);
+/// 【v2.2.0】手机端 6s → 3.5s。
+///
+/// 实测手机网络下探测一条走不通的候选要耗满整个超时；首屏 20+ 张封面时
+/// 这些等待会占满连接数，表现为「列表卡、点了没反应」。
+/// 3.5s 对能通的候选（实测 150~600ms）绰绰有余，对不能通的则更快失败。
+const Duration _kProbeTimeout = Duration(milliseconds: 3500);
+
 
 /// 失败降级路径的探测超时：用户已经在等图了，宁可少换一个也不要再等 6s。
 const Duration _kEscalateTimeout = Duration(milliseconds: 2500);
@@ -206,8 +215,28 @@ Future<String> resolveCoverUrl(List<String> candidates) async {
   return completer.future;
 }
 
+/// 失败封面地址（10 分钟内不再尝试）。
+///
+/// 实测：网络封掉 api.bgm.tv 时，首页每张封面都会「重建→请求→20s 超时→降级」，
+/// 同一批 URL 每秒重试，日志被刷满、带宽被吃光，连播放解析都被拖慢。
+/// 记住失败的 URL，重建时直接跳过，界面走占位图。
+final Map<String, DateTime> _kDeadCover = {};
+
+bool _coverDead(String u) {
+  final at = _kDeadCover[u];
+  if (at == null) return false;
+  if (DateTime.now().difference(at).inMinutes >= 10) {
+    _kDeadCover.remove(u);
+    return false;
+  }
+  return true;
+}
+
 class _KCoverState extends State<KCover> {
   late List<String> _candidates;
+  List<String> _coverCandidates() => Platform.isAndroid
+      ? ImageProxy.androidCoverCandidates(widget.url, subjectId: widget.subjectId)
+      : ImageProxy.candidates(widget.url, subjectId: widget.subjectId);
   /// 已确认可用的地址（探测出来之前为空 → 显示骨架色）
   String? _resolved;
   /// 还没有候选链（探测全失败后直接把 _candidates 交给 Image 逐级降级）
@@ -228,7 +257,7 @@ class _KCoverState extends State<KCover> {
   @override
   void initState() {
     super.initState();
-    _candidates = ImageProxy.candidates(widget.url, subjectId: widget.subjectId);
+    _candidates = _coverCandidates();
     // 【v1.9.5 · 性能修正】initState 里**什么都不探**。
     //
     // 上一版在这里无条件启动「竞速探测全部候选」。实测代价：
@@ -245,8 +274,7 @@ class _KCoverState extends State<KCover> {
   void didUpdateWidget(covariant KCover old) {
     super.didUpdateWidget(old);
     if (old.url != widget.url || old.subjectId != widget.subjectId) {
-      _candidates =
-          ImageProxy.candidates(widget.url, subjectId: widget.subjectId);
+      _candidates = _coverCandidates();
       _resolved = null;
       _fallbackIndex = 0;
       _waitingProbe = false;
@@ -316,21 +344,38 @@ class _KCoverState extends State<KCover> {
 
   @override
   Widget build(BuildContext context) {
+    if ((Platform.isAndroid || Platform.isWindows) && widget.width == null) {
+      return LayoutBuilder(
+        builder: (context, constraints) =>
+            _buildCover(context, layoutWidth: constraints.hasBoundedWidth ? constraints.maxWidth : null),
+      );
+    }
+    return _buildCover(context);
+  }
+
+  Widget _buildCover(BuildContext context, {double? layoutWidth}) {
     final cs = Theme.of(context).colorScheme;
     // 高分屏（Windows 125%/150%、手机 2x/3x）按设备像素比限制解码尺寸。
     final dpr = MediaQuery.of(context).devicePixelRatio;
-    final factor = dpr >= 2.5 ? 1.0 : 1.5;
-    final cacheW =
-        widget.width != null ? (widget.width! * dpr * factor).round() : null;
+    final factor = Platform.isWindows || dpr >= 2.5 ? 1.0 : 1.5;
+    final width = widget.width ?? layoutWidth;
+    final cacheW = width != null && width > 0 ? (width * dpr * factor).ceil() : null;
     final cacheH =
         widget.height != null ? (widget.height! * dpr * factor).round() : null;
 
     // 【v1.9.4】首选**同步可用** → 首屏立刻开始下载，不再等探测。
     // 探测出更优地址后 _resolved 会被换上。
-    final url = _resolved ??
-        (_candidates.isEmpty
+    final alive = [
+      for (final c in _candidates)
+        if (!_coverDead(c)) c
+    ];
+    final url = Platform.isAndroid
+        ? _fallbackIndex < _candidates.length ? _candidates[_fallbackIndex] : null
+        : (_resolved != null && !_coverDead(_resolved!))
+        ? _resolved
+        : (alive.isEmpty
             ? null
-            : _candidates[_fallbackIndex.clamp(0, _candidates.length - 1)]);
+            : alive[_fallbackIndex.clamp(0, alive.length - 1)]);
 
     // 【v1.9.4 · 列表滚动优化】用 RepaintBoundary 把封面隔离成独立图层。
     //
@@ -347,19 +392,79 @@ class _KCoverState extends State<KCover> {
         height: widget.height,
         color: cs.surfaceContainerHighest,
         child: url == null
-            ? Icon(Icons.movie_outlined, color: cs.outline, size: 20)
-            : CachedNetworkImage(
+            ? Icon(
+                Platform.isAndroid && _candidates.isNotEmpty ? Icons.broken_image_outlined : Icons.movie_outlined,
+                color: cs.outline, size: 20,
+              )
+            : Platform.isAndroid
+                ? _androidImage(url, cacheW, cacheH)
+            // ── 手机端：可控实现（Image.network + 超时 + 日志）──
+            : (Platform.isAndroid || Platform.isIOS)
+                ? ValueListenableBuilder<int>(
+                    valueListenable: IpPin.epoch,
+                    builder: (_, ep, __) => Image.network(
+                    url,
+                    // epoch 变化 ⇒ 换了优选 IP ⇒ 用新 key 强制重载
+                    key: ValueKey('$url#$ep'),
+                    fit: BoxFit.cover,
+                    filterQuality: FilterQuality.medium,
+                    cacheWidth: cacheW,
+                    cacheHeight: cacheH,
+                    headers: const {'User-Agent': BangumiApi.userAgent},
+                    loadingBuilder: (_, child, progress) {
+                      if (progress == null) return child;
+                      return Container(
+                        color: cs.surfaceContainerHighest,
+                        alignment: Alignment.center,
+                        child: SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 1.6,
+                            value: progress.expectedTotalBytes != null
+                                ? progress.cumulativeBytesLoaded /
+                                    progress.expectedTotalBytes!
+                                : null,
+                            color: cs.outline.withValues(alpha: .55),
+                          ),
+                        ),
+                      );
+                    },
+                    errorBuilder: (_, e, __) {
+                      // 只有真的失败才换候选；日志里能看到原因
+                      _kDeadCover[url] = DateTime.now();
+                      ImageProxy.markHostFailed(url);
+                      _kDeadCover[url] = DateTime.now();
+                      kLog('[封面] 失败 $url（$e）');
+                      WidgetsBinding.instance
+                          .addPostFrameCallback((_) => _nextFallback());
+                      return _fallbackIndex + 1 < _candidates.length
+                          ? Container(color: cs.surfaceContainerHighest)
+                          : Icon(Icons.broken_image_outlined,
+                              color: cs.outline, size: 18);
+                    },
+                  ),
+                  )
+                : CachedNetworkImage(
                 key: ValueKey(url),
                 imageUrl: url,
                 fit: BoxFit.cover,
+                // 【仅手机】带上 App UA：默认 `Dart/3.x (dart:io)`
+                // 会被部分 CDN/边缘当爬虫拦。桌面保持原样（一直正常）。
+                httpHeaders: (Platform.isAndroid || Platform.isIOS)
+                    ? const {'User-Agent': BangumiApi.userAgent}
+                    : null,
                 filterQuality: FilterQuality.medium,
                 memCacheWidth: cacheW,
                 memCacheHeight: cacheH,
                 maxWidthDiskCache: 600,
-                fadeInDuration: const Duration(milliseconds: 160),
+                fadeInDuration: Platform.isWindows
+                    ? Duration.zero
+                    : const Duration(milliseconds: 160),
                 // 探测阶段已确认 Content-Type 是图片，这里基本不会触发；
                 // 真触发了就顺序换下一个候选（有上限，不会无限重试）。
-                errorListener: (_) {
+                errorListener: (e) {
+                  kLog('[封面] 加载失败 $url（$e）');
                   WidgetsBinding.instance
                       .addPostFrameCallback((_) => _nextFallback());
                 },
@@ -386,6 +491,58 @@ class _KCoverState extends State<KCover> {
       ),
     );
   }
+
+  Widget _androidImage(String url, int? cacheWidth, int? cacheHeight) {
+    final index = _fallbackIndex;
+    final candidates = _candidates;
+
+    // 【2026-11-14 · 修「封面一片空白」】
+    //
+    // 原来这里用 CachedNetworkImage + 自建的 CacheManager（kchan_android_covers_v1）。
+    // 真机日志证明：组件渲染了，但自建 CacheManager 的 fileService.get()
+    // **从来没有被调用过**，于是永远停在 placeholder（灰块），既不成功也不报错。
+    // 同一个 App 里 Image.network（头像）是正常的，所以改用系统自带实现：
+    //   · 走 NetworkImage → 全局 HttpOverrides → 优选 IP，和 API 同一条链路；
+    //   · 解码缓存在 Flutter ImageCache，滚动不会重复下载；
+    //   · 失败立刻进 errorBuilder，按候选链换下一个地址。
+    return Image.network(
+      url,
+      key: ValueKey('$url#$index'),
+      fit: BoxFit.cover,
+      filterQuality: FilterQuality.medium,
+      cacheWidth: cacheWidth,
+      cacheHeight: cacheHeight,
+      gaplessPlayback: true,
+      headers: const {'User-Agent': BangumiApi.userAgent},
+      frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
+        if (wasSynchronouslyLoaded || frame != null) return child;
+        return const KCoverSkeleton();
+      },
+      errorBuilder: (context, error, stack) {
+        _kDeadCover[url] = DateTime.now();
+        ImageProxy.markHostFailed(url);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || !identical(candidates, _candidates) || index != _fallbackIndex) return;
+          kLog('[封面] $url 失败，切换候选: $error');
+          var next = index + 1;
+          if (next >= candidates.length) {
+            setState(() => _fallbackIndex = candidates.length);
+            return;
+          }
+          // bgm/api 是同一个 Worker 的两个域名，一个挂了另一个基本也挂，跳过重复等待
+          final failed = Uri.parse(url);
+          if (failed.host == 'bgm.kchan.top' &&
+              next < candidates.length &&
+              Uri.parse(candidates[next]) == failed.replace(host: 'api.kchan.top')) {
+            next++;
+          }
+          setState(() => _fallbackIndex = next);
+        });
+        return const KCoverSkeleton();
+      },
+    );
+  }
+
 }
 
 /// 竖版番剧卡片（网格/横滑用）
@@ -397,6 +554,9 @@ class _KCoverState extends State<KCover> {
 /// 手机上把系统字号调大（很常见）后，标题两行会变高，
 /// 而网格格子高度是按 `childAspectRatio` 写死算出来的 → 文字被裁掉/溢出。
 class SubjectCard extends StatelessWidget {
+  static const double windowsTargetWidth = 194;
+  static double get titleSize => useWindowsPresentation ? 16 : 12.8;
+  static double get _dateSize => useWindowsPresentation ? 12 : 10;
   final Subject subject;
   final VoidCallback? onTap;
   final double width;
@@ -404,6 +564,7 @@ class SubjectCard extends StatelessWidget {
 
   /// 根据可用宽度算「一屏放几张」后的卡片宽度
   static double widthFor(BuildContext context, {int perScreen = 3, double gap = 11, double pad = 32}) {
+    if (useWindowsPresentation) return windowsTargetWidth;
     final w = MediaQuery.sizeOf(context).width;
     final usable = w - pad - gap * (perScreen - 1);
     return (usable / perScreen).clamp(96.0, 190.0);
@@ -416,9 +577,8 @@ class SubjectCard extends StatelessWidget {
   /// 这样大字体下格子会跟着变高，文字不会被裁。
   static double gridHeightFor(BuildContext context, double cardWidth) {
     final scaler = MediaQuery.textScalerOf(context);
-    const baseTitle = 12.8;
-    final titleLine = scaler.scale(baseTitle) * 1.32;
-    final dateLine = scaler.scale(10.0) * 1.25 + 2;
+    final titleLine = scaler.scale(titleSize) * 1.32;
+    final dateLine = scaler.scale(_dateSize) * 1.25 + 2;
     // 封面(宽×1.4) + 间距 7 + 标题两行 + （可选）日期行 + 底部余量 4
     return cardWidth * 1.4 + 7 + titleLine * 2 + dateLine + 4;
   }
@@ -428,6 +588,11 @@ class SubjectCard extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final fav = Store.favorites.statusOf(subject.id);
+    // 【v2.2.0】评分实时化：卡片出现时把它纳入刷新队列（内部有 TTL 去重，
+    // 同一张卡重复 build 不会重复请求）
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      SubjectScores.instance.observe([subject.id]);
+    });
     // 卡片整体包一层重绘边界：网格滚动时不会连带重绘封面/评分徽标，
     // 低端机帧率明显更稳。
     return RepaintBoundary(
@@ -443,12 +608,20 @@ class SubjectCard extends StatelessWidget {
             Stack(
               children: [
                 KCover(url: subject.images.cover, width: width, height: width * 1.4, subjectId: subject.id),
-                if (subject.score > 0)
-                  Positioned(
-                    left: 6,
-                    top: 6,
-                    child: ScoreBadge(score: subject.score),
-                  ),
+                // 评分实时刷新：监听 SubjectScores，拿到新分数就重建徽标
+                AnimatedBuilder(
+                  animation: SubjectScores.instance,
+                  builder: (_, __) {
+                    final sc = SubjectScores.instance
+                        .scoreOf(subject.id, subject.score);
+                    if (sc <= 0) return const SizedBox.shrink();
+                    return Positioned(
+                      left: 6,
+                      top: 6,
+                      child: ScoreBadge(score: sc),
+                    );
+                  },
+                ),
                 if (fav != FavStatus.none)
                   Positioned(
                     right: 6,
@@ -466,17 +639,49 @@ class SubjectCard extends StatelessWidget {
               subject.displayName,
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
-              style: tt.bodyMedium?.copyWith(fontSize: 12.8, height: 1.32),
+              style: tt.bodyMedium?.copyWith(
+                fontSize: titleSize, height: 1.32,
+                fontWeight: useWindowsPresentation ? FontWeight.w600 : null,
+              ),
             ),
             if (subject.airDate.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.only(top: 2),
-                child: Text(subject.airDate, style: tt.labelSmall?.copyWith(fontSize: 10, color: cs.onSurface.withValues(alpha: .45))),
+                child: Text(subject.airDate, style: tt.labelSmall?.copyWith(fontSize: _dateSize, color: cs.onSurface.withValues(alpha: .45))),
               ),
           ],
         ),
       ),
       ),
+    );
+  }
+}
+
+/// 实时评分文本：监听 [SubjectScores]，拿到新分数自动重建
+///
+/// 用在哪：首页放送表、热门页、搜索卡片（卡片用 [ScoreBadge] 版本）
+class LiveScoreText extends StatelessWidget {
+  final int id;
+  final double fallback;
+  final TextStyle? style;
+  final int fractionDigits;
+
+  const LiveScoreText({
+    super.key,
+    required this.id,
+    required this.fallback,
+    this.style,
+    this.fractionDigits = 1,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: SubjectScores.instance,
+      builder: (_, __) {
+        final v = SubjectScores.instance.scoreOf(id, fallback);
+        return Text(v.toStringAsFixed(fractionDigits), style: style);
+      },
     );
   }
 }
@@ -499,7 +704,7 @@ class ScoreBadge extends StatelessWidget {
         score.toStringAsFixed(1),
         style: TextStyle(
           fontFamily: K.monoFamily, fontFamilyFallback: K.monoFallback,
-          fontSize: small ? 9.5 : 11,
+          fontSize: useWindowsPresentation ? (small ? 12 : 14) : (small ? 9.5 : 11),
           fontWeight: FontWeight.w700,
           color: score >= 7.5 ? const Color(0xFFFFC24A) : Colors.white,
           height: 1.15,
@@ -554,7 +759,11 @@ class SubjectRow extends StatelessWidget {
 /// 收藏状态操作条
 class FavStatusBar extends StatelessWidget {
   final Subject subject;
-  const FavStatusBar({super.key, required this.subject});
+
+  /// 【v2.1.12】紧凑模式：只显示当前状态 + 点开菜单，不平铺五个按钮
+  final bool compact;
+
+  const FavStatusBar({super.key, required this.subject, this.compact = false});
 
   static const _order = [FavStatus.doing, FavStatus.wish, FavStatus.collect, FavStatus.onHold, FavStatus.dropped];
 
@@ -564,6 +773,60 @@ class FavStatusBar extends StatelessWidget {
       animation: Store.favorites,
       builder: (context, _) {
         final cur = Store.favorites.statusOf(subject.id);
+
+        if (compact) {
+          return PopupMenuButton<FavStatus>(
+            initialValue: cur,
+            tooltip: '追番状态',
+            onSelected: (v) => Store.favorites.setStatus(subject, v),
+            itemBuilder: (_) => [
+              for (final s in _order)
+                PopupMenuItem(value: s, child: Text(s.label)),
+              if (cur != FavStatus.none)
+                const PopupMenuItem(
+                    value: FavStatus.none, child: Text('取消追番')),
+            ],
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+              decoration: BoxDecoration(
+                color: cur == FavStatus.none
+                    ? Colors.transparent
+                    : K.accent.withValues(alpha: .12),
+                border: Border.all(
+                    color: cur == FavStatus.none
+                        ? Theme.of(context).colorScheme.outlineVariant
+                        : K.accent,
+                    width: .9),
+                borderRadius: BorderRadius.circular(K.radiusSm),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: Text(
+                      cur.label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                          fontSize: 12.5,
+                          color: cur == FavStatus.none
+                              ? Theme.of(context).colorScheme.onSurface
+                              : K.accent,
+                          fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Icon(Icons.expand_more_rounded,
+                      size: 16,
+                      color: cur == FavStatus.none
+                          ? Theme.of(context).colorScheme.onSurfaceVariant
+                          : K.accent),
+                ],
+              ),
+            ),
+          );
+        }
+
         // 【v1.6.0 触控】手机上把可点区域撑到 ≥40px 高（原来 30px 出头，容易点空）
         final touchPad = K.isPhoneOf(context) ? 10.0 : 7.0;
         return Wrap(

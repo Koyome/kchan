@@ -30,13 +30,17 @@ library;
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show HttpClient;
 
+import 'package:flutter/foundation.dart' show ValueListenable, ValueNotifier;
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
 
 import 'kazumi_rules.dart';
 import 'diag_log.dart' show kLog;
 import 'play_resolver.dart' show gateAwareGet, jsGateHook;
 import 'source_groups.dart';
+import 'source_health.dart';
 
 /// 【v1.8.0】浏览器渲染钩子：直接复用 JS 闸门那套内核（Windows 无头 Edge CDP /
 /// Android 离屏 WebView）。纯 Dart 环境（vfy）为 null，自动退化为直连解析。
@@ -245,7 +249,13 @@ class SourceEpisode {
   final String title;
   final int sort;
   final String pageUrl; // 播放页
-  const SourceEpisode({required this.title, required this.sort, required this.pageUrl});
+  final bool guessedSort;
+  const SourceEpisode({
+    required this.title,
+    required this.sort,
+    required this.pageUrl,
+    this.guessedSort = false,
+  });
 }
 
 /// 解析出的可播地址
@@ -334,7 +344,20 @@ class RuleVideoSource implements VideoSource {
   @override
   bool enabled;
 
-  final http.Client _c = http.Client();
+  late final http.Client _c = _buildClient();
+
+  /// 默认用普通 client；规则显式允许时才对该源域名放宽证书校验。
+  http.Client _buildClient() {
+    if (!rule.allowBadCert) return http.Client();
+    final base = Uri.tryParse(rule.baseURL)?.host ?? '';
+    final inner = HttpClient()
+      ..badCertificateCallback = (cert, host, port) {
+        if (base.isEmpty) return false;
+        // 仅限规则自己的域名（含子域），别的一律照常校验
+        return host == base || host.endsWith('.$base');
+      };
+    return IOClient(inner);
+  }
 
   RuleVideoSource(this.rule, {bool? enabled})
       : enabled = enabled ?? RuleRegistry.defaultEnabledNames.contains(rule.name);
@@ -372,12 +395,50 @@ class RuleVideoSource implements VideoSource {
       };
 
   Future<String> _get(String url) async {
-    return gateAwareGet(url, (headers) async {
-      final res = await _c
-          .get(Uri.parse(url), headers: headers)
-          .timeout(_kRequestTimeout);
-      return _decodeBody(res);
-    }, _headers);
+    // 【v2.1.19】反爬源（实测 moonci 全站 403、gpjda 直接断连）：
+    // 旧实现不检查状态码，把 403/444 的错误页当正文去解析 → 永远「无命中」。
+    // 现在：非 200 或正文过短 → 用浏览器内核渲染一次再解析。
+    String body;
+    try {
+      body = await gateAwareGet(url, (headers) async {
+        final res = await _c
+            .get(Uri.parse(url), headers: headers)
+            .timeout(_kRequestTimeout);
+        final text = _decodeBody(res);
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          throw StateError('HTTP ${res.statusCode} @ $url');
+        }
+        return text;
+      }, _headers);
+    } catch (e) {
+      final rendered = await _renderViaBrowser(url);
+      if (rendered != null) return rendered;
+      rethrow;
+    }
+    if (body.trim().length < 512) {
+      final rendered = await _renderViaBrowser(url);
+      if (rendered != null) return rendered;
+    }
+    return body;
+  }
+
+  /// 用浏览器内核（Android 离屏 WebView / Windows 无头 Edge）渲染一次页面。
+  /// 反爬站点（403/444/JS 校验）只有这条路能拿到真正的 HTML。
+  Future<String?> _renderViaBrowser(String url) async {
+    final hook = _renderHook;
+    if (hook == null) return null;
+    try {
+      final html = await hook(url,
+          referer: rule.referer.isNotEmpty ? rule.referer : rule.baseURL);
+      if (html != null && html.trim().length >= 512) {
+        kLog('[源渲染] ${rule.name} 浏览器兜底成功 ${html.length}B: $url');
+        return html;
+      }
+      kLog('[源渲染] ${rule.name} 浏览器兜底内容过短（${html?.length ?? 0}B）');
+    } catch (e) {
+      kLog('[源渲染] ${rule.name} 浏览器兜底失败: $e');
+    }
+    return null;
   }
 
   /// 按规则发起 JSON 接口请求（api level 8 的 `searchMode: api`）
@@ -403,8 +464,16 @@ class RuleVideoSource implements VideoSource {
     http.Response res;
     if (method == 'POST') {
       var body = cfg.body;
-      // 只在 body 是字符串时才做模板渲染（结构化 body 原样送）
-      if (body is String) body = renderTemplate(body, vars);
+      // 【2026-11-16 修复】结构化 body 也要渲染 `@keyword`。
+      //
+      // 原来只渲染字符串 body，Map/List 原样送出 —— 于是 xfdmnext 这类
+      // 「POST JSON + {"search_term":"@keyword"}」的规则永远在搜字面量
+      // "@keyword"，接口 200 但 0 条结果，表现就是「这条线永远未收录」。
+      if (body is String) {
+        body = renderTemplate(body, vars);
+      } else if (body != null) {
+        body = _renderDeep(body, vars);
+      }
       final payload = body == null
           ? ''
           : (body is String ? body : jsonEncode(body));
@@ -421,6 +490,19 @@ class RuleVideoSource implements VideoSource {
       res = await _c.get(uri, headers: headers).timeout(_kRequestTimeout);
     }
     return _decodeBody(res);
+  }
+
+  /// 递归渲染结构化请求体里的 `@变量`（字符串值才替换，其它类型原样保留）
+  static Object? _renderDeep(Object? v, Map<String, Object?> vars) {
+    if (v is String) return renderTemplate(v, vars);
+    if (v is Map) {
+      return {
+        for (final e in v.entries)
+          '${e.key}': _renderDeep(e.value, vars),
+      };
+    }
+    if (v is List) return [for (final e in v) _renderDeep(e, vars)];
+    return v;
   }
 
   static String _decodeBody(http.Response res) {
@@ -493,14 +575,42 @@ class RuleVideoSource implements VideoSource {
       return (hits: KazumiParser(rule).parseSearchJson(raw), kw: kw);
     }
     final html = await _get(rule.buildSearchUrl(kw));
-    return (hits: KazumiParser(rule).parseSearch(html), kw: kw);
+    var hits = KazumiParser(rule).parseSearch(html);
+    if (hits.isEmpty) {
+      // 【v2.1.19】反爬源（gpjda 实测直接断连/返回拦截页）：
+      // 纯 HTTP 拿到 0 条时，用浏览器内核再渲染一次。
+      final rendered = await _renderViaBrowser(rule.buildSearchUrl(kw));
+      if (rendered != null) {
+        hits = KazumiParser(rule).parseSearch(rendered);
+        kLog('[源搜索] ${rule.name} 浏览器渲染后解析到 ${hits.length} 条');
+      }
+    }
+    return (hits: hits, kw: kw);
   }
 
   @override
+  /// 【v2.2.0】搜索结果缓存：同一部番反复进出详情页时不再重复联网。
+  ///
+  /// 为什么需要：用户「点进详情 → 返回 → 再点进」是高频操作，而每条源
+  /// 一次搜索要 0.3~3s（还要跑变体竞速）。缓存 10 分钟后第二次进详情页
+  /// 的「可用线路出现时间」从秒级降到毫秒级 —— 这正是用户要的「探测更快」。
+  /// key 里带关键词，换番不会串。
+  static final Map<String, ({List<SourceSearchItem> items, DateTime at})>
+      _searchCache = {};
+
+  static const Duration _searchCacheTtl = Duration(minutes: 10);
+
   Future<List<SourceSearchItem>> search(String keyword, {int? categoryId}) async {
     if (!supported) {
       kLog('[源搜索] ${rule.name} 跳过：规则 api=${rule.api} 超出本客户端支持');
       return const [];
+    }
+    final ck = '${rule.name}|$keyword|${categoryId ?? ''}';
+    final hit = _searchCache[ck];
+    if (hit != null &&
+        DateTime.now().difference(hit.at) < _searchCacheTtl) {
+      kLog('[源搜索] ${rule.name} 命中缓存（${hit.items.length} 条）');
+      return hit.items;
     }
     final sw = Stopwatch()..start();
     final variants = searchVariants(keyword);
@@ -535,13 +645,17 @@ class RuleVideoSource implements VideoSource {
     // 命中排序：与「搜索用词」最像的排前面，方便详情页取第一条
     final sorted = hits.toList()
       ..sort((a, b) => _score(usedKw, b.title).compareTo(_score(usedKw, a.title)));
-    return sorted
+    final out = sorted
         .map((h) => SourceSearchItem(
               title: h.title,
               url: h.url,
               episodeSort: h.episodeHint,
             ))
         .toList();
+    // 写缓存（限制条目数，避免长会话无限增长）
+    if (_searchCache.length > 120) _searchCache.clear();
+    _searchCache[ck] = (items: out, at: DateTime.now());
+    return out;
   }
 
   /// 并发跑一组变体，返回**第一个非空命中**；全部为空则返回 null。
@@ -604,7 +718,12 @@ class RuleVideoSource implements VideoSource {
     for (final detailUrl in candidates) {
       attempts++;
       try {
-        if (rule.usesApiChapter) {
+        // 【v2.1.19】api 9 里有一半规则是「搜索走 API、分集仍解析详情页 HTML」
+        // （moonci / LMM / dalvdm / mgnacg / mutefun 都是 chapterApiConfig = null）。
+        // 旧判断只看 chapterMode=api 就去调接口 → 配置为空，必然失败。
+        final apiChapter =
+            rule.usesApiChapter && !rule.chapterApiConfig.request.isEmpty;
+        if (apiChapter) {
           // api 模式：detailUrl 实际是 searchApiConfig 取到的「源标识」（如视频 id）
           final raw = await _apiRequest(
               rule.chapterApiConfig.request, {'source': detailUrl});
@@ -612,6 +731,18 @@ class RuleVideoSource implements VideoSource {
         } else {
           final html = await _get(detailUrl);
           detail = parser.parseDetail(html);
+          kLog('[源详情] ${rule.name} HTML ${html.length}B → 解析到 '
+              '${detail.allEpisodes.length} 集');
+          if (detail.allEpisodes.isEmpty) {
+            // 反爬源常常返回「200 但无内容」的占位页 → 浏览器渲染再试一次
+            final rendered = await _renderViaBrowser(detailUrl);
+            if (rendered != null) {
+              final d2 = parser.parseDetail(rendered);
+              kLog('[源详情] ${rule.name} 浏览器渲染 ${rendered.length}B → '
+                  '${d2.allEpisodes.length} 集');
+              if (d2.allEpisodes.isNotEmpty) detail = d2;
+            }
+          }
         }
       } catch (e) {
         failures++;
@@ -636,7 +767,9 @@ class RuleVideoSource implements VideoSource {
       roads.add(SourceRoad(
         name: r.name,
         episodes: r.episodes
-            .map((e) => SourceEpisode(title: e.title, sort: e.sort, pageUrl: e.url))
+            .map((e) => SourceEpisode(
+                title: e.title, sort: e.sort, pageUrl: e.url,
+                guessedSort: e.guessedSort))
             .toList(),
       ));
     }
@@ -649,7 +782,8 @@ class RuleVideoSource implements VideoSource {
     // 集」，格子里却只有 2 个集号能点（实测 FQDM）。
     final eps = <SourceEpisode>[
       for (final e in detail.allEpisodes)
-        SourceEpisode(title: e.title, sort: e.sort, pageUrl: e.url),
+        SourceEpisode(title: e.title, sort: e.sort, pageUrl: e.url,
+            guessedSort: e.guessedSort),
     ];
 
     if (eps.isEmpty && seeds.isNotEmpty) {
@@ -660,6 +794,7 @@ class RuleVideoSource implements VideoSource {
           title: s.title,
           sort: s.episodeSort ?? (i + 1),
           pageUrl: s.url,
+          guessedSort: s.episodeSort == null,
         ));
       }
     }
@@ -707,6 +842,8 @@ String _decodeGbk(List<int> bytes) {
 
 /// 源注册表：直接由 [BuiltinRules] 生成，规则库 = 源列表
 class SourceRegistry {
+  static final _revision = ValueNotifier<int>(0);
+  static ValueListenable<int> get revision => _revision;
   /// 用户开关持久化在本地设置里（键 = 源名）
   static final Map<String, bool> _enabledOverride = {};
 
@@ -718,17 +855,41 @@ class SourceRegistry {
 
   static List<VideoSource>? _cache;
 
+  /// 【v2.1.12 · 实测优先级】搜索越快越靠前，聚合时先出结果
+  static const List<String> priorityOrder = [
+    // 【v2.2.2 · 用户要求】moonci 第一、DM84 最后；
+    // anime7 / akianime 已实测可解析（搜索/详情 XPath 均命中），排在 DM84 之前。
+    // xigua 撤掉（429 限流 + 23 秒解析 + 子列表分片问题）。
+    'moonci', 'akianime', 'MXdm', 'sorani', 'FQDM', 'ezdmw', 'gpjda', 'DM84',
+    'aafun', 'mgnacg',
+  ];
+
   static List<VideoSource> get sources {
     if (_cache == null) {
-      _cache = BuiltinRules.all
+      final list = BuiltinRules.all
           .map((r) => RuleVideoSource(r, enabled: _isEnabled(r)))
           .toList();
+      // 按实测优先级稳定排序（不在列表里的排到最后，保持原有相对顺序）
+      list.sort((a, b) {
+        final probe = SourceHealth.probePriority(a.name)
+            .compareTo(SourceHealth.probePriority(b.name));
+        if (probe != 0) return probe;
+        final ia = priorityOrder.indexOf(a.name);
+        final ib = priorityOrder.indexOf(b.name);
+        final ra = ia < 0 ? 999 : ia;
+        final rb = ib < 0 ? 999 : ib;
+        return ra.compareTo(rb);
+      });
+      _cache = list;
     }
     return _cache!;
   }
 
   /// 规则资产重新加载后调用：让源列表按新规则重建。
-  static void invalidate() => _cache = null;
+  static void invalidate() {
+    _cache = null;
+    _revision.value++;
+  }
 
   static bool _isEnabled(KazumiRule r) {
     if (_enabledOverride.containsKey(r.name)) return _enabledOverride[r.name]!;

@@ -135,12 +135,15 @@ class FollowUpdateService {
 
   /// 同一部番两次扫描的最小间隔，避免频繁打扰源站
   ///
-  /// 【v2.1.1】3h → 30min：用户目标「新出一集后尽快同步」。
-  /// 30 分钟是客户端轮询的合理下限（再密会对源站造成压力，且新番
-  /// 是周更，30 分钟粒度足够「过一会儿就能看到」）。
+  /// 【v2.2.0】30min → 10min（用户要求：新集检测延迟从 ≤30 分钟压到 ≤10 分钟）。
+  ///
+  /// 为什么 10 分钟是安全的：
+  ///   · 扫描本身 3 路并发 × 12s 超时 ≈ 10~30 秒/轮（占空比 ~5%）；
+  ///   · 对源站的请求频率 = 每源每 10 分钟 1 次搜索 —— 远低于正常用户手动刷新的频率；
+  ///   · 不与播放抢带宽（视频流是持续 MB/s 级，扫描是间歇 KB 级）。
   /// 注意：打开详情页 / 切回前台走的是**实时聚合**（10 分钟 TTL），
   /// 不受此间隔限制——真正的「立刻看到」靠那条路径。
-  static const Duration scanInterval = Duration(minutes: 30);
+  static const Duration scanInterval = Duration(minutes: 10);
 
   /// 单个 HTTP 请求的超时（与 video_sources._kRequestTimeout 对齐）
   static const Duration probeTimeout = Duration(seconds: 12);
@@ -181,10 +184,11 @@ class FollowUpdateService {
   /// 就永远不会再扫——新出一集要等用户下次重启才发现。
   void startAutoScan() {
     _autoTimer?.cancel();
-    // 周期比节流间隔略长 2 分钟：扫描本身要花几秒，若周期与节流等长，
+    // 周期比节流间隔略长 30 秒：扫描本身要花几秒，若周期与节流等长，
     // 下一轮 tick 的 elapsed 会差几秒不足 scanInterval 而被整体跳过
-    // （表现为「隔一轮才扫一次」）。
-    _autoTimer = Timer.periodic(scanInterval + const Duration(minutes: 2), (_) {
+    // （表现为「隔一轮才扫一次」）。10 分钟间隔用 30 秒缓冲就够
+    // （原来 30 分钟间隔用 2 分钟缓冲是按比例放的）。
+    _autoTimer = Timer.periodic(scanInterval + const Duration(seconds: 30), (_) {
       if (_scanning) return;
       unawaited(scan());
     });

@@ -3,22 +3,27 @@
 /// 配色/质感：参考 Koyome.me（浅纸底、衬线标题、等宽小标签、朱红 accent）
 library;
 
+import 'dart:io' show Platform;
+
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
 
-/// 应用版本号（**唯一来源**）
-///
-/// 【v1.9.6】之前「关于」页把版本号**写死**成 `v1.9.0`，改了 pubspec 也不会变 ——
-/// 用户看到的版本永远停在 1.9.0，没法确认自己装的是哪一版。
-/// 现在统一从这里取；发版时只需同步 pubspec.yaml 与本常量。
-///
-/// 之所以不用 `package_info_plus` 读真实包信息：那会引入新的原生插件，
-/// 而本项目 Android 侧的插件注册是手工打补丁的，加插件成本高、风险大。
-const String kAppVersion = 'v2.1.10';
+import 'api/remote/remote_theme.dart';
 
-/// 应用版本号（数字部分，用于对比/展示）
-const String kAppVersionNumber = '2.1.10';
+bool get useAndroidPresentation =>
+    !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
+bool get useWindowsPresentation =>
+    !kIsWeb && defaultTargetPlatform == TargetPlatform.windows;
+
+/// 原生包版本不可用时的备用值，发版时与 pubspec.yaml 同步。
+const String kAppVersionNumber = '2.3.2';
+const String kAppVersion = 'v$kAppVersionNumber';
 
 class K {
+  static bool get _ios => !kIsWeb && Platform.isIOS;
+  static bool get _monochrome =>
+      !kIsWeb && (Platform.isAndroid || Platform.isIOS || Platform.isWindows);
   // ---- 形态判定（v1.6.0 移动端适配）----
   static bool isPhoneOf(BuildContext context) =>
       MediaQuery.sizeOf(context).shortestSide < 600;
@@ -26,20 +31,39 @@ class K {
   static bool isLowEndOf(BuildContext context) =>
       MediaQuery.of(context).devicePixelRatio >= 2.5 ||
       MediaQuery.sizeOf(context).shortestSide < 380;
-  // ---- Koyome 纸墨朱红 ----
-  static const paper = Color(0xFFF7F4EF); // 浅纸
-  static const paperAlt = Color(0xFFEFEAE2);
-  static const ink = Color(0xFF3B3A38); // 墨
-  static const inkSoft = Color(0xFF6E6A63);
-  static const line = Color(0xFFDED7CB);
-  static const accent = Color(0xFF9E2B25); // 朱红（涨/强调）
+  // ---- Koyome 纸墨朱红（默认值；远程主题只覆盖运行时取值）----
+  static const defaultPaper = Color(0xFFF7F4EF); // 浅纸
+  static const defaultPaperAlt = Color(0xFFEFEAE2);
+  static const defaultInk = Color(0xFF3B3A38); // 墨
+  static const defaultInkSoft = Color(0xFF6E6A63);
+  static const defaultLine = Color(0xFFDED7CB);
+  static const defaultAccent = Color(0xFF9E2B25); // 朱红（涨/强调）
 
-  // 夜间
-  static const night = Color(0xFF16151A);
-  static const nightAlt = Color(0xFF201F26);
-  static const nightLine = Color(0xFF34323C);
-  static const nightInk = Color(0xFFEBE9E5);
-  static const nightInkSoft = Color(0xFFA9A5A0);
+  // 夜间默认
+  static const defaultNight = Color(0xFF16151A);
+  static const defaultNightAlt = Color(0xFF201F26);
+  static const defaultNightLine = Color(0xFF34323C);
+  static const defaultNightInk = Color(0xFFEBE9E5);
+  static const defaultNightInkSoft = Color(0xFFA9A5A0);
+
+  /// 【v2.2.0 · 远程主题】当前生效的主题（null = 用上面的默认配色）
+  ///
+  /// 由 `RemoteConfig` 在「已下发 + 处于生效时间窗」时写入；过期自动置空。
+  /// 所有取色都走下面的 getter，所以换肤对全 App 立即生效。
+  static RemoteThemeSpec? remoteTheme;
+
+  static Color get paper => remoteTheme?.paper ?? (_monochrome ? Colors.white : defaultPaper);
+  static Color get paperAlt => remoteTheme?.paperAlt ?? (_monochrome ? const Color(0xFFF2F2F7) : defaultPaperAlt);
+  static Color get ink => remoteTheme?.ink ?? (_monochrome ? const Color(0xFF171717) : defaultInk);
+  static Color get inkSoft => remoteTheme?.inkSoft ?? (_monochrome ? const Color(0xFF5F5F64) : defaultInkSoft);
+  static Color get line => remoteTheme?.line ?? (_monochrome ? const Color(0xFFDCDCE0) : defaultLine);
+  static Color get accent => remoteTheme?.accent ?? (_monochrome ? const Color(0xFF686868) : defaultAccent);
+
+  static Color get night => remoteTheme?.night ?? (_monochrome ? Colors.black : defaultNight);
+  static Color get nightAlt => remoteTheme?.nightAlt ?? (_monochrome ? const Color(0xFF1C1C1E) : defaultNightAlt);
+  static Color get nightLine => remoteTheme?.nightLine ?? (_monochrome ? const Color(0xFF38383A) : defaultNightLine);
+  static Color get nightInk => remoteTheme?.nightInk ?? (_monochrome ? const Color(0xFFF5F5F7) : defaultNightInk);
+  static Color get nightInkSoft => remoteTheme?.nightInkSoft ?? (_monochrome ? const Color(0xFFAEAEB2) : defaultNightInkSoft);
 
   static const radius = 14.0;
   static const radiusSm = 9.0;
@@ -96,10 +120,19 @@ class K {
     required Color lineC,
     required Brightness brightness,
   }) {
+    final ios = _ios;
+    final titleFont = ios ? null : serifFamily;
+    final titleFallback = ios ? sansFallback : serifFallback;
+    final defaultMonochrome =
+        !kIsWeb && (Platform.isAndroid || Platform.isWindows) && remoteTheme == null;
     final scheme = ColorScheme.fromSeed(
       seedColor: accent,
       brightness: brightness,
-      primary: accent,
+      dynamicSchemeVariant: defaultMonochrome
+          ? DynamicSchemeVariant.monochrome
+          : DynamicSchemeVariant.tonalSpot,
+      primary: defaultMonochrome ? inkC : accent,
+      onPrimary: defaultMonochrome ? bg : null,
       surface: bg,
     ).copyWith(
       surface: bg,
@@ -119,14 +152,14 @@ class K {
       // 桌面端 InkRipple 视觉更合适且零 shader 依赖。
       splashFactory: InkRipple.splashFactory,
       // 全站用内置中文无衬线打底；标题/标签再按需切成衬线、等宽
-      fontFamily: sansFamily,
+      fontFamily: ios ? null : sansFamily,
       fontFamilyFallback: sansFallback,
       textTheme: TextTheme(
         // 大标题：纸墨衬线，收一点字距，笔画更聚拢
-        displaySmall: TextStyle(fontFamily: serifFamily, fontFamilyFallback: serifFallback, fontSize: 29, height: 1.28, fontWeight: FontWeight.w600, color: inkC, letterSpacing: .2),
-        titleLarge: TextStyle(fontFamily: serifFamily, fontFamilyFallback: serifFallback, fontSize: 20.5, height: 1.32, fontWeight: FontWeight.w600, color: inkC, letterSpacing: .2),
-        titleMedium: TextStyle(fontFamily: serifFamily, fontFamilyFallback: serifFallback, fontSize: 16.5, height: 1.34, fontWeight: FontWeight.w600, color: inkC, letterSpacing: .1),
-        titleSmall: TextStyle(fontFamily: serifFamily, fontFamilyFallback: serifFallback, fontSize: 14.5, height: 1.35, fontWeight: FontWeight.w600, color: inkC),
+        displaySmall: TextStyle(fontFamily: titleFont, fontFamilyFallback: titleFallback, fontSize: 29, height: 1.28, fontWeight: FontWeight.w600, color: inkC, letterSpacing: .2),
+        titleLarge: TextStyle(fontFamily: titleFont, fontFamilyFallback: titleFallback, fontSize: 20.5, height: 1.32, fontWeight: FontWeight.w600, color: inkC, letterSpacing: .2),
+        titleMedium: TextStyle(fontFamily: titleFont, fontFamilyFallback: titleFallback, fontSize: 16.5, height: 1.34, fontWeight: FontWeight.w600, color: inkC, letterSpacing: .1),
+        titleSmall: TextStyle(fontFamily: titleFont, fontFamilyFallback: titleFallback, fontSize: 14.5, height: 1.35, fontWeight: FontWeight.w600, color: inkC),
         // 正文：无衬线，行高放宽，长文更透气
         bodyLarge: TextStyle(fontSize: 15, height: 1.72, color: inkC, letterSpacing: .1),
         bodyMedium: TextStyle(fontSize: 14, height: 1.68, color: inkC),
@@ -140,8 +173,8 @@ class K {
         backgroundColor: bg,
         surfaceTintColor: Colors.transparent,
         elevation: 0,
-        centerTitle: false,
-        titleTextStyle: TextStyle(fontFamily: serifFamily, fontFamilyFallback: serifFallback, fontSize: 18.5, fontWeight: FontWeight.w600, color: inkC, letterSpacing: .4),
+        centerTitle: ios,
+        titleTextStyle: TextStyle(fontFamily: titleFont, fontFamilyFallback: titleFallback, fontSize: 18.5, fontWeight: FontWeight.w600, color: inkC, letterSpacing: .4),
         iconTheme: IconThemeData(color: inkC, size: 21),
       ),
       cardTheme: CardThemeData(
@@ -176,7 +209,7 @@ class K {
         hintStyle: TextStyle(fontSize: 13.5, color: inkSoftC),
         border: OutlineInputBorder(borderRadius: BorderRadius.circular(K.radiusSm), borderSide: BorderSide(color: lineC, width: .8)),
         enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(K.radiusSm), borderSide: BorderSide(color: lineC, width: .8)),
-        focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(K.radiusSm), borderSide: const BorderSide(color: accent, width: 1.2)),
+        focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(K.radiusSm), borderSide: BorderSide(color: accent, width: 1.2)),
       ),
       snackBarTheme: SnackBarThemeData(
         backgroundColor: inkC,
@@ -186,8 +219,8 @@ class K {
       ),
       filledButtonTheme: FilledButtonThemeData(
         style: FilledButton.styleFrom(
-          backgroundColor: accent,
-          foregroundColor: Colors.white,
+          backgroundColor: defaultMonochrome ? scheme.primary : accent,
+          foregroundColor: defaultMonochrome ? scheme.onPrimary : Colors.white,
           elevation: 0,
           padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(K.radiusSm)),
@@ -210,7 +243,7 @@ class K {
           shape: WidgetStatePropertyAll(RoundedRectangleBorder(borderRadius: BorderRadius.circular(K.radiusSm))),
         ),
       ),
-      progressIndicatorTheme: const ProgressIndicatorThemeData(color: accent, linearMinHeight: 2.5),
+      progressIndicatorTheme: ProgressIndicatorThemeData(color: accent, linearMinHeight: 2.5),
     );
   }
 

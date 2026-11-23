@@ -19,7 +19,7 @@
 /// 零原生依赖、零新 DLL、构建链完全不动；拿到直链即杀掉浏览器进程，
 /// 交回内置播放器 —— 这就是「和 Kazumi 一样的本地解析完整观看」。
 ///
-/// 另提供 [renderedHtml] / [readCookies]：给 JS 反爬闸门（_guard 类）
+/// 另提供 [renderedPage]，供 JS 反爬闸门一次读取页面与 Cookie。
 /// 做「渲染取页面 + 收割 cookie」，见 js_gate.dart。
 library;
 
@@ -41,10 +41,8 @@ class EdgeCdpResolver implements WebViewResolver {
   static Future<_EdgeBrowser?> launchBare({List<String> extraArgs = const []}) =>
       _EdgeBrowser.launch(extraArgs: extraArgs);
 
-  /// 用无头 Edge 把 [url] 渲染一遍，返回 `document.documentElement.outerHTML`。
-  /// JS 反爬闸门（如 aafun 的 _guard delay_jump）解锁用：
-  /// 真实浏览器跑完挑战脚本后，渲染出的就是正页。
-  static Future<String?> renderedHtml(
+  /// Read the HTML and its cookies from the same browser session.
+  static Future<({String html, String cookies})?> renderedPage(
     String url, {
     Duration wait = const Duration(seconds: 8),
     String referer = '',
@@ -59,8 +57,7 @@ class EdgeCdpResolver implements WebViewResolver {
       // 首次读到的常常还是只有几十字节的闸门外壳（`<script src="/_guard/...">`）。
       // 旧逻辑只读一次就返回，解析必然 0 命中。这里轮询到正页为止。
       var reloaded = false;
-      for (var i = 0; i < 6; i++) {
-        if (_isRealPage(html)) return html;
+      for (var i = 0; i < 6 && !_isRealPage(html); i++) {
         await Future<void>.delayed(const Duration(seconds: 2));
         html = await _readDoc(browser);
         // 轮询两轮仍拿不到正页：重载一次（挑战脚本往往靠 reload 带上 cookie）
@@ -73,7 +70,12 @@ class EdgeCdpResolver implements WebViewResolver {
           html = await _readDoc(browser);
         }
       }
-      return _isRealPage(html) ? html : (html != null && html.length > 32 ? html : null);
+      if (html == null || html.length <= 32) return null;
+      final host = jsonEncode(Uri.parse(url).host);
+      final cookies = await browser.evaluate(
+        'location.hostname === $host ? document.cookie : ""',
+      );
+      return (html: html, cookies: cookies ?? '');
     } finally {
       await browser.close();
     }
@@ -93,26 +95,15 @@ class EdgeCdpResolver implements WebViewResolver {
     return true;
   }
 
-  /// 读取某页当前的 `document.cookie`（JS 闸门解锁后的 cookie 收割）
-  static Future<String?> readCookies(
-    String url, {
-    Duration wait = const Duration(seconds: 3),
-  }) async {
-    final browser = await _EdgeBrowser.launch();
-    if (browser == null) return null;
-    try {
-      await browser.navigate(url);
-      await Future<void>.delayed(wait);
-      return await browser.evaluate('document.cookie || ""');
-    } finally {
-      await browser.close();
-    }
-  }
-
   bool _available = true;
+  final _cancelled = Completer<void>();
 
   @override
-  bool get available => _available;
+  bool get available => _available && !_cancelled.isCompleted;
+
+  void cancel() {
+    if (!_cancelled.isCompleted) _cancelled.complete();
+  }
 
   @override
   Future<ResolvedStream> resolve(
@@ -124,11 +115,20 @@ class EdgeCdpResolver implements WebViewResolver {
     if (!Platform.isWindows) {
       throw const ResolveException('EdgeCdpResolver 仅支持 Windows');
     }
-    final browser = await _EdgeBrowser.launch(referer: referer);
+    if (_cancelled.isCompleted) return const ResolvedStream(url: '');
+    final browser = await _EdgeBrowser.launch(
+      referer: referer,
+      isCancelled: () => _cancelled.isCompleted,
+    );
     if (browser == null) {
+      if (_cancelled.isCompleted) return const ResolvedStream(url: '');
       _available = false;
       throw const ResolveException('未找到可用的 Edge/Chrome 浏览器',
           detail: 'Windows 本地解析依赖系统浏览器内核');
+    }
+    if (_cancelled.isCompleted) {
+      await browser.close();
+      return const ResolvedStream(url: '');
     }
 
     final found = <String>[];
@@ -180,7 +180,8 @@ class EdgeCdpResolver implements WebViewResolver {
     }
 
     // 待查响应体的请求（内容嗅探用）
-    final pendingBodies = <String, String>{}; // requestId -> url
+    final pendingBodies = <(String, String), String>{};
+    final iframeProbes = <Timer>[];
 
     try {
       // 【Kazumi 同款】注入钩子脚本：
@@ -199,7 +200,7 @@ class EdgeCdpResolver implements WebViewResolver {
         }
       };
 
-      browser.onNetworkEvent = (method, params) async {
+      browser.onNetworkEvent = (session, method, params) async {
         switch (method) {
           case 'Network.requestWillBeSent':
             final req = params['request'];
@@ -223,14 +224,19 @@ class EdgeCdpResolver implements WebViewResolver {
                 mime.contains('json') ||
                 mime.startsWith('text/')) {
               final reqId = '${params['requestId'] ?? ''}';
-              if (reqId.isNotEmpty && u.isNotEmpty) pendingBodies[reqId] = u;
+              if (reqId.isNotEmpty && u.isNotEmpty && pendingBodies.length < 128) {
+                pendingBodies[(session, reqId)] = u;
+              }
             }
             break;
           case 'Network.loadingFinished':
             final reqId = '${params['requestId'] ?? ''}';
-            final u = pendingBodies.remove(reqId);
-            if (u != null && !done.isCompleted) {
-              final text = await browser.responseBody(reqId);
+            final u = pendingBodies.remove((session, reqId));
+            final encodedLength = params['encodedDataLength'];
+            if (u != null && !done.isCompleted && !_cancelled.isCompleted &&
+                (encodedLength is! num || encodedLength <= _EdgeBrowser.maxResponseBytes)) {
+              final text = await browser.responseBody(session, reqId);
+              if (done.isCompleted || _cancelled.isCompleted) return;
               if (text == null || text.isEmpty) return;
               // 【Kazumi 同款判定】内容是否 #EXTM3U → 该 URL 就是播放清单
               if (text.trimLeft().startsWith('#EXTM3U')) {
@@ -243,6 +249,9 @@ class EdgeCdpResolver implements WebViewResolver {
                 checkUrl(m.group(0)!, fromContentSniff: true);
               }
             }
+            break;
+          case 'Network.loadingFailed':
+            pendingBodies.remove((session, '${params['requestId'] ?? ''}'));
             break;
         }
       };
@@ -260,8 +269,8 @@ class EdgeCdpResolver implements WebViewResolver {
       // 如 hhjx：1.2s 即拿到 m3u8）。这样单一浏览器会话内完成多级尝试。
       final navigated = <String>{url};
       for (final atSecond in [9, 16]) {
-        Future<void>.delayed(Duration(seconds: atSecond), () async {
-          if (done.isCompleted) return;
+        iframeProbes.add(Timer(Duration(seconds: atSecond), () async {
+          if (done.isCompleted || _cancelled.isCompleted) return;
           final list = await browser.evaluate(
               'JSON.stringify([].map.call(document.querySelectorAll("iframe"), f => f.src))');
           if (list == null || list.isEmpty) return;
@@ -292,16 +301,19 @@ class EdgeCdpResolver implements WebViewResolver {
           for (final e in scored) {
             final src = e.key;
             if (!navigated.add(src)) continue;
-            if (done.isCompleted) return;
+            if (done.isCompleted || _cancelled.isCompleted) return;
             note('跳转到页面内 iframe: $src');
-            await browser.navigate(src);
+            try { await browser.navigate(src); } catch (_) {}
             return; // 一次跳一个，留出后续时间
           }
-        });
+        }));
       }
 
       // 等待命中或超时
-      return await done.future.timeout(
+      return await Future.any([
+        done.future,
+        _cancelled.future.then((_) => const ResolvedStream(url: '')),
+      ]).timeout(
         timeout,
         onTimeout: () {
           if (found.isNotEmpty) {
@@ -327,6 +339,9 @@ class EdgeCdpResolver implements WebViewResolver {
     } catch (e) {
       throw ResolveException('Edge 解析异常', detail: e.toString());
     } finally {
+      for (final probe in iframeProbes) {
+        probe.cancel();
+      }
       await browser.close();
     }
   }
@@ -442,6 +457,7 @@ const String edpHookScript = r'''
 
 /// 一次性的无头浏览器会话：启动 → CDP 连接 → 导航/评估/网络事件 → 清理
 class _EdgeBrowser {
+  static const maxResponseBytes = 2 * 1024 * 1024;
   final Process _proc;
   final WebSocketChannel _ws;
   final _CdpSession _cdp;
@@ -503,9 +519,10 @@ class _EdgeBrowser {
   /// 的 `DevTools listening on`：更稳（GUI 子系统进程不保证 stderr 有输出，
   /// 且部分环境下进程管道不可用）。
   static Future<_EdgeBrowser?> launch(
-      {String referer = '', List<String> extraArgs = const []}) async {
+      {String referer = '', List<String> extraArgs = const [],
+      bool Function()? isCancelled}) async {
     final exe = await _findBrowser();
-    if (exe == null) return null;
+    if (exe == null || isCancelled?.call() == true) return null;
     final tmp = await Directory.systemTemp
         // 前缀 `kchan-edge-` 供 ChildProcessManager.sweepOrphans() 匹配；
         // 启动时按该标记清扫上次运行遗留的孤儿浏览器进程。
@@ -544,7 +561,7 @@ class _EdgeBrowser {
       final http = HttpClient()..findProxy = (_) => 'DIRECT';
       try {
         final deadline = DateTime.now().add(const Duration(seconds: 10));
-        while (DateTime.now().isBefore(deadline)) {
+        while (DateTime.now().isBefore(deadline) && isCancelled?.call() != true) {
           try {
             final req = await http
                 .getUrl(Uri.parse('http://127.0.0.1:$port/json/version'))
@@ -566,17 +583,25 @@ class _EdgeBrowser {
       } finally {
         http.close(force: true);
       }
-      if (browserWs == null) {
-        await ChildProcessManager.instance.release(proc.pid, tag: 'edge');
-        return null;
-      }
+      if (isCancelled?.call() == true) throw StateError('Browser launch cancelled');
+      if (browserWs == null) throw StateError('DevTools endpoint not ready');
 
       // WS 同样必须直连（见上方代理说明）
       final directClient = HttpClient()..findProxy = (_) => 'DIRECT';
       ws = IOWebSocketChannel.connect(Uri.parse(browserWs),
           customClient: directClient);
       final cdp = _CdpSession(ws);
-      final targetId = await cdp
+      final targets = (await cdp.send('Target.getTargets', {}))['targetInfos'];
+      String? startupTarget;
+      if (targets is List) {
+        for (final target in targets.whereType<Map>()) {
+          if (target['type'] == 'page' && target['url'] == 'about:blank') {
+            startupTarget = target['targetId'] as String?;
+            break;
+          }
+        }
+      }
+      final targetId = startupTarget ?? await cdp
           .send('Target.createTarget', {'url': 'about:blank'})
           .then((r) => r['targetId'] as String?);
       if (targetId == null) throw StateError('createTarget failed');
@@ -601,7 +626,7 @@ class _EdgeBrowser {
         if (session.isEmpty || !browser._sessions.contains(session)) return;
         browser.onLog?.call('[$method] ${jsonEncode(params).length > 200 ? jsonEncode(params).substring(0, 200) : jsonEncode(params)}');
         if (method.startsWith('Network.')) {
-          browser.onNetworkEvent?.call(method, params);
+          browser.onNetworkEvent?.call(session, method, params);
         } else if (method == 'Runtime.consoleAPICalled') {
           // console.log('...') 的 args[0].value
           final args = params['args'];
@@ -615,7 +640,7 @@ class _EdgeBrowser {
     } catch (e) {
       kLog('[EdgeCDP] 启动失败: $e');
       try {
-        await ws?.sink.close();
+        await ws?.sink.close().timeout(const Duration(seconds: 1));
       } catch (_) {}
       // 启动失败也要收掉整棵树（否则这半条命会一直挂着）
       final failPid = proc?.pid;
@@ -632,7 +657,7 @@ class _EdgeBrowser {
   }
 
   /// Network.* 事件回调（由 [enableNetwork] 后生效）
-  Future<void> Function(String method, Map<String, dynamic> params)?
+  Future<void> Function(String session, String method, Map<String, dynamic> params)?
       onNetworkEvent;
 
   /// console.log 回调（JS 钩子回传用）
@@ -650,7 +675,10 @@ class _EdgeBrowser {
       } catch (_) {}
     }
 
-    await safe('Network.enable', {});
+    await safe('Network.enable', {
+      'maxTotalBufferSize': 12 * 1024 * 1024,
+      'maxResourceBufferSize': maxResponseBytes,
+    });
     await safe('Page.enable', {});
     await safe('Runtime.enable', {});
     if (_hookSource != null) {
@@ -722,12 +750,12 @@ class _EdgeBrowser {
   }
 
   /// 取响应体文本（处理 base64）
-  Future<String?> responseBody(String requestId) async {
+  Future<String?> responseBody(String session, String requestId) async {
     try {
       final body = await _cdp.send(
         'Network.getResponseBody',
         {'requestId': requestId},
-        sessionId: _sessionId,
+        sessionId: session,
       );
       var text = '${body['body'] ?? ''}';
       if (body['base64Encoded'] == true) {
@@ -742,12 +770,14 @@ class _EdgeBrowser {
   }
 
   Future<void> close() async {
+    _cdp.onEvent = null;
+    final release = ChildProcessManager.instance.release(_proc.pid, tag: 'edge');
     try {
-      await _ws.sink.close();
+      await _ws.sink.close().timeout(const Duration(seconds: 1));
     } catch (_) {}
     // 【v2.0.0】进程**树**终止：只 kill 父进程会留下 5~8 个孤儿浏览器进程
     try {
-      await ChildProcessManager.instance.release(_proc.pid, tag: 'edge');
+      await release;
     } catch (_) {}
     unawaited(Future<void>(() async {
       try {
