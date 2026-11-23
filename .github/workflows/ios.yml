@@ -24,11 +24,18 @@ jobs:
           flutter-version: '3.47.7'
           cache: true
       - name: Build for iPhone and iPad without a provisioning profile
+        env:
+          DANDAN_APPID: ${{ secrets.DANDAN_APPID }}
+          DANDAN_APPSECRET: ${{ secrets.DANDAN_APPSECRET }}
         run: |
           xcodebuild -version
           pod --version
           flutter pub get --enforce-lockfile
-          flutter build ios --release --no-codesign --no-pub
+          test -n "$DANDAN_APPID"
+          test -n "$DANDAN_APPSECRET"
+          flutter build ios --release --no-codesign --no-pub \
+            --dart-define="DANDAN_APPID=$DANDAN_APPID" \
+            --dart-define="DANDAN_APPSECRET=$DANDAN_APPSECRET"
       - name: Package and verify IPA
         run: |
           app=Payload/Runner.app

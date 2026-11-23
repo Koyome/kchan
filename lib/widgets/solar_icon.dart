@@ -1,6 +1,7 @@
-import 'dart:io' show Platform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show rootBundle;
+
+import '../theme.dart';
 
 class SolarIcon extends StatelessWidget {
   const SolarIcon(
@@ -18,7 +19,7 @@ class SolarIcon extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (!Platform.isAndroid) return Icon(fallback, size: size, color: color);
+    if (!useMobilePresentation) return Icon(fallback, size: size, color: color);
     return Image(
       image: ExactAssetImage(
         'assets/android/solar/$name.png',

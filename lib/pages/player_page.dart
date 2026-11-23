@@ -438,7 +438,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
   bool get _isAndroid => !kIsWeb && Platform.isAndroid;
   bool get _isWindows => !kIsWeb && Platform.isWindows;
-  bool get _episodeAware => _isAndroid || _isWindows;
+  bool get _episodeAware => _isMobile || _isWindows;
   bool get _useMediaCache => _isMobile || _isWindows;
   bool _isCurrent(int generation) =>
       mounted && !_disposed && (!_episodeAware || generation == _switchGen);
@@ -3890,12 +3890,13 @@ class _PlayerPageState extends State<PlayerPage> {
             customBorder: const CircleBorder(),
             onTap: onTap,
             child: Padding(
-              padding: EdgeInsets.all(_isIos ? 12 : 7),
-              child: solar != null && _isAndroid
-                  ? SolarIcon(solar, fallback: icon, size: 20, color: Colors.white)
-                  : solar == null
+              padding: const EdgeInsets.all(7),
+              child: solar == null
                   ? Icon(icon, size: 20, color: Colors.white)
-                  : IosSolarIcon(solar, fallback: icon, size: 20, label: label),
+                  : Semantics(
+                      label: label,
+                      child: SolarIcon(solar, fallback: icon, size: 20, color: Colors.white),
+                    ),
             ),
           ),
         ),
@@ -4829,9 +4830,8 @@ class _PlayerPageState extends State<PlayerPage> {
     );
   }
 
-  Widget _playerIcon(String name, IconData fallback, double size) => _isAndroid
-      ? SolarIcon(name, fallback: fallback, size: size, color: Colors.white)
-      : IosSolarIcon(name, fallback: fallback, size: size);
+  Widget _playerIcon(String name, IconData fallback, double size) =>
+      SolarIcon(name, fallback: fallback, size: size, color: Colors.white);
 
   Widget _bottomBar() {
     final c = _controller;

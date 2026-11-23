@@ -375,7 +375,7 @@ class _AccountProfilePageState extends State<AccountProfilePage> {
                 '登录设备',
                 [
                   if (_loadingSessions)
-                    if (useAndroidPresentation)
+                    if (useMobilePresentation)
                       const Padding(
                         padding: EdgeInsets.symmetric(horizontal: 4),
                         child: KListSkeleton(rows: 2),

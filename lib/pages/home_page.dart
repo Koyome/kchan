@@ -204,7 +204,7 @@ class _HomePageState extends State<HomePage> {
 
   @override
   Widget build(BuildContext context) {
-    final android = useAndroidPresentation;
+    final android = useMobilePresentation;
     final body = _buildBody();
     return Scaffold(
       appBar: AppBar(
@@ -267,7 +267,7 @@ class _HomePageState extends State<HomePage> {
       );
     }
     if (_days == null) {
-      return useAndroidPresentation
+      return useMobilePresentation
           ? _calendarSkeleton()
           : const Center(child: KLoadingMark(strokeWidth: 2));
     }
@@ -367,7 +367,7 @@ class _HomePageState extends State<HomePage> {
         separatorBuilder: (_, __) => const SizedBox(width: 7),
         itemBuilder: (_, i) {
           final day = i + 1;
-          final android = useAndroidPresentation;
+          final android = useMobilePresentation;
           final active = day == _selectedDay;
           final isToday = _isCurrentSeason && day == DateTime.now().weekday;
           final selectedInk = cs.onPrimary;
@@ -426,7 +426,7 @@ class _HomePageState extends State<HomePage> {
     if (wd == 0 && s.airDate.isNotEmpty) {
       wd = DateTime.tryParse(s.airDate)?.weekday ?? 0;
     }
-    if (useAndroidPresentation) {
+    if (useMobilePresentation) {
       final date = DateTime.tryParse(s.airDate);
       if (date != null) parts.add(_dateLabel(date));
       if (date == null && s.airDate.isNotEmpty) parts.add(s.airDate);
@@ -443,7 +443,7 @@ class _HomePageState extends State<HomePage> {
   Widget _row(Subject s) {
     final tt = Theme.of(context).textTheme;
     final cs = Theme.of(context).colorScheme;
-    final android = useAndroidPresentation;
+    final android = useMobilePresentation;
     final windows = useWindowsPresentation;
     final coverWidth = windows ? 84.0 : (android ? 66.0 : 62.0);
     return InkWell(
@@ -528,8 +528,8 @@ class _HomePageState extends State<HomePage> {
         if (st == FavStatus.none) return const SizedBox.shrink();
         return Container(
           padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-          decoration: BoxDecoration(color: useAndroidPresentation ? Theme.of(context).colorScheme.surfaceContainerHighest : K.accent, borderRadius: BorderRadius.circular(5)),
-          child: Text(st.label, style: TextStyle(fontSize: 9.5, color: useAndroidPresentation ? Theme.of(context).colorScheme.onSurface : Colors.white, height: 1.25)),
+          decoration: BoxDecoration(color: useMobilePresentation ? Theme.of(context).colorScheme.surfaceContainerHighest : K.accent, borderRadius: BorderRadius.circular(5)),
+          child: Text(st.label, style: TextStyle(fontSize: 9.5, color: useMobilePresentation ? Theme.of(context).colorScheme.onSurface : Colors.white, height: 1.25)),
         );
       },
     );

@@ -243,7 +243,7 @@ class KLoadingMark extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (!useAndroidPresentation) {
+    if (!useMobilePresentation) {
       return CircularProgressIndicator(strokeWidth: strokeWidth, color: color);
     }
     final colors = Theme.of(context).colorScheme;

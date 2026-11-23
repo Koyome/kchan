@@ -5,7 +5,7 @@ import 'dart:io' show Directory, File, FileMode, Platform;
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart'
-    show HapticFeedback, LogicalKeyboardKey, MethodChannel, StandardMessageCodec, rootBundle;
+    show HapticFeedback, LogicalKeyboardKey, rootBundle;
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:fvp/fvp.dart' as fvp;
 import 'package:path_provider/path_provider.dart';
@@ -497,6 +497,7 @@ class RootShell extends StatefulWidget {
 
 class _RootShellState extends State<RootShell> with SingleTickerProviderStateMixin {
   int _index = 0;
+  int _searchReturnIndex = 0;
   final _searchFocus = FocusNode(debugLabel: 'Windows search');
   late final AnimationController _tabAnimation = AnimationController(
     vsync: this,
@@ -560,20 +561,29 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
 
   static const _solarTabs = ['star-angle', 'calendar', 'magnifer', 'user-circle'];
 
+  void _selectMobileTab(int index) {
+    if (index == _index) return;
+    if (index == 2) _searchReturnIndex = _index;
+    FocusManager.instance.primaryFocus?.unfocus();
+    unawaited(HapticFeedback.selectionClick());
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _tabAnimation.value = 1;
+    } else {
+      _tabAnimation.forward(from: .55);
+    }
+    setState(() => _index = index);
+  }
+
   @override
   Widget build(BuildContext context) {
     if (useWindowsPresentation) return _windowsShell(context);
-    final ios = !kIsWeb && Platform.isIOS;
-    final android = useAndroidPresentation;
-    final pages = android
-        ? const [PopularPage(), HomePage(), SearchPage(), MePage()]
-        : ios
-        ? const [
-            PopularPage(),
-            HomePage(),
-            SearchPage(),
-            MePage(),
-            SettingsPage(),
+    final mobile = useMobilePresentation;
+    final pages = mobile
+        ? [
+            const PopularPage(),
+            const HomePage(),
+            SearchPage(onExit: () => _selectMobileTab(_searchReturnIndex)),
+            const MePage(),
           ]
         : const [
             PopularPage(),
@@ -583,49 +593,22 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
             HistoryPage(),
             SettingsPage(),
           ];
-    final destinations = android ? _androidDestinations : _destinations;
+    final destinations = mobile ? _androidDestinations : _destinations;
     final index = _index < pages.length ? _index : 0;
-    if (ios) {
-      final bottom = MediaQuery.viewPaddingOf(context).bottom;
-      final showTabs = MediaQuery.viewInsetsOf(context).bottom == 0;
-      return Scaffold(
-        body: Stack(
-          children: [
-            Padding(
-              padding: EdgeInsets.only(bottom: showTabs ? 72 : 0),
-              child: IndexedStack(index: index, children: pages),
-            ),
-            _mountedGate(),
-            if (showTabs)
-              Positioned(
-                left: 16,
-                right: 16,
-                bottom: bottom + 6,
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 500),
-                    child: _IosTabs(
-                      index: index,
-                      onSelect: (i) => setState(() => _index = i),
-                    ),
-                  ),
-                ),
-              ),
-          ],
-        ),
-      );
-    }
     return Scaffold(
       body: Stack(
         children: [
           IndexedStack(
             index: index,
-            children: android
+            children: mobile
                 ? [
                     for (var i = 0; i < pages.length; i++)
-                      TickerMode(
-                        enabled: i == index,
-                        child: FadeTransition(opacity: _tabAnimation, child: pages[i]),
+                      ExcludeFocus(
+                        excluding: i != index,
+                        child: TickerMode(
+                          enabled: i == index,
+                          child: FadeTransition(opacity: _tabAnimation, child: pages[i]),
+                        ),
                       ),
                   ]
                 : pages,
@@ -640,26 +623,16 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
         ),
         child: NavigationBar(
           selectedIndex: index,
-          onDestinationSelected: (i) {
-            if (i == index) return;
-            if (android) {
-              FocusManager.instance.primaryFocus?.unfocus();
-              unawaited(HapticFeedback.selectionClick());
-              if (MediaQuery.disableAnimationsOf(context)) {
-                _tabAnimation.value = 1;
-              } else {
-                _tabAnimation.forward(from: .55);
-              }
-            }
-            setState(() => _index = i);
-          },
+          onDestinationSelected: mobile
+              ? _selectMobileTab
+              : (i) => setState(() => _index = i),
           destinations: [
             for (var i = 0; i < destinations.length; i++)
               NavigationDestination(
-                icon: android
+                icon: mobile
                     ? SolarIcon(_solarTabs[i], fallback: destinations[i].$1)
                     : Icon(destinations[i].$1, size: 21),
-                selectedIcon: android
+                selectedIcon: mobile
                     ? SolarIcon('selected-${_solarTabs[i]}', fallback: destinations[i].$2,
                         color: Theme.of(context).colorScheme.primary)
                     : Icon(destinations[i].$2, size: 21, color: K.accent),
@@ -750,68 +723,4 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
       ),
     );
   }
-}
-
-class _IosTabs extends StatefulWidget {
-  const _IosTabs({required this.index, required this.onSelect});
-
-  final int index;
-  final ValueChanged<int> onSelect;
-
-  @override
-  State<_IosTabs> createState() => _IosTabsState();
-}
-
-class _IosTabsState extends State<_IosTabs> {
-  static const _viewType = 'me.koyome.kchan/ios_tabs';
-  MethodChannel? _channel;
-
-  Map<String, Object> get _appearance => {
-    'index': widget.index,
-    'dark': Theme.of(context).brightness == Brightness.dark,
-  };
-
-  void _update() {
-    final channel = _channel;
-    if (channel != null) unawaited(channel.invokeMethod<void>('update', _appearance));
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _update();
-  }
-
-  @override
-  void didUpdateWidget(covariant _IosTabs oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.index != oldWidget.index) _update();
-  }
-
-  @override
-  void dispose() {
-    _channel?.setMethodCallHandler(null);
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => SizedBox(
-    width: double.infinity,
-    height: 60,
-    child: UiKitView(
-      viewType: _viewType,
-      creationParams: _appearance,
-      creationParamsCodec: const StandardMessageCodec(),
-      onPlatformViewCreated: (id) {
-        if (!mounted) return;
-        _channel = MethodChannel('$_viewType/$id')..setMethodCallHandler((call) async {
-          final index = call.arguments;
-          if (mounted && call.method == 'select' && index is int && index >= 0 && index < 5) {
-            widget.onSelect(index);
-          }
-        });
-        _update();
-      },
-    ),
-  );
 }

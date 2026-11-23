@@ -87,7 +87,7 @@ class _LibraryPageState extends State<LibraryPage> {
               : const Icon(Icons.refresh, size: 20),
           tooltip: '检测新一集',
         ),
-        if (!useAndroidPresentation) IconButton(
+        if (!useMobilePresentation) IconButton(
           onPressed: () => setState(() => _grid = !_grid),
           icon: Icon(_grid ? Icons.view_list_outlined : Icons.grid_view_outlined, size: 20),
           tooltip: _grid ? '列表' : '网格',
@@ -141,7 +141,7 @@ class _LibraryPageState extends State<LibraryPage> {
                         title: '追番列表还是空的',
                         sub: '在番剧详情页选择「在看 / 想看」即可加入',
                       )
-                    : useAndroidPresentation || (useWindowsPresentation && !_grid)
+                    : useMobilePresentation || (useWindowsPresentation && !_grid)
                         ? _posterList(list)
                         : (_grid ? _gridView(list) : _listView(list)),
               ),

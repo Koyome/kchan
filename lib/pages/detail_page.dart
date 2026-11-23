@@ -1,8 +1,6 @@
 /// 番剧详情页：Bangumi 元数据 + 分集 + 播放源聚合
 library;
 
-import 'dart:io' show Platform;
-
 import 'dart:async';
 
 import 'package:flutter/foundation.dart' show ValueListenable, defaultTargetPlatform;
@@ -61,8 +59,8 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
   SubjectDetail? _verifiedRating;
   bool _ratingUnavailable = false;
   bool _ratingRefreshing = false;
-  bool get _refreshExactRating => useAndroidPresentation || useWindowsPresentation;
-  bool get _episodeAwareSources => Platform.isAndroid || Platform.isWindows;
+  bool get _refreshExactRating => useMobilePresentation || useWindowsPresentation;
+  bool get _episodeAwareSources => useMobilePresentation || useWindowsPresentation;
 
   String? _error;
 
@@ -174,12 +172,8 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
       _loadingRelated = true;
       _error = null;
     });
+    final api = widget.api ?? BangumiApiHolder.api;
     try {
-      final api = widget.api ?? BangumiApiHolder.api;
-      // 打开详情时取一次最新评分（只此一次，不做周期刷新）
-      if (_refreshExactRating) {
-        unawaited(_refreshRating());
-      }
       // 【v2.1.6 首屏拆分】关键路径只留 subject + episodes：
       //
       // v1.9.1 曾把 4 个请求一起 `Future.wait`——但**等全部完成才渲染**，
@@ -197,42 +191,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
           .then((v) => v.toList())
           .catchError((_) => <Episode>[]);
 
-      // 后台补：角色 / 相关（各自失败只留空，不碰首屏）
-      unawaited(api
-          .characters(widget.subjectId)
-          .then((v) => v.toList())
-          .then((chars) {
-        if (!mounted || request != _supplementRequest) return;
-        setState(() => _chars = chars);
-      }).catchError((_) {}).whenComplete(() {
-        if (mounted && request == _supplementRequest) {
-          setState(() => _loadingCharacters = false);
-        }
-      }));
-      unawaited(api
-          .relations(widget.subjectId)
-          .then((v) => v.toList())
-          .then((rel) {
-        if (!mounted || request != _supplementRequest) return;
-        setState(() => _related = rel);
-      }).catchError((_) {}).whenComplete(() {
-        if (mounted && request == _supplementRequest) {
-          setState(() => _loadingRelated = false);
-        }
-      }));
-      // 【v2.1.10 · 逐项等待 + 分段日志】
-      // 原来用 `Future.wait([detailF, epsF])`：任一项抛错就整体失败，
-      // 而且外层 catch 不打日志 → 详情页会「静默卡死」，无法定位。
-      // 现在分开等、各带日志，谁出问题一眼可见。
-      final SubjectDetail detail;
-      List<Episode> eps;
-      try {
-        detail = await detailF;
-        kLog('[详情] ① 条目元数据到位: ${detail.displayName}');
-      } catch (e, st) {
-        kLog('[详情] ① 条目元数据失败: $e\n$st');
-        rethrow;
-      }
+      final detail = await detailF;
       if (!mounted || request != _supplementRequest) return;
       if (_refreshExactRating) {
         setState(() {
@@ -241,15 +200,8 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
           _sourceLoading = true;
         });
       }
-      try {
-        eps = await epsF;
-        kLog('[详情] ② 分集到位: ${eps.length} 集');
-      } catch (e, st) {
-        // 分集失败不该拖死整页 —— 用空列表兜底，详情仍可浏览
-        kLog('[详情] ② 分集失败（用空列表兜底，不阻塞详情）: $e');
-        eps = const <Episode>[];
-      }
-      kLog('[详情] 元数据 OK: ${detail.displayName}（分集 ${eps.length}）');
+
+      final eps = await epsF;
       if (!mounted || request != _supplementRequest) return;
       setState(() {
         _detail = detail;
@@ -257,6 +209,10 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
         if (_episodes.isEmpty) _episodes = eps;
         _loading = false;
       });
+      if (_refreshExactRating) unawaited(_refreshRating());
+
+      _loadSupplement(api, request);
+      kLog('[详情] 元数据 OK: ${detail.displayName}（分集 ${eps.length}）');
       _loadSources(detail);
       if (_refreshExactRating) return;
 
@@ -303,6 +259,8 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
         _error = e.toString().replaceFirst('ApiException: ', '');
         _loading = false;
       });
+      if (_refreshExactRating) unawaited(_refreshRating());
+      _loadSupplement(api, request);
       if (widget.initial != null) {
         _loadSources(SubjectDetail(
             id: widget.initial!.id,
@@ -310,6 +268,28 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
             nameCn: widget.initial!.nameCn));
       }
     }
+  }
+
+  void _loadSupplement(BangumiApi api, int request) {
+    // 首屏主请求让出连接后再补充角色和关联条目。
+    unawaited(api.characters(widget.subjectId).then((chars) {
+      if (mounted && request == _supplementRequest) {
+        setState(() => _chars = chars.toList());
+      }
+    }).catchError((_) {}).whenComplete(() {
+      if (mounted && request == _supplementRequest) {
+        setState(() => _loadingCharacters = false);
+      }
+    }));
+    unawaited(api.relations(widget.subjectId).then((related) {
+      if (mounted && request == _supplementRequest) {
+        setState(() => _related = related.toList());
+      }
+    }).catchError((_) {}).whenComplete(() {
+      if (mounted && request == _supplementRequest) {
+        setState(() => _loadingRelated = false);
+      }
+    }));
   }
 
   Future<void> _refreshRating() async {
@@ -714,20 +694,20 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
       floatingActionButton: _loading ? null : _watchFab(),
       floatingActionButtonLocation: FloatingActionButtonLocation.endFloat,
       body: _loading
-          ? useAndroidPresentation
+          ? useMobilePresentation
               ? _loadingDetail()
               : const Center(child: KLoadingMark(strokeWidth: 2))
           : CustomScrollView(
               slivers: [
                 if (_refreshExactRating) _androidAppBar(),
-                if (useAndroidPresentation)
+                if (useMobilePresentation)
                   _androidPosterHeader()
                 else if (useWindowsPresentation)
                   _windowsPosterHeader()
                 else
                   _header(),
                 if (_error != null) SliverToBoxAdapter(child: ErrorBar(message: _error!, onRetry: _load)),
-                if (!useAndroidPresentation) SliverToBoxAdapter(child: _favBar()),
+                if (!useMobilePresentation) SliverToBoxAdapter(child: _favBar()),
                 SliverToBoxAdapter(child: _tabBar()),
                 if (_tab == 0) SliverToBoxAdapter(child: _infoTab()),
                 if (_tab == 1)
@@ -2122,7 +2102,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
               overflow: _summaryExpanded ? TextOverflow.visible : TextOverflow.ellipsis,
               style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                     height: 1.75,
-                    fontSize: useWindowsPresentation ? 16 : (useAndroidPresentation ? 15 : null),
+                    fontSize: useWindowsPresentation ? 16 : (useMobilePresentation ? 15 : null),
                   ),
             ),
             if (d.summary.length > 90)
@@ -2139,10 +2119,10 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
           // ── 标签（Kazumi 同款 chips，实时取 Bangumi 数据）──
           if (d.tags.isNotEmpty) ...[
             Text('标签', style: Theme.of(context).textTheme.labelSmall?.copyWith(fontSize: 10.5, letterSpacing: 1.2)),
-            SizedBox(height: useAndroidPresentation ? 5 : 8),
+            SizedBox(height: useMobilePresentation ? 5 : 8),
             Wrap(
-              spacing: useAndroidPresentation ? 5 : 8,
-              runSpacing: useAndroidPresentation ? 3 : 8,
+              spacing: useMobilePresentation ? 5 : 8,
+              runSpacing: useMobilePresentation ? 3 : 8,
               children: [
                 if (_refreshExactRating)
                   for (final tag in _coreTags(d))
@@ -2156,7 +2136,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
                         style: const TextStyle(fontSize: 15.5),
                       ),
                       onPressed: () => Navigator.of(context).push<void>(
-                        MaterialPageRoute(builder: (_) => SearchPage(initialTag: tag)),
+                        MaterialPageRoute(builder: (_) => SearchPage(initialTag: tag, api: widget.api)),
                       ),
                     )
                 else
@@ -2249,7 +2229,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
 
   // ---- 角色 tab ----
   Widget _charTab() {
-    if (useAndroidPresentation && _loadingCharacters && _chars.isEmpty) {
+    if (useMobilePresentation && _loadingCharacters && _chars.isEmpty) {
       return const Padding(padding: EdgeInsets.all(16), child: KListSkeleton());
     }
     if (_chars.isEmpty) return const EmptyHint(icon: Icons.people_outline, title: '暂无角色数据');
@@ -2302,7 +2282,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
 
   // ---- 相关 tab ----
   Widget _relatedTab() {
-    if (useAndroidPresentation && _loadingRelated && _related.isEmpty) {
+    if (useMobilePresentation && _loadingRelated && _related.isEmpty) {
       return const Padding(padding: EdgeInsets.all(16), child: KListSkeleton());
     }
     if (_related.isEmpty) return const EmptyHint(icon: Icons.link_off, title: '暂无关联条目');
@@ -2523,7 +2503,7 @@ class _PlaySourcesSheetState extends State<_PlaySourcesSheet> {
               ),
             ),
             if (loading)
-              if (useAndroidPresentation)
+              if (useMobilePresentation)
                 const KShimmer(child: KSkeletonBlock(height: 2))
               else LinearProgressIndicator(
                 minHeight: 2,
@@ -2537,7 +2517,7 @@ class _PlaySourcesSheetState extends State<_PlaySourcesSheet> {
                 child: Column(
                   children: [
                     if (loading) ...[
-                      if (useAndroidPresentation)
+                      if (useMobilePresentation)
                         const KListSkeleton(rows: 2)
                       else const SizedBox(
                           width: 20,

@@ -28,8 +28,6 @@ import WebKit
       .setMethodCallHandler { [weak self] call, result in self?.playback(call, result) }
     FlutterMethodChannel(name: "me.koyome.kchan/ios_resolver", binaryMessenger: messenger)
       .setMethodCallHandler { [weak self] call, result in self?.resolve(call, result) }
-    engineBridge.pluginRegistry.registrar(forPlugin: "KchanGlassNavigation")?
-      .register(GlassTabFactory(messenger: messenger), withId: "me.koyome.kchan/ios_tabs")
     engineBridge.pluginRegistry.registrar(forPlugin: "KchanAirPlay")?
       .register(AirPlayFactory(), withId: "me.koyome.kchan/airplay")
     NotificationCenter.default.addObserver(
@@ -207,111 +205,6 @@ private final class AirPlayPicker: NSObject, FlutterPlatformView {
   func view() -> UIView { picker }
 }
 
-private final class GlassTabFactory: NSObject, FlutterPlatformViewFactory {
-  let messenger: FlutterBinaryMessenger
-
-  init(messenger: FlutterBinaryMessenger) { self.messenger = messenger }
-
-  func createArgsCodec() -> FlutterMessageCodec & NSObjectProtocol {
-    FlutterStandardMessageCodec.sharedInstance()
-  }
-
-  func create(withFrame frame: CGRect, viewIdentifier id: Int64,
-              arguments args: Any?) -> FlutterPlatformView {
-    GlassTabs(frame: frame, id: id, messenger: messenger, args: args)
-  }
-}
-
-private final class GlassTabs: NSObject, FlutterPlatformView {
-  private let background = UIVisualEffectView()
-  private let channel: FlutterMethodChannel
-  private let buttons: [UIButton]
-  private let container: UIView
-
-  init(frame: CGRect, id: Int64, messenger: FlutterBinaryMessenger, args: Any?) {
-    container = UIView(frame: frame)
-    channel = FlutterMethodChannel(name: "me.koyome.kchan/ios_tabs/\(id)",
-                                   binaryMessenger: messenger)
-    let entries = [("推荐", "star-angle"), ("放送", "calendar"), ("搜索", "magnifer"),
-                   ("我的", "user-circle"), ("设置", "settings")]
-    buttons = entries.enumerated().map { index, item in
-      let button = UIButton(type: .system)
-      var config = UIButton.Configuration.plain()
-      config.image = UIImage(named: "Solar-\(item.1)")?.withRenderingMode(.alwaysTemplate)
-      config.title = item.0
-      config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
-        var output = attrs
-        output.font = UIFontMetrics(forTextStyle: .caption2)
-          .scaledFont(for: .systemFont(ofSize: 11, weight: .semibold), maximumPointSize: 14)
-        return output
-      }
-      config.imagePlacement = .top
-      config.imagePadding = 3
-      config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0)
-      button.configuration = config
-      button.tag = index
-      button.accessibilityLabel = item.0
-      button.accessibilityIdentifier = "kchan-tab-\(item.1)"
-      return button
-    }
-    super.init()
-    container.backgroundColor = .clear
-    background.translatesAutoresizingMaskIntoConstraints = false
-    background.layer.cornerRadius = 30
-    background.layer.cornerCurve = .continuous
-    background.clipsToBounds = true
-    if #available(iOS 26.0, *) {
-      background.effect = UIGlassEffect(style: .regular)
-    } else {
-      background.effect = UIBlurEffect(style: .systemChromeMaterial)
-    }
-    container.addSubview(background)
-    let row = UIStackView(arrangedSubviews: buttons)
-    row.distribution = .fillEqually
-    row.translatesAutoresizingMaskIntoConstraints = false
-    background.contentView.addSubview(row)
-    NSLayoutConstraint.activate([
-      background.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-      background.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-      background.topAnchor.constraint(equalTo: container.topAnchor),
-      background.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-      row.leadingAnchor.constraint(equalTo: background.contentView.leadingAnchor, constant: 5),
-      row.trailingAnchor.constraint(equalTo: background.contentView.trailingAnchor, constant: -5),
-      row.topAnchor.constraint(equalTo: background.contentView.topAnchor, constant: 5),
-      row.bottomAnchor.constraint(equalTo: background.contentView.bottomAnchor, constant: -5),
-    ])
-    buttons.forEach { $0.addTarget(self, action: #selector(selectTab(_:)), for: .touchUpInside) }
-    update(args)
-    channel.setMethodCallHandler { [weak self] call, result in
-      guard call.method == "update" else { result(FlutterMethodNotImplemented); return }
-      self?.update(call.arguments)
-      result(nil)
-    }
-  }
-
-  deinit { channel.setMethodCallHandler(nil) }
-
-  func view() -> UIView { container }
-
-  @objc private func selectTab(_ sender: UIButton) {
-    channel.invokeMethod("select", arguments: sender.tag)
-  }
-
-  private func update(_ args: Any?) {
-    guard let args = args as? [String: Any], let selected = args["index"] as? Int else { return }
-    container.overrideUserInterfaceStyle = args["dark"] as? Bool == true ? .dark : .light
-    for button in buttons {
-      let active = button.tag == selected
-      var config = button.configuration
-      config?.baseForegroundColor = active ? .label : .secondaryLabel
-      config?.background.backgroundColor = active ? UIColor.label.withAlphaComponent(0.10) : .clear
-      config?.background.cornerRadius = 23
-      button.configuration = config
-      button.accessibilityTraits = active ? [.button, .selected] : [.button]
-    }
-  }
-}
-
 private func networkURL(_ raw: String?, relativeTo base: URL? = nil) -> URL? {
   guard let raw, !raw.isEmpty, let url = URL(string: raw, relativeTo: base)?.absoluteURL,
         ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
@@ -395,12 +288,26 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
 
   func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
                withError error: Error) {
+    failNavigation(error)
+  }
+
+  func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+    failNavigation(error)
+  }
+
+  private func failNavigation(_ error: Error) {
     guard (error as NSError).code != NSURLErrorCancelled else { return }
     finish(FlutterError(code: "navigation_failed", message: "播放页加载失败", details: nil))
   }
 
   func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
                decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+    if response.isForMainFrame, let status = (response.response as? HTTPURLResponse)?.statusCode,
+       status == 404 || status == 410 || (500...599).contains(status) {
+      decisionHandler(.cancel)
+      finish(FlutterError(code: "navigation_failed", message: "播放页 HTTP \(status)", details: nil))
+      return
+    }
     let mediaType = response.response.mimeType?.lowercased() ?? ""
     let hls = mediaType.contains("mpegurl")
     if let url = response.response.url, hls || mediaType == "video/mp4" {

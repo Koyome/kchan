@@ -202,7 +202,7 @@ class _CommentsSectionState extends State<CommentsSection> {
           ),
         ),
         if (_loading && _items.isEmpty)
-          if (useAndroidPresentation)
+          if (useMobilePresentation)
             const Padding(
               padding: EdgeInsets.fromLTRB(16, 0, 16, 14),
               child: KListSkeleton(),

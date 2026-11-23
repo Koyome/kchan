@@ -141,7 +141,7 @@ class _PopularPageState extends State<PopularPage> {
       slivers: [
         _appBar(),
         SliverToBoxAdapter(
-          child: useAndroidPresentation
+          child: useMobilePresentation
               ? (_loading && _items.isNotEmpty
                   ? const KShimmer(child: KSkeletonBlock(height: 3))
                   : const SizedBox(height: 3))
@@ -164,7 +164,7 @@ class _PopularPageState extends State<PopularPage> {
       ],
     );
     return Scaffold(
-      body: useAndroidPresentation
+      body: useMobilePresentation
           ? RefreshIndicator.noSpinner(onRefresh: _refresh, child: scroll)
           : RefreshIndicator(color: K.accent, onRefresh: _refresh, child: scroll),
       floatingActionButton: FloatingActionButton.small(
@@ -182,7 +182,7 @@ class _PopularPageState extends State<PopularPage> {
     return SliverAppBar(
       pinned: true,
       stretch: true,
-      expandedHeight: useAndroidPresentation ? 82 : 108,
+      expandedHeight: useMobilePresentation ? 82 : 108,
       elevation: 0,
       titleSpacing: 0,
       centerTitle: false,
@@ -265,7 +265,7 @@ class _PopularPageState extends State<PopularPage> {
           // 【v1.9.3】高度也改为按字体缩放计算，大字体下标题不再被裁。
           const gap = 10.0;
           final avail = constraints.crossAxisExtent;
-          final android = useAndroidPresentation;
+          final android = useMobilePresentation;
           final titleSize = useWindowsPresentation ? SubjectCard.titleSize : (android ? 13.0 : 12.0);
           final cross = android
               ? 3
@@ -350,15 +350,15 @@ class _SubjectCard extends StatelessWidget {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Icon(Icons.star_rounded,
-                            size: windows ? 15 : (useAndroidPresentation ? 12 : 11),
-                            color: useAndroidPresentation ? Colors.white : Colors.amber),
+                            size: windows ? 15 : (useMobilePresentation ? 12 : 11),
+                            color: useMobilePresentation ? Colors.white : Colors.amber),
                           const SizedBox(width: 2),
                           LiveScoreText(
                             id: s.id,
                             fallback: s.score,
                             style: TextStyle(
                                 color: Colors.white,
-                                fontSize: windows ? 14 : (useAndroidPresentation ? 11 : 10),
+                                fontSize: windows ? 14 : (useMobilePresentation ? 11 : 10),
                                 fontWeight: FontWeight.w600,
                                 height: 1.2),
                           ),
@@ -377,8 +377,8 @@ class _SubjectCard extends StatelessWidget {
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
               style: tt.bodySmall?.copyWith(
-                fontSize: windows ? SubjectCard.titleSize : (useAndroidPresentation ? 13 : 12),
-                fontWeight: windows || useAndroidPresentation ? FontWeight.w600 : null,
+                fontSize: windows ? SubjectCard.titleSize : (useMobilePresentation ? 13 : 12),
+                fontWeight: windows || useMobilePresentation ? FontWeight.w600 : null,
                 height: 1.3,
               ),
             ),

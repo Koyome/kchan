@@ -10,8 +10,10 @@ import 'package:flutter/material.dart';
 
 import 'api/remote/remote_theme.dart';
 
-bool get useAndroidPresentation =>
-    !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+bool get useMobilePresentation =>
+    !kIsWeb &&
+    (defaultTargetPlatform == TargetPlatform.android ||
+        defaultTargetPlatform == TargetPlatform.iOS);
 
 bool get useWindowsPresentation =>
     !kIsWeb && defaultTargetPlatform == TargetPlatform.windows;
@@ -21,7 +23,6 @@ const String kAppVersionNumber = '2.3.2';
 const String kAppVersion = 'v$kAppVersionNumber';
 
 class K {
-  static bool get _ios => !kIsWeb && Platform.isIOS;
   static bool get _monochrome =>
       !kIsWeb && (Platform.isAndroid || Platform.isIOS || Platform.isWindows);
   // ---- 形态判定（v1.6.0 移动端适配）----
@@ -120,11 +121,9 @@ class K {
     required Color lineC,
     required Brightness brightness,
   }) {
-    final ios = _ios;
-    final titleFont = ios ? null : serifFamily;
-    final titleFallback = ios ? sansFallback : serifFallback;
-    final defaultMonochrome =
-        !kIsWeb && (Platform.isAndroid || Platform.isWindows) && remoteTheme == null;
+    const titleFont = serifFamily;
+    const titleFallback = serifFallback;
+    final defaultMonochrome = _monochrome && remoteTheme == null;
     final scheme = ColorScheme.fromSeed(
       seedColor: accent,
       brightness: brightness,
@@ -152,7 +151,7 @@ class K {
       // 桌面端 InkRipple 视觉更合适且零 shader 依赖。
       splashFactory: InkRipple.splashFactory,
       // 全站用内置中文无衬线打底；标题/标签再按需切成衬线、等宽
-      fontFamily: ios ? null : sansFamily,
+      fontFamily: sansFamily,
       fontFamilyFallback: sansFallback,
       textTheme: TextTheme(
         // 大标题：纸墨衬线，收一点字距，笔画更聚拢
@@ -173,7 +172,7 @@ class K {
         backgroundColor: bg,
         surfaceTintColor: Colors.transparent,
         elevation: 0,
-        centerTitle: ios,
+        centerTitle: false,
         titleTextStyle: TextStyle(fontFamily: titleFont, fontFamilyFallback: titleFallback, fontSize: 18.5, fontWeight: FontWeight.w600, color: inkC, letterSpacing: .4),
         iconTheme: IconThemeData(color: inkC, size: 21),
       ),

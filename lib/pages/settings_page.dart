@@ -255,7 +255,7 @@ class _SettingsPageState extends State<SettingsPage> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final section = widget._section;
-    if (useAndroidPresentation && section == null) return _categoryIndex(cs);
+    if (useMobilePresentation && section == null) return _categoryIndex(cs);
     return Scaffold(
         appBar: AppBar(
         titleSpacing: section == null ? 16 : null,
@@ -267,7 +267,7 @@ class _SettingsPageState extends State<SettingsPage> {
           padding: const EdgeInsets.only(bottom: 32),
           children: [
             if (section == null || section == _SettingsSection.sources) ...[
-              if (!Platform.isAndroid) K.sectionLabel('播放源（线路）', cs.onSurface),
+              if (!useMobilePresentation) K.sectionLabel('播放源（线路）', cs.onSurface),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16),
                 child: Column(
@@ -284,10 +284,10 @@ class _SettingsPageState extends State<SettingsPage> {
             ],
 
             if (section == null || section == _SettingsSection.danmaku) ...[
-              if (!Platform.isAndroid) K.sectionLabel('弹幕', cs.onSurface),
+              if (!useMobilePresentation) K.sectionLabel('弹幕', cs.onSurface),
               SwitchListTile(
                 title: const Text('播放时加载弹幕', style: TextStyle(fontSize: 14)),
-                subtitle: Platform.isAndroid ? null : Text(
+                subtitle: useMobilePresentation ? null : Text(
                   // 【修】原来只判 `danmakuAppId.isEmpty`（用户手填的字段），
                   // 于是**打了内置凭证的包也显示「哔哩哔哩（免配置）」**，
                   // 手机上看起来就像「弹弹play 没接入」。
@@ -322,7 +322,7 @@ class _SettingsPageState extends State<SettingsPage> {
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
                 child: Text(
-                  Platform.isAndroid ? '弹幕聚合' : '弹幕聚合实例（强烈建议 · 免费）',
+                  useMobilePresentation ? '弹幕聚合' : '弹幕聚合实例（强烈建议 · 免费）',
                   style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w600,
@@ -331,7 +331,7 @@ class _SettingsPageState extends State<SettingsPage> {
                           : cs.onSurface.withValues(alpha: 0.75)),
                 ),
               ),
-              if (!Platform.isAndroid)
+              if (!useMobilePresentation)
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
                 child: Text(
@@ -451,7 +451,7 @@ class _SettingsPageState extends State<SettingsPage> {
                           ),
                         ],
                       ),
-                      if (!Platform.isAndroid)
+                      if (!useMobilePresentation)
                       Padding(
                         padding: const EdgeInsets.only(top: 4, bottom: 8),
                         child: Text(
@@ -470,14 +470,14 @@ class _SettingsPageState extends State<SettingsPage> {
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
                 child: Text(
-                  Platform.isAndroid ? '弹弹play' : '弹弹play（可选 · 待审核）',
+                  useMobilePresentation ? '弹弹play' : '弹弹play（可选 · 待审核）',
                   style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w600,
                       color: cs.onSurface.withValues(alpha: 0.75)),
                 ),
               ),
-              if (!Platform.isAndroid)
+              if (!useMobilePresentation)
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
                 child: Text(
@@ -530,11 +530,11 @@ class _SettingsPageState extends State<SettingsPage> {
             ],
 
             if (section == null || section == _SettingsSection.playback) ...[
-              if (!Platform.isAndroid) K.sectionLabel('播放', cs.onSurface),
+              if (!useMobilePresentation) K.sectionLabel('播放', cs.onSurface),
               SwitchListTile(
-                title: Text(Platform.isAndroid || Platform.isWindows ? '自动连播' : '播完自动标记已看',
+                title: Text(useMobilePresentation || Platform.isWindows ? '自动连播' : '播完自动标记已看',
                     style: const TextStyle(fontSize: 14)),
-                subtitle: Platform.isAndroid ? null : Text(
+                subtitle: useMobilePresentation ? null : Text(
                   Platform.isWindows ? '播放结束后自动切换到下一集' : '观看进度超过 80% 或播放结束时自动记录',
                   style: const TextStyle(fontSize: 11.5),
                 ),
@@ -556,7 +556,7 @@ class _SettingsPageState extends State<SettingsPage> {
             ],
 
             if (section == null || section == _SettingsSection.appearance) ...[
-              if (!Platform.isAndroid) K.sectionLabel('外观', cs.onSurface),
+              if (!useMobilePresentation) K.sectionLabel('外观', cs.onSurface),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16),
                 child: SegmentedButton<int>(
@@ -599,7 +599,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     } else {
                       line = '默认配色（纸墨朱红）';
                     }
-                    final monochrome = useAndroidPresentation || useWindowsPresentation;
+                    final monochrome = useMobilePresentation || useWindowsPresentation;
                     if (monochrome) line = active?.name ?? '黑白';
                     final bad = rc.status == RemoteConfigStatus.error ||
                         rc.status == RemoteConfigStatus.rolledBack;
@@ -650,7 +650,7 @@ class _SettingsPageState extends State<SettingsPage> {
             ],
 
             if (section == null || section == _SettingsSection.data) ...[
-              if (!Platform.isAndroid) K.sectionLabel('本地数据', cs.onSurface),
+              if (!useMobilePresentation) K.sectionLabel('本地数据', cs.onSurface),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16),
                 child: Column(
@@ -691,7 +691,7 @@ class _SettingsPageState extends State<SettingsPage> {
             ],
 
             if (section == null || section == _SettingsSection.network) ...[
-              if (!Platform.isAndroid) K.sectionLabel('网络自检', cs.onSurface),
+              if (!useMobilePresentation) K.sectionLabel('网络自检', cs.onSurface),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16),
                 child: Column(
@@ -758,7 +758,7 @@ class _SettingsPageState extends State<SettingsPage> {
                           ),
                         ),
                       const SizedBox(height: 4),
-                      if (!Platform.isAndroid) Text(
+                      if (!useMobilePresentation) Text(
                         '提示：弹幕是**直连** api.dandanplay.net 与 B站 的，'
                         '不走自建反代；如果这里失败而上面都正常，'
                         '说明是手机网络到这两个服务的问题。',
@@ -775,7 +775,7 @@ class _SettingsPageState extends State<SettingsPage> {
             ],
 
             if (section == null || section == _SettingsSection.about) ...[
-              if (!useAndroidPresentation) K.sectionLabel('关于', cs.onSurface),
+              if (!useMobilePresentation) K.sectionLabel('关于', cs.onSurface),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16),
                 child: Column(
@@ -806,7 +806,7 @@ class _SettingsPageState extends State<SettingsPage> {
                       ],
                     ),
                     const SizedBox(height: 6),
-                    if (useAndroidPresentation || useWindowsPresentation) ...[
+                    if (useMobilePresentation || useWindowsPresentation) ...[
                       ListTile(
                         contentPadding: EdgeInsets.zero,
                         leading: const Icon(Icons.language_rounded, size: 20),

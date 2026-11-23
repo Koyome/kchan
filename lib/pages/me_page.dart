@@ -101,7 +101,7 @@ class _MePageState extends State<MePage> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    if (useAndroidPresentation || useWindowsPresentation) return _modulePage();
+    if (useMobilePresentation || useWindowsPresentation) return _modulePage();
     return Scaffold(
       body: SafeArea(
         bottom: false,
@@ -270,7 +270,7 @@ class _MePageState extends State<MePage> with WidgetsBindingObserver {
                     Text(
                       logged
                           ? (acc.user?.email ?? '')
-                          : useAndroidPresentation ? '登录同步追番与历史' : '登录后追番与历史自动同步到其它设备',
+                          : useMobilePresentation ? '登录同步追番与历史' : '登录后追番与历史自动同步到其它设备',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
@@ -321,7 +321,7 @@ class _MePageState extends State<MePage> with WidgetsBindingObserver {
                 const SizedBox(width: 7),
                 Expanded(
                   child: Text(
-                    useAndroidPresentation ? '数据保存在本机' : '数据只在本机 · 换设备不会自动同步',
+                    useMobilePresentation ? '数据保存在本机' : '数据只在本机 · 换设备不会自动同步',
                     style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
                   ),
                 ),

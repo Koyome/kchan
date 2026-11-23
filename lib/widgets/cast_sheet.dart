@@ -173,7 +173,7 @@ class _CastSheetState extends State<_CastSheet> {
 
   Widget _deviceList(CastService s, ColorScheme cs) {
     if (s.phase == CastPhase.discovering) {
-      if (useAndroidPresentation) {
+      if (useMobilePresentation) {
         return const Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [

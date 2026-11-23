@@ -3,7 +3,6 @@ library;
 
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../api/bangumi_api.dart';
@@ -15,10 +14,13 @@ import '../widgets/loading.dart';
 import 'detail_page.dart';
 
 class SearchPage extends StatefulWidget {
-  const SearchPage({super.key, this.initialTag, this.api, this.focusNode});
+  const SearchPage({
+    super.key, this.initialTag, this.api, this.focusNode, this.onExit,
+  });
   final String? initialTag;
   final BangumiApi? api;
   final FocusNode? focusNode;
+  final VoidCallback? onExit;
   @override
   State<SearchPage> createState() => _SearchPageState();
 }
@@ -38,8 +40,7 @@ class _SearchPageState extends State<SearchPage> {
   bool _searched = false;
   int _request = 0;
   static final _tagPrefix = RegExp(r'^tag\s*[:：]\s*', caseSensitive: false);
-  bool get _android => !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
-  bool get _tagSearch => _android || useWindowsPresentation;
+  bool get _tagSearch => useMobilePresentation || useWindowsPresentation;
 
   static const _sorts = [('match', '匹配'), ('heat', '热度'), ('rank', '排名'), ('score', '评分')];
 
@@ -175,7 +176,17 @@ class _SearchPageState extends State<SearchPage> {
     final cs = Theme.of(context).colorScheme;
     return Scaffold(
       appBar: AppBar(
-        titleSpacing: widget.initialTag == null ? 16 : null,
+        leading: widget.onExit == null
+            ? null
+            : BackButton(onPressed: () {
+                FocusScope.of(context).unfocus();
+                if (_ctl.text.isNotEmpty || _searched) {
+                  _ctl.clear();
+                } else {
+                  widget.onExit!();
+                }
+              }),
+        titleSpacing: widget.initialTag == null && widget.onExit == null ? 16 : null,
         title: const Text('搜索'),
         bottom: PreferredSize(
           preferredSize: const Size.fromHeight(104),
@@ -191,7 +202,7 @@ class _SearchPageState extends State<SearchPage> {
                   decoration: InputDecoration(
                     hintText: useWindowsPresentation
                         ? '番剧名或 tag：标签（Ctrl+K）'
-                        : (_android ? '番剧名或tag：' : '番剧名 / 关键词'),
+                        : (useMobilePresentation ? '番剧名或 tag：标签' : '番剧名 / 关键词'),
                     prefixIcon: const Icon(Icons.search, size: 19),
                     suffixIcon: _ctl.text.isEmpty
                         ? null
@@ -288,7 +299,7 @@ class _SearchPageState extends State<SearchPage> {
         },
       );
     }
-    if (_loading && !_android) {
+    if (_loading && !useMobilePresentation) {
       return const Center(child: KLoadingMark(strokeWidth: 2));
     }
     if (_error != null) {
@@ -332,7 +343,7 @@ class _SearchPageState extends State<SearchPage> {
           itemCount: _loading ? cross * 3 : _items.length + (_loadingMore ? cross : 0),
           itemBuilder: (_, i) {
             if (_loading || i >= _items.length) {
-              if (_android) return KPosterSkeleton(width: cellW, hasMetadata: true);
+              if (useMobilePresentation) return KPosterSkeleton(width: cellW, hasMetadata: true);
               return const Center(
                   child: SizedBox(
                       width: 18, height: 18,
