@@ -212,7 +212,7 @@ private final class GlassTabFactory: NSObject, FlutterPlatformViewFactory {
 
   init(messenger: FlutterBinaryMessenger) { self.messenger = messenger }
 
-  func createArgsCodec() -> (FlutterMessageCodec & NSObjectProtocol)? {
+  func createArgsCodec() -> FlutterMessageCodec & NSObjectProtocol {
     FlutterStandardMessageCodec.sharedInstance()
   }
 
