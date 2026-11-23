@@ -48,7 +48,8 @@ jobs:
           xcrun lipo "$app/Runner" -verify_arch arm64
           test ! -f "$app/embedded.mobileprovision"
           version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")
-          ipa="Kchan-iOS-v${version}_no_sign.ipa"
+          build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist")
+          ipa="Kchan-iOS-v${version}-b${build}_no_sign.ipa"
           zip -qry "$ipa" Payload
           unzip -tq "$ipa"
           shasum -a 256 "$ipa" | tee "$ipa.sha256"

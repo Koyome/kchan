@@ -498,6 +498,7 @@ class RootShell extends StatefulWidget {
 class _RootShellState extends State<RootShell> with SingleTickerProviderStateMixin {
   int _index = 0;
   int _searchReturnIndex = 0;
+  final _visitedMobileTabs = {0};
   final _searchFocus = FocusNode(debugLabel: 'Windows search');
   late final AnimationController _tabAnimation = AnimationController(
     vsync: this,
@@ -571,7 +572,10 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
     } else {
       _tabAnimation.forward(from: .55);
     }
-    setState(() => _index = index);
+    setState(() {
+      _visitedMobileTabs.add(index);
+      _index = index;
+    });
   }
 
   @override
@@ -603,6 +607,9 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
             children: mobile
                 ? [
                     for (var i = 0; i < pages.length; i++)
+                      if (!_visitedMobileTabs.contains(i))
+                        const SizedBox.shrink()
+                      else
                       ExcludeFocus(
                         excluding: i != index,
                         child: TickerMode(
