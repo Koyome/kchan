@@ -38,7 +38,7 @@ jobs:
             while IFS= read -r -d '' framework; do
               codesign --force --sign - --preserve-metadata=identifier,entitlements "$framework"
             done
-          xcrun lipo -verify_arch arm64 "$app/Runner"
+          xcrun lipo "$app/Runner" -verify_arch arm64
           test ! -f "$app/embedded.mobileprovision"
           version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")
           ipa="Kchan-iOS-v${version}_no_sign.ipa"
