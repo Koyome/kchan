@@ -498,6 +498,7 @@ class _PlayerPageState extends State<PlayerPage> {
     }, onError: (Object _) {});
     WidgetsBinding.instance.addObserver(_lifecycle);
     _lifecycle.onPause = _isIos ? _onIosInactive : _saveProgress;
+    if (_isIos) _lifecycle.onResume = _onIosResume;
     // 【v2.0.0】弹幕调度器与显示设置必须在 boot 之前就绪：
     // `_loadDanmaku()` 在起播成功后立即调用，那时如果 `_danmakuApi` 还是
     // `late` 未初始化的状态，会抛 LateInitializationError。
@@ -526,12 +527,37 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   void _onIosInactive() {
+    _iosResumeWork?.cancel();
+    _outWatchdog?.cancel();
+    _rangeTimer?.cancel();
+    _resetSrDropSamples();
     _saveProgress();
     if (_lifecycle.state != AppLifecycleState.paused) return;
     if (_keepScreenOn) {
       _keepScreenOn = false;
       _setKeepScreenOn(false);
     }
+  }
+
+  Timer? _iosResumeWork;
+  bool get _canProbePlayerUi =>
+      !_isIos || _lifecycle.state == null || _lifecycle.state == AppLifecycleState.resumed;
+
+  void _onIosResume() {
+    _iosResumeWork?.cancel();
+    final controller = _controller;
+    if (controller == null || _stage != _Stage.playing) return;
+    if (controller.isPlaying && !_keepScreenOn) {
+      _keepScreenOn = true;
+      _setKeepScreenOn(true);
+    }
+    // Reuse the current texture while UIKit animates the player back on screen.
+    _iosResumeWork = Timer(const Duration(milliseconds: 450), () {
+      if (!mounted || _disposed || !_canProbePlayerUi ||
+          !identical(_controller, controller) || _stage != _Stage.playing) return;
+      _startOutputWatchdog();
+      _startRangePolling();
+    });
   }
 
   // ───────────────────── 键盘快捷键 ─────────────────────
@@ -2253,13 +2279,14 @@ class _PlayerPageState extends State<PlayerPage> {
 
   void _startOutputWatchdog() {
     _outWatchdog?.cancel();
+    if (!_canProbePlayerUi) return;
     _deadStrikes = 0;
     _probeCount = 0;
     _lastWatchPos = null;
     if (_isIos) _resetSrDropSamples();
     // 起播后先等一小段，避免把首帧前的正常状态当黑屏
     _outWatchdog = Timer.periodic(const Duration(seconds: 3), (_) async {
-      if (!mounted) return;
+      if (!mounted || !_canProbePlayerUi) return;
       final c = _controller;
       if (c == null) return;
       // 只在「正在播且未暂停」时判定；暂停时 fps 本来就可能是 0
@@ -2284,10 +2311,10 @@ class _PlayerPageState extends State<PlayerPage> {
 
       if (_isIos && c is MediaKitHandle) {
         await _checkIosSrDrops(c);
-        if (!mounted || !identical(_controller, c) || !c.isPlaying) return;
+        if (!mounted || !_canProbePlayerUi || !identical(_controller, c) || !c.isPlaying) return;
       }
       final fps = await c.videoOutputFps();
-      if (!mounted || !identical(_controller, c) || !c.isPlaying) return;
+      if (!mounted || !_canProbePlayerUi || !identical(_controller, c) || !c.isPlaying) return;
       // 心跳：每 10 次探测（约 30s）记一行，用于确认探针真的在工作。
       // 没有这行就无法区分「一切正常」与「探针失效导致看门狗空转」。
       _probeCount++;
@@ -2342,7 +2369,7 @@ class _PlayerPageState extends State<PlayerPage> {
       return;
     }
     final count = await c.videoDroppedFrames();
-    if (!mounted || !identical(_controller, c) || _srMode != mode ||
+    if (!mounted || !_canProbePlayerUi || !identical(_controller, c) || _srMode != mode ||
         !c.isPlaying || c.isBuffering) {
       return;
     }
@@ -2660,7 +2687,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
   /// 每秒汇总一次「已缓存区间」：磁盘分片（跨实例持久）+ mpv 当前窗口。
   void _startRangePolling() {
-    if (!_useMediaCache) return;
+    if (!_useMediaCache || !_canProbePlayerUi) return;
     _rangeTimer?.cancel();
     final probeClock = Stopwatch()..start();
     ({int wallMs, int positionMs, double speed})? lastSample;
@@ -2715,7 +2742,7 @@ class _PlayerPageState extends State<PlayerPage> {
           ));
         }
       } catch (_) {}
-      if (!mounted || !identical(c, _controller)) return;
+      if (!mounted || !_canProbePlayerUi || !identical(c, _controller)) return;
       final merged = _mergeRanges(ranges);
       if (!_sameRanges(merged, _cachedRanges.value)) {
         _cachedRanges.value = merged;
@@ -3744,6 +3771,7 @@ class _PlayerPageState extends State<PlayerPage> {
     PlaybackProbe.log('PLAY', 'page dispose ep=${_epSort.toStringAsFixed(0)}');
     PlaybackProbe.flush();
     _disposed = true;
+    _iosResumeWork?.cancel();
     // 【v2.1.12】离开播放页时也必须清空解析用 WebView，否则它的声音会继续
     unawaited(_stopResolverWebView());
     // 【v2.1.12】统一走 _teardownAudio（pause → 静音 → await dispose → 关 WebView）
@@ -5140,12 +5168,15 @@ class _PlayerPageState extends State<PlayerPage> {
 /// 生命周期：退到后台时保存进度
 class _LifecycleListener with WidgetsBindingObserver {
   VoidCallback? onPause;
+  VoidCallback? onResume;
   AppLifecycleState? state;
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     this.state = state;
     if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive) {
       onPause?.call();
+    } else if (state == AppLifecycleState.resumed) {
+      onResume?.call();
     }
   }
 }

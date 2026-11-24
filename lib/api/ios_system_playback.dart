@@ -90,7 +90,7 @@ class IosSystemPlayback {
           'covers': ImageProxy.candidates(
             url,
             subjectId: subject.id,
-          ).take(3).toList(),
+          ),
       }),
     );
   }

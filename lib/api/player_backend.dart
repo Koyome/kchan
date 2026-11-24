@@ -723,6 +723,7 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
       controller: _vc,
       fit: fit,
       controls: NoVideoControls, // 我们有自己的手势层和控制条
+      resumeUponEnteringForegroundMode: Platform.isIOS,
     );
   }
 

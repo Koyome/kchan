@@ -12,6 +12,7 @@
 		AA0000000000000000000003 /* PlaybackActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000012 /* PlaybackActivity.swift */; };
 		AA0000000000000000000004 /* PlaybackWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000013 /* PlaybackWidget.swift */; };
 		AA0000000000000000000005 /* PlaybackWidget.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000015 /* PlaybackWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		AA0000000000000000000006 /* Assets.xcassets in PlaybackWidget Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000016 /* Assets.xcassets */; };
 		1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */ = {isa = PBXBuildFile; fileRef = 1498D2331E8E89220040F4C2 /* GeneratedPluginRegistrant.m */; };
 		331C808B294A63AB00263BE5 /* RunnerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 331C807B294A618700263BE5 /* RunnerTests.swift */; };
 		3B3967161E833CAA004F5970 /* AppFrameworkInfo.plist in Resources */ = {isa = PBXBuildFile; fileRef = 3B3967151E833CAA004F5970 /* AppFrameworkInfo.plist */; };
@@ -67,6 +68,7 @@
 		AA0000000000000000000013 /* PlaybackWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaybackWidget.swift; sourceTree = "<group>"; };
 		AA0000000000000000000014 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		AA0000000000000000000015 /* PlaybackWidget.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = PlaybackWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		AA0000000000000000000016 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		1498D2321E8E86230040F4C2 /* GeneratedPluginRegistrant.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = GeneratedPluginRegistrant.h; sourceTree = "<group>"; };
 		1498D2331E8E89220040F4C2 /* GeneratedPluginRegistrant.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = GeneratedPluginRegistrant.m; sourceTree = "<group>"; };
 		331C807B294A618700263BE5 /* RunnerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunnerTests.swift; sourceTree = "<group>"; };
@@ -102,6 +104,7 @@
 			children = (
 				AA0000000000000000000013 /* PlaybackWidget.swift */,
 				AA0000000000000000000014 /* Info.plist */,
+				AA0000000000000000000016 /* Assets.xcassets */,
 			);
 			path = PlaybackWidget;
 			sourceTree = "<group>";
@@ -173,6 +176,7 @@
 			buildConfigurationList = AA0000000000000000000031 /* Build configuration list for PlaybackWidget */;
 			buildPhases = (
 				AA0000000000000000000032 /* Sources */,
+				AA0000000000000000000033 /* Resources */,
 			);
 			buildRules = ();
 			dependencies = ();
@@ -261,6 +265,12 @@
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
+		AA0000000000000000000033 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (AA0000000000000000000006 /* Assets.xcassets in PlaybackWidget Resources */, );
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		331C807F294A63A400263BE5 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;

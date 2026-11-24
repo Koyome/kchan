@@ -47,6 +47,7 @@ jobs:
             done
           widget="$app/PlugIns/PlaybackWidget.appex"
           test -f "$widget/PlaybackWidget"
+          test -f "$widget/Assets.car"
           xcrun lipo "$widget/PlaybackWidget" -verify_arch arm64
           codesign --force --sign - "$widget"
           xcrun lipo "$app/Runner" -verify_arch arm64

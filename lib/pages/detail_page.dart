@@ -149,7 +149,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state != AppLifecycleState.resumed) return;
-    if (!mounted || _sourceLoading) return;
+    if (!mounted || _sourceLoading || ModalRoute.isCurrentOf(context) == false) return;
     final at = _sourcesFetchedAt;
     if (at == null) return;
     if (DateTime.now().difference(at) < _sourcesTtl) return;
@@ -736,7 +736,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
                       active: _tab == 1,
                     ),
                   ),
-                if (_tab == 2) SliverToBoxAdapter(child: _charTab()),
+                if (_tab == 2) _charTab(),
                 if (_tab == 3) SliverToBoxAdapter(child: _relatedTab()),
                 const SliverToBoxAdapter(child: SizedBox(height: 40)),
               ],
@@ -2258,52 +2258,73 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
   // ---- 角色 tab ----
   Widget _charTab() {
     if (useMobilePresentation && _loadingCharacters && _chars.isEmpty) {
-      return const Padding(padding: EdgeInsets.all(16), child: KListSkeleton());
+      return const SliverToBoxAdapter(
+        child: Padding(padding: EdgeInsets.all(16), child: KListSkeleton()),
+      );
     }
-    if (_chars.isEmpty) return const EmptyHint(icon: Icons.people_outline, title: '暂无角色数据');
-    return Padding(
+    if (_chars.isEmpty) {
+      return const SliverToBoxAdapter(
+        child: EmptyHint(icon: Icons.people_outline, title: '暂无角色数据'),
+      );
+    }
+    return SliverPadding(
       padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
-      child: GridView.builder(
-        shrinkWrap: true,
-        physics: const NeverScrollableScrollPhysics(),
-        gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-          maxCrossAxisExtent: 168,
-          childAspectRatio: 2.35,
-          mainAxisSpacing: 10,
-          crossAxisSpacing: 10,
-        ),
-        itemCount: _chars.length,
-        itemBuilder: (_, i) {
-          final c = _chars[i];
-          final cs = Theme.of(context).colorScheme;
-          return Container(
-            padding: const EdgeInsets.all(7),
-            decoration: BoxDecoration(
-              border: Border.all(color: cs.outlineVariant, width: .8),
-              borderRadius: BorderRadius.circular(K.radiusSm),
-            ),
-            child: Row(
-              children: [
-                KCover(url: c.image, width: 38, height: 56, radius: 6),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(c.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12.5)),
-                      const SizedBox(height: 2),
-                      Text(c.relation, style: Theme.of(context).textTheme.labelSmall?.copyWith(fontSize: 9.5, color: K.accent.withValues(alpha: .7))),
-                      if (c.actors.isNotEmpty)
-                        Text('CV ${c.actors.first}',
-                            maxLines: 1, overflow: TextOverflow.ellipsis, style: Theme.of(context).textTheme.labelSmall?.copyWith(fontSize: 9.5)),
-                    ],
-                  ),
-                ),
-              ],
+      sliver: SliverLayoutBuilder(
+        builder: (_, constraints) {
+          final columns = (constraints.crossAxisExtent / 260).floor().clamp(1, 5);
+          return SliverList.builder(
+            itemCount: (_chars.length + columns - 1) ~/ columns,
+            itemBuilder: (context, row) => Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Row(
+                spacing: 8,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  for (var column = 0; column < columns; column++)
+                    Expanded(
+                      child: row * columns + column < _chars.length
+                          ? _characterCard(_chars[row * columns + column])
+                          : const SizedBox.shrink(),
+                    ),
+                ],
+              ),
             ),
           );
         },
+      ),
+    );
+  }
+
+  Widget _characterCard(BgmCharacter character) {
+    final theme = Theme.of(context);
+    return Container(
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        border: Border.all(color: theme.colorScheme.outlineVariant, width: .8),
+        borderRadius: BorderRadius.circular(K.radiusSm),
+      ),
+      child: Row(
+        spacing: 10,
+        children: [
+          KCover(url: character.image, width: 42, height: 58, radius: 6),
+          Expanded(
+            child: Column(
+              spacing: 3,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(character.name, style: theme.textTheme.titleSmall),
+                if (character.relation.isNotEmpty)
+                  Text(character.relation,
+                    style: theme.textTheme.labelSmall?.copyWith(color: K.accent)),
+                if (character.actors.isNotEmpty)
+                  Text('CV ${character.actors.join(' / ')}',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    )),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }

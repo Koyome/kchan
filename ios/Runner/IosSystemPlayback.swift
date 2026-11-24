@@ -255,21 +255,18 @@ final class IosSystemPlayback {
         guard !Task.isCancelled, let url = URL(string: value), url.scheme == "https" else { continue }
         do {
           var request = URLRequest(url: url, timeoutInterval: 4)
-          request.setValue("Kchan/2.3.2 (iOS playback)", forHTTPHeaderField: "User-Agent")
+          request.setValue("kchan/2.3.2 (https://github.com/Koyome/kchan)", forHTTPHeaderField: "User-Agent")
           let (data, response) = try await URLSession.shared.data(for: request)
           guard !Task.isCancelled, session == expected, owner != nil,
-                (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 2_000_000,
-                let source = CGImageSourceCreateWithData(data as CFData, nil),
-                let large = Self.image(source, maxPixels: 280) else { continue }
-          artwork = large
-          // The same artwork is also used in the 18-point minimal presentation.
-          for size in [36, 28] {
-            if let jpeg = Self.image(source, maxPixels: size)?.jpegData(compressionQuality: 0.4),
-               jpeg.count <= 1800 {
-              thumbnail = jpeg
-              break
-            }
-          }
+                (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 2_000_000
+          else { continue }
+          let decoded = await Task.detached(priority: .utility) {
+            Self.decodeArtwork(data)
+          }.value
+          guard !Task.isCancelled, session == expected, owner != nil,
+                let decoded else { continue }
+          artwork = decoded.image
+          thumbnail = decoded.thumbnail
           publish()
           return
         } catch { continue }
@@ -277,10 +274,24 @@ final class IosSystemPlayback {
     }
   }
 
-  private static func image(_ source: CGImageSource, maxPixels: Int) -> UIImage? {
+  nonisolated private static func decodeArtwork(_ data: Data) -> (image: UIImage, thumbnail: Data?)? {
+    guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+          let image = image(source, maxPixels: 280) else { return nil }
+    // Leave room for the titles and playback state within ActivityKit's 4 KB budget.
+    for size in [80, 64, 48, 36] {
+      if let jpeg = Self.image(source, maxPixels: size)?.jpegData(compressionQuality: 0.48),
+         jpeg.count <= 1800 {
+        return (image, jpeg)
+      }
+    }
+    return (image, nil)
+  }
+
+  nonisolated private static func image(_ source: CGImageSource, maxPixels: Int) -> UIImage? {
     guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, [
       kCGImageSourceCreateThumbnailFromImageAlways: true,
       kCGImageSourceCreateThumbnailWithTransform: true,
+      kCGImageSourceShouldCacheImmediately: true,
       kCGImageSourceThumbnailMaxPixelSize: maxPixels,
     ] as CFDictionary) else { return nil }
     return UIImage(cgImage: cgImage)
