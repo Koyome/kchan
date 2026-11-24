@@ -45,6 +45,10 @@ jobs:
             while IFS= read -r -d '' framework; do
               codesign --force --sign - --preserve-metadata=identifier,entitlements "$framework"
             done
+          widget="$app/PlugIns/PlaybackWidget.appex"
+          test -f "$widget/PlaybackWidget"
+          xcrun lipo "$widget/PlaybackWidget" -verify_arch arm64
+          codesign --force --sign - "$widget"
           xcrun lipo "$app/Runner" -verify_arch arm64
           test ! -f "$app/embedded.mobileprovision"
           version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")

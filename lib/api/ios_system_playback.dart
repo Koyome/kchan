@@ -1,0 +1,117 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+
+import '../models.dart';
+import 'bangumi_api.dart';
+import 'diag_log.dart';
+
+typedef IosPlaybackSnapshot = ({
+  String episode,
+  int positionMs,
+  int durationMs,
+  double speed,
+  bool playing,
+  bool buffering,
+  bool canNext,
+});
+
+/// One owner per player page. Stale controls must never reach a newer player.
+class IosSystemPlayback {
+  IosSystemPlayback(this.subject, this.onCommand);
+
+  static const _channel = MethodChannel('me.koyome.kchan/ios_system_playback');
+  static int _nextOwner = 0;
+  static IosSystemPlayback? _active;
+
+  final Subject subject;
+  final Future<void> Function(String command, int generation, int? positionMs)
+      onCommand;
+  final int _owner = ++_nextOwner;
+  final _clock = Stopwatch()..start();
+  int? _generation;
+  int _lastSentAt = 0;
+  IosPlaybackSnapshot? _last;
+
+  Future<void> prepare(int generation) async {
+    if (_active == null) _channel.setMethodCallHandler(_receive);
+    _active = this;
+    _generation = generation;
+    _last = null;
+    await _send('prepare', {'generation': generation});
+  }
+
+  void sync(IosPlaybackSnapshot state) {
+    final generation = _generation;
+    if (_active != this || generation == null) return;
+    final previous = _last;
+    final now = _clock.elapsedMilliseconds;
+    final elapsed = now - _lastSentAt;
+    if (previous != null) {
+      final rate = previous.playing && !previous.buffering ? previous.speed : 0;
+      final predicted = previous.positionMs + elapsed * rate;
+      if (previous.episode == state.episode &&
+          previous.durationMs == state.durationMs &&
+          previous.playing == state.playing &&
+          previous.buffering == state.buffering &&
+          previous.canNext == state.canNext &&
+          previous.speed == state.speed &&
+          (previous.positionMs == state.positionMs ||
+              (elapsed < 15000 && (state.positionMs - predicted).abs() < 1800))) {
+        return;
+      }
+    }
+    _last = state;
+    _lastSentAt = now;
+    final cover = subject.images.cover;
+    final url = cover.isEmpty && subject.id > 0
+        ? 'https://api.bgm.tv/v0/subjects/${subject.id}/image?type=common'
+        : cover;
+    unawaited(_send('sync', {
+      'generation': generation,
+      'title': subject.displayName,
+      'episode': state.episode,
+      'positionMs': state.positionMs,
+      'durationMs': state.durationMs,
+      'speed': state.speed,
+      'playing': state.playing,
+      'buffering': state.buffering,
+      'canNext': state.canNext,
+      if (previous == null)
+        'covers': ImageProxy.candidates(url, subjectId: subject.id).take(3).toList(),
+    }));
+  }
+
+  void suspend() {
+    if (_active != this || _generation == null) return;
+    _generation = null;
+    _last = null;
+    unawaited(_send('suspend'));
+  }
+
+  void clear() {
+    if (_active != this) return;
+    _active = null;
+    _generation = null;
+    _last = null;
+    _channel.setMethodCallHandler(null);
+    unawaited(_send('clear'));
+  }
+
+  static Future<void> _receive(MethodCall call) async {
+    final active = _active;
+    final args = call.arguments;
+    if (active == null || args is! Map || args['owner'] != active._owner) return;
+    final generation = active._generation;
+    if (generation == null || generation != args['generation']) return;
+    await active.onCommand(call.method, generation, args['positionMs'] as int?);
+  }
+
+  Future<void> _send(String method, [Map<String, Object?> data = const {}]) async {
+    try {
+      await _channel.invokeMethod<void>(method, {'owner': _owner, ...data});
+    } catch (error) {
+      kLog('[iOS 系统播放] $method 失败：$error');
+    }
+  }
+}

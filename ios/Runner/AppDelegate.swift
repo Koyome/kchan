@@ -10,10 +10,12 @@ import WebKit
   private weak var brightnessScreen: UIScreen?
   private var avatarResult: FlutterResult?
   private var resolver: PlaybackWebView?
+  private var systemPlayback: IosSystemPlayback?
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     let messenger = engineBridge.applicationRegistrar.messenger()
+    systemPlayback = IosSystemPlayback(messenger: messenger)
     FlutterMethodChannel(name: "me.koyome.kchan/account", binaryMessenger: messenger)
       .setMethodCallHandler { [weak self] call, result in
         guard call.method == "pickAvatar", let self else {

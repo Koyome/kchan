@@ -13,6 +13,7 @@ import 'package:webview_flutter/webview_flutter.dart' as wv;
 import '../api/danmaku_api.dart';
 import '../api/danmaku_source.dart';
 import '../api/android_playback_notification.dart';
+import '../api/ios_system_playback.dart';
 import '../api/android_sniffer.dart';
 import '../api/ad_trace_playlist.dart';
 import '../api/android_webview_resolver.dart' show AndroidWebViewResolver;
@@ -450,6 +451,9 @@ class _PlayerPageState extends State<PlayerPage> {
   late final AndroidPlaybackNotification? _playbackNotification = _isAndroid
       ? AndroidPlaybackNotification(widget.subject, _onNotificationCommand)
       : null;
+  late final IosSystemPlayback? _iosSystemPlayback = _isIos
+      ? IosSystemPlayback(widget.subject, _onIosSystemCommand)
+      : null;
   bool _notificationNextPending = false;
   IosWebViewResolver? _iosResolver;
   bool _iosAirPlay = false;
@@ -489,6 +493,8 @@ class _PlayerPageState extends State<PlayerPage> {
         _titledLine = null;
       });
       _playbackNotification?.updateEpisode(_notificationEpisode);
+      final controller = _controller;
+      if (controller != null) _syncIosSystemPlayback(controller);
     }, onError: (Object _) {});
     WidgetsBinding.instance.addObserver(_lifecycle);
     _lifecycle.onPause = _isIos ? _onIosInactive : _saveProgress;
@@ -525,12 +531,6 @@ class _PlayerPageState extends State<PlayerPage> {
     if (_keepScreenOn) {
       _keepScreenOn = false;
       _setKeepScreenOn(false);
-    }
-    final controller = _controller;
-    if (controller != null && !_iosAirPlay) {
-      unawaited(controller.pause().catchError((Object error) {
-        kLog('[播放] 进入后台时暂停失败: $error');
-      }));
     }
   }
 
@@ -766,18 +766,48 @@ class _PlayerPageState extends State<PlayerPage> {
     final line = [source, if (_lines.isNotEmpty || source.isEmpty) _lineName]
         .where((part) => part.isNotEmpty)
         .join(' / ');
-    final canSkip = widget.crossEpisode != null ||
-        (_rule != null &&
-            (_currentEpisodes.any((episode) => episode.sort > _epSort) ||
-                _lines.any((line) => line.episodes.any((episode) => episode.sort == _epSort + 1))));
     notification.show(
       generation: generation,
       episode: _notificationEpisode,
       source: line,
       playing: controller.isPlaying && !controller.isCompleted,
       buffering: controller.isBuffering,
-      canSkip: canSkip,
+      canSkip: _canSkipForSystem,
     );
+  }
+
+  bool get _canSkipForSystem => widget.crossEpisode != null ||
+      (_rule != null &&
+          (_currentEpisodes.any((episode) => episode.sort > _epSort) ||
+              _lines.any((line) => line.episodes.any((episode) => episode.sort == _epSort + 1))));
+
+  void _syncIosSystemPlayback(VideoHandle controller) {
+    final system = _iosSystemPlayback;
+    if (system == null || _stage != _Stage.playing || controller.hasError) return;
+    system.sync((
+      episode: _notificationEpisode,
+      positionMs: controller.position.inMilliseconds,
+      durationMs: controller.duration.inMilliseconds,
+      speed: controller.speed,
+      playing: controller.isPlaying && !controller.isCompleted,
+      buffering: controller.isBuffering,
+      canNext: _canSkipForSystem,
+    ));
+  }
+
+  Future<void> _onIosSystemCommand(String command, int generation, int? positionMs) async {
+    final controller = _controller;
+    if (!_isCurrent(generation) || generation != _switchGen ||
+        _stage != _Stage.playing || controller == null) return;
+    if (command == 'seek' && positionMs != null) {
+      _markSeek(user: true);
+      await controller.seekTo(Duration(milliseconds:
+          positionMs.clamp(0, controller.duration.inMilliseconds).toInt()));
+      if (identical(_controller, controller)) _syncIosSystemPlayback(controller);
+      return;
+    }
+    await _onNotificationCommand(command, generation);
+    if (identical(_controller, controller)) _syncIosSystemPlayback(controller);
   }
 
   Future<void> _onNotificationCommand(String command, int generation) async {
@@ -1401,6 +1431,7 @@ class _PlayerPageState extends State<PlayerPage> {
     if (!_isCurrent(generation)) return;
     _manualUrl = manual.isNotEmpty ? manual : _pageUrl;
     _playbackNotification?.clear();
+    _iosSystemPlayback?.clear();
     unawaited(_stopResolverWebView());
     setState(() {
       _stage = _Stage.failed;
@@ -1415,6 +1446,7 @@ class _PlayerPageState extends State<PlayerPage> {
       double epSort, {int? targetEpisodeId, PlayerAlternative? alternative}) async {
     _saveProgress();
     _playbackNotification?.suspend();
+    _iosSystemPlayback?.suspend();
     Future<void>? cleanup;
     if (_episodeAware) {
       _switchGen++;
@@ -1688,6 +1720,7 @@ class _PlayerPageState extends State<PlayerPage> {
     if (_controller != null) {
       kLog('[播放] 创建新控制器前，先释放上一个实例');
       _playbackNotification?.suspend();
+      _iosSystemPlayback?.suspend();
       final old = _controller;
       _controller = null;
       try {
@@ -1932,9 +1965,14 @@ class _PlayerPageState extends State<PlayerPage> {
     } catch (_) {}
 
     if (!_isCurrent(gen)) return false;
+    if (_isIos) {
+      await _iosSystemPlayback!.prepare(gen);
+      if (!_isCurrent(gen) || !identical(_controller, controller)) return false;
+    }
     await controller.play();
     if (!_isCurrent(gen)) return false;
     _showPlaybackNotification(controller, gen);
+    _syncIosSystemPlayback(controller);
     if (_isWindows) recordHistory();
 
     _saveTimer?.cancel();
@@ -1979,9 +2017,11 @@ class _PlayerPageState extends State<PlayerPage> {
         playing: playing && !controller.isCompleted,
         buffering: controller.isBuffering,
       );
-      if (playing != _keepScreenOn) {
-        _keepScreenOn = playing;
-        _setKeepScreenOn(playing);
+      _syncIosSystemPlayback(controller);
+      final keepAwake = playing && (!_isIos || _lifecycle.state != AppLifecycleState.paused);
+      if (keepAwake != _keepScreenOn) {
+        _keepScreenOn = keepAwake;
+        _setKeepScreenOn(keepAwake);
       }
 
       // 仅刷新弹幕子树：整页 setState 会重建视频 Stack、手势、控制栏，
@@ -2161,6 +2201,7 @@ class _PlayerPageState extends State<PlayerPage> {
     }
     final old = _controller;
     _playbackNotification?.suspend();
+    _iosSystemPlayback?.suspend();
     if (_episodeAware) _controller = null;
     await old?.dispose();
     if (!_isCurrent(generation)) return;
@@ -2406,6 +2447,7 @@ class _PlayerPageState extends State<PlayerPage> {
     } catch (e) {
       if (_isCurrent(generation) && _controller == null) {
         _playbackNotification?.clear();
+        _iosSystemPlayback?.clear();
       }
       kLog('[看门狗] 恢复过程异常: $e');
     } finally {
@@ -2858,6 +2900,7 @@ class _PlayerPageState extends State<PlayerPage> {
     Store.progress.markWatched(widget.subject, _episodeAware ? _epSort : widget.episodeSort,
         epId: _episodeAware ? _epId : widget.episodeId);
     if (!mounted) return;
+    if (!Store.settings.autoNext || !_canSkipForSystem) _iosSystemPlayback?.clear();
     if (Store.settings.autoNext) {
       // 【v2.1.3】以前这里只改了状态文字、**并不会真的切下一集**（设置里
       // 的「自动连播」等于空转）。现在真的切：3 秒缓冲后调用 _jumpEpisode(1)，
@@ -3512,6 +3555,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final handled = await (widget.crossEpisode?.call(_epSort, delta) ?? Future.value(false));
     if (handled) return;
 
+    if (_controller?.isCompleted == true) _iosSystemPlayback?.clear();
     _showHint(delta > 0 ? '已经是最后一集' : '已经是第一集');
   }
 
@@ -4535,6 +4579,7 @@ class _PlayerPageState extends State<PlayerPage> {
   /// 页面就没了，mpv 的音频线程会继续吐声音 —— 这就是「取消了还有声音」。
   Future<void> _teardownAudio() async {
     _playbackNotification?.clear();
+    _iosSystemPlayback?.clear();
     final c = _controller;
     _controller = null;
     if (c != null) {
