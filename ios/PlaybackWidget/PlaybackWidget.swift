@@ -15,10 +15,15 @@ struct PlaybackWidget: Widget {
       player(context).padding(14)
     } dynamicIsland: { context in
       DynamicIsland {
+        DynamicIslandExpandedRegion(.center, priority: 1) {
+          summary(context.state, compact: true)
+        }
         DynamicIslandExpandedRegion(.bottom) {
-          player(context)
-            .padding(.horizontal, 3)
-            .padding(.bottom, 2)
+          VStack(spacing: 4) {
+            progressRow(context.state)
+            controls(context).layoutPriority(1)
+          }
+          .padding(.bottom, 8)
         }
       } compactLeading: {
         appIcon(size: 19)
@@ -29,43 +34,59 @@ struct PlaybackWidget: Widget {
       } minimal: {
         appIcon(size: 18)
       }
+      .contentMargins(.horizontal, 10, for: .expanded)
     }
   }
 
   private func player(_ context: ActivityViewContext<PlaybackActivityAttributes>) -> some View {
-    let state = context.state
-    return VStack(alignment: .leading, spacing: 7) {
-      HStack(spacing: 10) {
-        artwork(state)
-        VStack(alignment: .leading, spacing: 2) {
+    VStack(alignment: .leading, spacing: 7) {
+      summary(context.state, compact: false)
+      progressRow(context.state)
+      controls(context)
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  private func summary(_ state: PlaybackActivityAttributes.ContentState, compact: Bool) -> some View {
+    HStack(spacing: 9) {
+      artwork(state, width: compact ? 32 : 40, height: compact ? 42 : 52)
+      VStack(alignment: .leading, spacing: 2) {
+        if !compact {
           HStack(spacing: 4) {
             appIcon(size: 13)
             Text("K酱")
               .font(.system(size: 10, weight: .semibold))
               .foregroundStyle(.secondary)
           }
+        }
+        HStack(spacing: 5) {
+          if compact { appIcon(size: 14) }
           Text(state.title)
             .font(.system(size: 14, weight: .semibold))
             .lineLimit(1)
-          Text(state.episode)
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(.secondary)
-            .lineLimit(2)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        Text(state.episode)
+          .font(.system(size: 11, weight: .medium))
+          .foregroundStyle(.secondary)
+          .lineLimit(compact ? 1 : 2)
       }
-      if state.duration > 0 {
-        HStack(spacing: 8) {
-          progress(state).frame(maxWidth: .infinity)
-          Text(durationLabel(state.duration))
-            .font(.system(size: 10, weight: .medium, design: .monospaced))
-            .foregroundStyle(.secondary)
-            .accessibilityLabel("总时长 \(durationLabel(state.duration))")
-        }
-      }
-      controls(context)
     }
     .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  @ViewBuilder
+  private func progressRow(_ state: PlaybackActivityAttributes.ContentState) -> some View {
+    if state.duration > 0 {
+      HStack(spacing: 8) {
+        progress(state)
+          .progressViewStyle(.linear)
+          .frame(maxWidth: .infinity)
+        Text(durationLabel(state.duration))
+          .font(.system(size: 10, weight: .medium, design: .monospaced))
+          .foregroundStyle(.secondary)
+          .accessibilityLabel("总时长 \(durationLabel(state.duration))")
+      }
+    }
   }
 
   private func durationLabel(_ seconds: Double) -> String {
@@ -83,7 +104,9 @@ struct PlaybackWidget: Widget {
       .accessibilityHidden(true)
   }
 
-  private func artwork(_ state: PlaybackActivityAttributes.ContentState) -> some View {
+  private func artwork(
+    _ state: PlaybackActivityAttributes.ContentState, width: CGFloat, height: CGFloat
+  ) -> some View {
     Group {
       if let encoded = state.artwork, let data = Data(base64Encoded: encoded),
          let image = UIImage(data: data, scale: 2) {
@@ -92,11 +115,11 @@ struct PlaybackWidget: Widget {
         Image(systemName: "film")
           .font(.system(size: 15))
           .foregroundStyle(.secondary)
-          .frame(width: 40, height: 52)
+          .frame(width: width, height: height)
           .background(.secondary.opacity(0.14))
       }
     }
-    .frame(width: 40, height: 52)
+    .frame(width: width, height: height)
     .clipShape(RoundedRectangle(cornerRadius: 8))
     .accessibilityHidden(true)
   }
