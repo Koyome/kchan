@@ -46,8 +46,25 @@ import WebKit
     engineBridge.pluginRegistry.registrar(forPlugin: "KchanAirPlay")?
       .register(AirPlayFactory(), withId: "me.koyome.kchan/airplay")
     NotificationCenter.default.addObserver(
-      self, selector: #selector(restoreBrightness),
+      self, selector: #selector(didEnterBackground),
       name: UIApplication.didEnterBackgroundNotification, object: nil)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(didBecomeActive),
+      name: UIApplication.didBecomeActiveNotification, object: nil)
+  }
+
+  @objc private func didEnterBackground() {
+    restoreBrightness()
+    systemPlayback?.refreshActivity()
+  }
+
+  @objc private func didBecomeActive() {
+    systemPlayback?.refreshActivity()
+  }
+
+  override func applicationWillTerminate(_ application: UIApplication) {
+    systemPlayback?.endOnTermination()
+    super.applicationWillTerminate(application)
   }
 
   private var activeController: UIViewController? {

@@ -50,9 +50,31 @@ final class IosSystemPlayback {
     }
     if #available(iOS 16.1, *) {
       let leftover = Activity<PlaybackActivityAttributes>.activities
+      if !leftover.isEmpty { MPNowPlayingInfoCenter.default().nowPlayingInfo = nil }
       Task {
         for activity in leftover { await Self.end(activity) }
       }
+    }
+  }
+
+  func refreshActivity() {
+    if #available(iOS 16.1, *), let snapshot {
+      publishActivity(snapshot)
+    }
+  }
+
+  func endOnTermination() {
+    MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    if #available(iOS 16.1, *) {
+      let activities = Activity<PlaybackActivityAttributes>.activities
+      guard !activities.isEmpty else { return }
+      // UIKit may still terminate the process without delivering this callback.
+      let sent = DispatchSemaphore(value: 0)
+      Task.detached(priority: .userInitiated) {
+        for activity in activities { await Self.end(activity) }
+        sent.signal()
+      }
+      _ = sent.wait(timeout: .now() + .milliseconds(400))
     }
   }
 
@@ -177,11 +199,17 @@ final class IosSystemPlayback {
     if snapshot.duration > 0 { info[MPMediaItemPropertyPlaybackDuration] = snapshot.duration }
     if let artwork { info[MPMediaItemPropertyArtwork] = artwork }
     MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-    if #available(iOS 16.1, *) { publishActivity(snapshot) }
+    refreshActivity()
   }
 
   @available(iOS 16.1, *)
   private func publishActivity(_ snapshot: Snapshot) {
+    let appState = UIApplication.shared.applicationState
+    // A paused player may be suspended before Flutter can dispose its route.
+    if appState == .background && !snapshot.playing && generation != nil {
+      endPlaybackActivity()
+      return
+    }
     let state = PlaybackActivityAttributes.ContentState(
       title: String(String.UnicodeScalarView(snapshot.title.unicodeScalars.prefix(64))),
       episode: String(String.UnicodeScalarView(snapshot.episode.unicodeScalars.prefix(64))),
@@ -192,17 +220,18 @@ final class IosSystemPlayback {
     if let live = liveActivity as? Activity<PlaybackActivityAttributes> {
       guard live.activityState != .ended && live.activityState != .dismissed else { return }
       let previous = liveTask
+      let staleDate = appState == .background ? Date().addingTimeInterval(90) : nil
       liveTask = Task {
         await previous?.value
         if #available(iOS 16.2, *) {
-          await live.update(ActivityContent(state: state, staleDate: nil))
+          await live.update(ActivityContent(state: state, staleDate: staleDate))
         } else {
           await live.update(using: state)
         }
       }
       return
     }
-    guard generation != nil, snapshot.playing, UIApplication.shared.applicationState == .active,
+    guard generation != nil, snapshot.playing, appState == .active,
           ActivityAuthorizationInfo().areActivitiesEnabled else { return }
     do {
       let attrs = PlaybackActivityAttributes(session: session)
@@ -218,11 +247,34 @@ final class IosSystemPlayback {
   }
 
   @available(iOS 16.1, *)
-  private static func end(_ activity: Activity<PlaybackActivityAttributes>) async {
+  nonisolated private static func end(_ activity: Activity<PlaybackActivityAttributes>) async {
     if #available(iOS 16.2, *) {
       await activity.end(nil, dismissalPolicy: .immediate)
     } else {
       await activity.end(using: nil, dismissalPolicy: .immediate)
+    }
+  }
+
+  private func endPlaybackActivity() {
+    guard #available(iOS 16.1, *),
+          let live = liveActivity as? Activity<PlaybackActivityAttributes> else { return }
+    liveActivity = nil
+    var backgroundTask = UIBackgroundTaskIdentifier.invalid
+    func finish() {
+      guard backgroundTask != .invalid else { return }
+      UIApplication.shared.endBackgroundTask(backgroundTask)
+      backgroundTask = .invalid
+    }
+    if UIApplication.shared.applicationState != .active {
+      backgroundTask = UIApplication.shared.beginBackgroundTask(
+        withName: "Kchan dismiss playback activity", expirationHandler: finish
+      )
+    }
+    let previous = liveTask
+    liveTask = Task {
+      defer { finish() }
+      await previous?.value
+      await Self.end(live)
     }
   }
 
@@ -237,14 +289,7 @@ final class IosSystemPlayback {
     thumbnail = nil
     configureCommands()
     if wasActive { MPNowPlayingInfoCenter.default().nowPlayingInfo = nil }
-    if #available(iOS 16.1, *), let live = liveActivity as? Activity<PlaybackActivityAttributes> {
-      let previous = liveTask
-      liveTask = Task {
-        await previous?.value
-        await Self.end(live)
-      }
-    }
-    liveActivity = nil
+    endPlaybackActivity()
     if wasActive {
       Task {
         try? await Task.sleep(nanoseconds: 400_000_000)

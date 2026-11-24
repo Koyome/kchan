@@ -12,23 +12,42 @@ struct PlaybackWidgetBundle: WidgetBundle {
 struct PlaybackWidget: Widget {
   var body: some WidgetConfiguration {
     ActivityConfiguration(for: PlaybackActivityAttributes.self) { context in
-      player(context).padding(14)
+      presentation(context).padding(14)
     } dynamicIsland: { context in
       DynamicIsland {
         DynamicIslandExpandedRegion(.bottom) {
-          player(context, expanded: true)
+          presentation(context, expanded: true)
             .padding(.horizontal, 3)
             .padding(.bottom, 6)
         }
       } compactLeading: {
         appIcon(size: 19)
       } compactTrailing: {
-        Image(systemName: context.state.isPlaying ? "waveform" : "pause.fill")
+        let stale = isStale(context)
+        Image(systemName: stale ? "clock" : (context.state.isPlaying ? "waveform" : "pause.fill"))
           .font(.system(size: 12, weight: .semibold))
-          .accessibilityLabel(context.state.isPlaying ? "播放中" : "已暂停")
+          .accessibilityLabel(stale ? "播放状态已过期" : (context.state.isPlaying ? "播放中" : "已暂停"))
       } minimal: {
         appIcon(size: 18)
       }
+    }
+  }
+
+  private func isStale(_ context: ActivityViewContext<PlaybackActivityAttributes>) -> Bool {
+    if #available(iOS 16.2, *) { return context.isStale }
+    return false
+  }
+
+  @ViewBuilder
+  private func presentation(
+    _ context: ActivityViewContext<PlaybackActivityAttributes>, expanded: Bool = false
+  ) -> some View {
+    if isStale(context) {
+      Label("播放状态已过期", systemImage: "clock")
+        .font(.subheadline)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    } else {
+      player(context, expanded: expanded)
     }
   }
 
