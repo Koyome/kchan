@@ -798,7 +798,9 @@ class _PlayerPageState extends State<PlayerPage> {
   Future<void> _onIosSystemCommand(String command, int generation, int? positionMs) async {
     final controller = _controller;
     if (!_isCurrent(generation) || generation != _switchGen ||
-        _stage != _Stage.playing || controller == null) return;
+        _stage != _Stage.playing || controller == null) {
+      return;
+    }
     if (command == 'seek' && positionMs != null) {
       _markSeek(user: true);
       await controller.seekTo(Duration(milliseconds:
@@ -2900,7 +2902,7 @@ class _PlayerPageState extends State<PlayerPage> {
     Store.progress.markWatched(widget.subject, _episodeAware ? _epSort : widget.episodeSort,
         epId: _episodeAware ? _epId : widget.episodeId);
     if (!mounted) return;
-    if (!Store.settings.autoNext || !_canSkipForSystem) _iosSystemPlayback?.clear();
+    if (!Store.settings.autoNext || !_canSkipForSystem) _iosSystemPlayback?.finish();
     if (Store.settings.autoNext) {
       // 【v2.1.3】以前这里只改了状态文字、**并不会真的切下一集**（设置里
       // 的「自动连播」等于空转）。现在真的切：3 秒缓冲后调用 _jumpEpisode(1)，
@@ -3555,7 +3557,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final handled = await (widget.crossEpisode?.call(_epSort, delta) ?? Future.value(false));
     if (handled) return;
 
-    if (_controller?.isCompleted == true) _iosSystemPlayback?.clear();
+    if (_controller?.isCompleted == true) _iosSystemPlayback?.finish();
     _showHint(delta > 0 ? '已经是最后一集' : '已经是第一集');
   }
 

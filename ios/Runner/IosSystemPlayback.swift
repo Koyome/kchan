@@ -183,7 +183,7 @@ final class IosSystemPlayback {
       updatedAt: snapshot.updatedAt, artwork: thumbnail
     )
     if let live = liveActivity as? Activity<PlaybackActivityAttributes> {
-      guard live.activityState == .active || live.activityState == .stale else { return }
+      guard live.activityState != .ended && live.activityState != .dismissed else { return }
       let previous = liveTask
       liveTask = Task {
         await previous?.value
