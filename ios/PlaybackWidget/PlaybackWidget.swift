@@ -15,18 +15,10 @@ struct PlaybackWidget: Widget {
       player(context).padding(14)
     } dynamicIsland: { context in
       DynamicIsland {
-        DynamicIslandExpandedRegion(.leading) {
-          HStack(spacing: 4) {
-            appIcon(size: 17)
-            Text("K酱").font(.system(size: 11, weight: .semibold))
-              .fixedSize()
-          }
-          .padding(.leading, 4)
-        }
         DynamicIslandExpandedRegion(.bottom) {
           player(context)
-            .padding(.horizontal, 5)
-            .padding(.bottom, 3)
+            .padding(.horizontal, 3)
+            .padding(.bottom, 2)
         }
       } compactLeading: {
         appIcon(size: 19)
@@ -42,10 +34,16 @@ struct PlaybackWidget: Widget {
 
   private func player(_ context: ActivityViewContext<PlaybackActivityAttributes>) -> some View {
     let state = context.state
-    return VStack(alignment: .leading, spacing: 8) {
+    return VStack(alignment: .leading, spacing: 7) {
       HStack(spacing: 10) {
         artwork(state)
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 2) {
+          HStack(spacing: 4) {
+            appIcon(size: 13)
+            Text("K酱")
+              .font(.system(size: 10, weight: .semibold))
+              .foregroundStyle(.secondary)
+          }
           Text(state.title)
             .font(.system(size: 14, weight: .semibold))
             .lineLimit(1)
@@ -55,7 +53,6 @@ struct PlaybackWidget: Widget {
             .lineLimit(2)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        controls(context)
       }
       if state.duration > 0 {
         HStack(spacing: 8) {
@@ -66,6 +63,7 @@ struct PlaybackWidget: Widget {
             .accessibilityLabel("总时长 \(durationLabel(state.duration))")
         }
       }
+      controls(context)
     }
     .frame(maxWidth: .infinity, alignment: .leading)
   }
@@ -87,10 +85,13 @@ struct PlaybackWidget: Widget {
 
   private func artwork(_ state: PlaybackActivityAttributes.ContentState) -> some View {
     Group {
-      if let data = state.artwork, let image = UIImage(data: data, scale: 2) {
+      if let encoded = state.artwork, let data = Data(base64Encoded: encoded),
+         let image = UIImage(data: data, scale: 2) {
         Image(uiImage: image).resizable().scaledToFill()
       } else {
-        appIcon(size: 24)
+        Image(systemName: "film")
+          .font(.system(size: 15))
+          .foregroundStyle(.secondary)
           .frame(width: 40, height: 52)
           .background(.secondary.opacity(0.14))
       }
@@ -120,29 +121,40 @@ struct PlaybackWidget: Widget {
   @ViewBuilder
   private func controls(_ context: ActivityViewContext<PlaybackActivityAttributes>) -> some View {
     if #available(iOS 17.0, *) {
-      HStack(spacing: 6) {
+      HStack(spacing: 26) {
+        skipButton(context, previous: true)
         Button(intent: PlaybackControlIntent(
           session: context.attributes.session, action: context.state.isPlaying ? "pause" : "play"
         )) {
           Image(systemName: context.state.isPlaying ? "pause.fill" : "play.fill")
             .font(.system(size: 16, weight: .semibold))
             .foregroundStyle(.white)
-            .frame(width: 38, height: 38)
+            .frame(width: 34, height: 34)
             .background(Color(uiColor: .systemRed), in: Circle())
         }
         .accessibilityLabel(context.state.isPlaying ? "暂停" : "播放")
-        Button(intent: PlaybackControlIntent(session: context.attributes.session, action: "next")) {
-          Image(systemName: "forward.end.fill")
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(.primary)
-            .frame(width: 34, height: 34)
-            .background(.primary.opacity(0.12), in: Circle())
-        }
-        .accessibilityLabel("下一集")
-        .disabled(!context.state.canNext)
-        .opacity(context.state.canNext ? 1 : 0.4)
+        skipButton(context, previous: false)
       }
+      .frame(maxWidth: .infinity)
       .buttonStyle(.plain)
     }
+  }
+
+  @available(iOS 17.0, *)
+  private func skipButton(
+    _ context: ActivityViewContext<PlaybackActivityAttributes>, previous: Bool
+  ) -> some View {
+    let enabled = previous ? context.state.canPrevious : context.state.canNext
+    return Button(intent: PlaybackControlIntent(
+      session: context.attributes.session, action: previous ? "previous" : "next"
+    )) {
+      Image(systemName: previous ? "backward.end.fill" : "forward.end.fill")
+        .font(.system(size: 13, weight: .semibold))
+        .frame(width: 34, height: 34)
+        .background(.primary.opacity(0.12), in: Circle())
+    }
+    .accessibilityLabel(previous ? "上一集" : "下一集")
+    .disabled(!enabled)
+    .opacity(enabled ? 1 : 0.4)
   }
 }

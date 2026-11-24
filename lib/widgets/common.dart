@@ -42,6 +42,7 @@ class KCover extends StatefulWidget {
   final double radius;
   /// Bangumi 条目 id：用于走「镜像同域图片端点」这一最稳候选
   final int subjectId;
+  final ValueChanged<ImageProvider>? onImageReady;
   const KCover({
     super.key,
     required this.url,
@@ -49,6 +50,7 @@ class KCover extends StatefulWidget {
     this.height,
     this.radius = K.radiusSm,
     this.subjectId = 0,
+    this.onImageReady,
   });
 
   @override
@@ -411,6 +413,12 @@ class _KCoverState extends State<KCover> {
                     cacheWidth: cacheW,
                     cacheHeight: cacheH,
                     headers: const {'User-Agent': BangumiApi.userAgent},
+                    frameBuilder: widget.onImageReady == null ? null : (context, child, frame, _) {
+                      if (frame == 0 && context.widget is Image) {
+                        widget.onImageReady?.call((context.widget as Image).image);
+                      }
+                      return child;
+                    },
                     loadingBuilder: (_, child, progress) {
                       if (progress == null) return child;
                       return Container(

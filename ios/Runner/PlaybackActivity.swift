@@ -11,11 +11,12 @@ struct PlaybackActivityAttributes: ActivityAttributes {
     let episode: String
     let isPlaying: Bool
     let canNext: Bool
+    let canPrevious: Bool
     let position: Double
     let duration: Double
     let rate: Double
     let updatedAt: Date
-    let artwork: Data?
+    let artwork: String?
   }
 }
 

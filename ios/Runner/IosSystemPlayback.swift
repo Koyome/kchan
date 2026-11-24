@@ -15,6 +15,7 @@ final class IosSystemPlayback {
     var playing: Bool
     var rate: Double
     var canNext: Bool
+    var canPrevious: Bool
     let updatedAt = Date()
   }
 
@@ -24,8 +25,8 @@ final class IosSystemPlayback {
   private var generation: Int?
   private var session = UUID().uuidString
   private var snapshot: Snapshot?
-  private var artwork: UIImage?
-  private var thumbnail: Data?
+  private var artwork: MPMediaItemArtwork?
+  private var thumbnail: String?
   private var artworkTask: Task<Void, Never>?
   private var liveActivity: Any?
   private var liveTask: Task<Void, Never>?
@@ -40,6 +41,7 @@ final class IosSystemPlayback {
     register(commands.pauseCommand, action: "pause")
     register(commands.togglePlayPauseCommand, action: "toggle")
     register(commands.nextTrackCommand, action: "next")
+    register(commands.previousTrackCommand, action: "previous")
     register(commands.changePlaybackPositionCommand, action: "seek")
     configureCommands()
     PlaybackIntentBridge.dispatch = { [weak self] session, action in
@@ -80,17 +82,20 @@ final class IosSystemPlayback {
         title: args["title"] as? String ?? "K酱",
         episode: args["episode"] as? String ?? "",
         position: duration > 0 ? min(position, duration) : position,
-        duration: duration, playing: playing, rate: rate, canNext: args["canNext"] as? Bool == true
+        duration: duration, playing: playing, rate: rate,
+        canNext: args["canNext"] as? Bool == true, canPrevious: args["canPrevious"] as? Bool == true
       )
       publish()
-      if artwork == nil && artworkTask == nil, let covers = args["covers"] as? [String] {
-        fetchArtwork(covers)
+    case "artwork":
+      if let bytes = args["artwork"] as? FlutterStandardTypedData, bytes.data.count <= 2_000_000 {
+        setArtwork(bytes.data)
       }
     case "suspend":
       generation = nil
       snapshot?.playing = false
       snapshot?.rate = 0
       snapshot?.canNext = false
+      snapshot?.canPrevious = false
       publish()
     case "clear":
       clear()
@@ -127,15 +132,18 @@ final class IosSystemPlayback {
     commands.pauseCommand.isEnabled = available
     commands.togglePlayPauseCommand.isEnabled = available
     commands.nextTrackCommand.isEnabled = available && snapshot?.canNext == true
+    commands.previousTrackCommand.isEnabled = available && snapshot?.canPrevious == true
     commands.changePlaybackPositionCommand.isEnabled = available && (snapshot?.duration ?? 0) > 0
   }
 
   private func send(_ requested: String, seconds: Double? = nil) {
     guard let owner, let generation, let snapshot else { return }
     let action = requested == "toggle" ? (snapshot.playing ? "pause" : "play") : requested
-    guard ["play", "pause", "next", "seek"].contains(action),
-          action != "next" || snapshot.canNext else { return }
-    if action == "play" || action == "next" { activateAudio() }
+    let switching = action == "next" || action == "previous"
+    guard ["play", "pause", "next", "previous", "seek"].contains(action),
+          action != "next" || snapshot.canNext,
+          action != "previous" || snapshot.canPrevious else { return }
+    if action == "play" || switching { activateAudio() }
     var args: [String: Any] = ["owner": owner, "generation": generation]
     if let seconds, seconds.isFinite, action == "seek" {
       args["positionMs"] = Int((min(max(0, seconds), snapshot.duration) * 1000).rounded())
@@ -146,9 +154,9 @@ final class IosSystemPlayback {
       UIApplication.shared.endBackgroundTask(task)
       task = .invalid
     }
-    // A remote next command can briefly leave the player without an audio stream.
-    if action == "next" {
-      task = UIApplication.shared.beginBackgroundTask(withName: "Kchan next episode") { finishTask() }
+    // Switching episodes can briefly leave the player without an audio stream.
+    if switching {
+      task = UIApplication.shared.beginBackgroundTask(withName: "Kchan switch episode") { finishTask() }
     }
     channel.invokeMethod(action, arguments: args) { _ in
       DispatchQueue.main.async { finishTask() }
@@ -167,9 +175,7 @@ final class IosSystemPlayback {
       MPNowPlayingInfoPropertyDefaultPlaybackRate: 1,
     ]
     if snapshot.duration > 0 { info[MPMediaItemPropertyPlaybackDuration] = snapshot.duration }
-    if let artwork {
-      info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: artwork.size) { _ in artwork }
-    }
+    if let artwork { info[MPMediaItemPropertyArtwork] = artwork }
     MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     if #available(iOS 16.1, *) { publishActivity(snapshot) }
   }
@@ -179,7 +185,7 @@ final class IosSystemPlayback {
     let state = PlaybackActivityAttributes.ContentState(
       title: String(String.UnicodeScalarView(snapshot.title.unicodeScalars.prefix(64))),
       episode: String(String.UnicodeScalarView(snapshot.episode.unicodeScalars.prefix(64))),
-      isPlaying: snapshot.playing, canNext: snapshot.canNext,
+      isPlaying: snapshot.playing, canNext: snapshot.canNext, canPrevious: snapshot.canPrevious,
       position: snapshot.position, duration: snapshot.duration, rate: snapshot.rate,
       updatedAt: snapshot.updatedAt, artwork: thumbnail
     )
@@ -248,29 +254,18 @@ final class IosSystemPlayback {
     }
   }
 
-  private func fetchArtwork(_ covers: [String]) {
+  private func setArtwork(_ data: Data) {
     let expected = session
+    artworkTask?.cancel()
     artworkTask = Task {
-      for value in covers {
-        guard !Task.isCancelled, let url = URL(string: value), url.scheme == "https" else { continue }
-        do {
-          var request = URLRequest(url: url, timeoutInterval: 4)
-          request.setValue("kchan/2.3.2 (https://github.com/Koyome/kchan)", forHTTPHeaderField: "User-Agent")
-          let (data, response) = try await URLSession.shared.data(for: request)
-          guard !Task.isCancelled, session == expected, owner != nil,
-                (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 2_000_000
-          else { continue }
-          let decoded = await Task.detached(priority: .utility) {
-            Self.decodeArtwork(data)
-          }.value
-          guard !Task.isCancelled, session == expected, owner != nil,
-                let decoded else { continue }
-          artwork = decoded.image
-          thumbnail = decoded.thumbnail
-          publish()
-          return
-        } catch { continue }
-      }
+      let decoded = await Task.detached(priority: .utility) {
+        Self.decodeArtwork(data)
+      }.value
+      guard !Task.isCancelled, session == expected, owner != nil, let decoded else { return }
+      let image = decoded.image
+      artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+      thumbnail = decoded.thumbnail?.base64EncodedString()
+      publish()
     }
   }
 

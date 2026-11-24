@@ -832,6 +832,8 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
         ],
       );
 
+  ImageProvider? _shownPoster;
+
   Widget _androidPosterHeader() {
     final subject = _detail ?? _verifiedRating ?? widget.initial;
     if (subject == null) return const SliverToBoxAdapter();
@@ -865,6 +867,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
                       height: coverWidth * 1.4,
                       radius: 12,
                       subjectId: subject.id,
+                      onImageReady: useIosPresentation ? (image) => _shownPoster = image : null,
                     ),
                     const SizedBox(width: 16),
                     Expanded(child: _ratingMetadata(subject, colors)),
@@ -2028,6 +2031,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
     return MaterialPageRoute(
       builder: (_) => PlayerPage(
         subject: subject,
+        poster: _shownPoster,
         rule: agg.source.rule,
         pageUrl: se.pageUrl,
         episodeTitle: se.title,

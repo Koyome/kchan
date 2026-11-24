@@ -4,7 +4,7 @@
 
 1. 登录 GitHub 上有测试仓库权限的账号，打开 [K酱 iOS Actions](https://github.com/Koyome/kchan-ios-ci/actions/workflows/ios.yml)。
 2. 打开最近一次绿色构建，在页面底部下载 `Kchan-iOS-unsigned`。
-3. 解压外层 ZIP，拿到文件名含版本号和构建号的 IPA。同目录的 `.sha256` 可用于校验。Windows 上可以运行 `Get-FileHash -Algorithm SHA256 .\Kchan-iOS-v2.3.2-b48_no_sign.ipa`。
+3. 解压外层 ZIP，拿到文件名含版本号和构建号的 IPA。同目录的 `.sha256` 可用于校验。Windows 上可以运行 `Get-FileHash -Algorithm SHA256 .\Kchan-iOS-v2.3.2-b49_no_sign.ipa`。
 
 需要重新构建时，在同一页面点 **Run workflow**，选 `main`，再点 **Run workflow**。流程用 GitHub 的 macOS runner 编译 iPhone 和 iPad 共用的 arm64 包，最低系统要求为 iOS 或 iPadOS 15。
 
@@ -22,7 +22,7 @@
 
 首次测试优先确认启动、标签搜索和返回、线路解析、连续切集、续播和弹幕。测试包默认启用弹弹play 开放弹幕网络和 B 站弹幕，也可以在 **我的 → 设置 → 弹幕** 配置自己的弹弹play 凭证。[弹弹play 官网](https://www.dandanplay.com/)
 
-开始播放后，下拉控制中心可以查看封面、剧集和进度，操作播放、暂停和下一集。在支持灵动岛的 iPhone 上长按灵动岛可展开播放栏。活动内按钮需要 iOS 17 或更新版本。退出播放器或播放结束且没有继续播放时，系统播放栏会清除。
+开始播放后，下拉控制中心可以查看封面、剧集和进度，操作播放、暂停、上一集和下一集。在支持灵动岛的 iPhone 上长按灵动岛可展开播放栏。活动内按钮需要 iOS 17 或更新版本。退出播放器或播放结束且没有继续播放时，系统播放栏会清除。
 
 播放器提供 AirPlay。DLNA 组播需要 Apple 的额外签名权限，此自签包默认关闭 DLNA。
 

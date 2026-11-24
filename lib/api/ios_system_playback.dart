@@ -1,10 +1,12 @@
 import 'dart:async';
 
+import 'package:flutter/painting.dart';
 import 'package:flutter/services.dart';
 
 import '../models.dart';
 import 'bangumi_api.dart';
 import 'diag_log.dart';
+import 'playback_artwork.dart';
 
 typedef IosPlaybackSnapshot = ({
   String episode,
@@ -14,17 +16,19 @@ typedef IosPlaybackSnapshot = ({
   bool playing,
   bool buffering,
   bool canNext,
+  bool canPrevious,
 });
 
 /// One owner per player page. Stale controls must never reach a newer player.
 class IosSystemPlayback {
-  IosSystemPlayback(this.subject, this.onCommand);
+  IosSystemPlayback(this.subject, this.onCommand, {this.poster});
 
   static const _channel = MethodChannel('me.koyome.kchan/ios_system_playback');
   static int _nextOwner = 0;
   static IosSystemPlayback? _active;
 
   final Subject subject;
+  final ImageProvider? poster;
   final Future<void> Function(String command, int generation, int? positionMs)
   onCommand;
   final int _owner = ++_nextOwner;
@@ -32,6 +36,9 @@ class IosSystemPlayback {
   int? _generation;
   int? _finishedGeneration;
   int _lastSentAt = 0;
+  int _artworkSession = 0;
+  bool _artworkRequested = false;
+  Uint8List? _artwork;
   IosPlaybackSnapshot? _last;
 
   Future<void> prepare(int generation) async {
@@ -62,19 +69,16 @@ class IosSystemPlayback {
           previous.playing == state.playing &&
           previous.buffering == state.buffering &&
           previous.canNext == state.canNext &&
+          previous.canPrevious == state.canPrevious &&
           previous.speed == state.speed &&
           (previous.positionMs == state.positionMs ||
-              (elapsed < 15000 &&
+              (elapsed < 60000 &&
                   (state.positionMs - predicted).abs() < 1800))) {
         return;
       }
     }
     _last = state;
     _lastSentAt = now;
-    final cover = subject.images.cover;
-    final url = cover.isEmpty && subject.id > 0
-        ? 'https://api.bgm.tv/v0/subjects/${subject.id}/image?type=common'
-        : cover;
     unawaited(
       _send('sync', {
         'generation': generation,
@@ -86,13 +90,57 @@ class IosSystemPlayback {
         'playing': state.playing,
         'buffering': state.buffering,
         'canNext': state.canNext,
-        if (previous == null)
-          'covers': ImageProxy.candidates(
-            url,
-            subjectId: subject.id,
-          ),
+        'canPrevious': state.canPrevious,
       }),
     );
+    if (state.playing && !_artworkRequested) {
+      _artworkRequested = true;
+      unawaited(_publishArtwork(_artworkSession));
+    }
+  }
+
+  Future<void> _publishArtwork(int session) async {
+    bool current() => _active == this && _artworkSession == session;
+    if (_artwork == null) {
+      final images = subject.images;
+      final urls = {
+        images.cover,
+        images.medium,
+        if (subject.id > 0)
+          'https://api.bgm.tv/v0/subjects/${subject.id}/image?type=common',
+      };
+      final providers = [
+        if (poster != null) poster!,
+        for (final url in urls.where((url) => url.isNotEmpty))
+          for (final candidate in ImageProxy.candidates(
+            url,
+            subjectId: subject.id,
+          ))
+            ResizeImage(
+              NetworkImage(
+                candidate,
+                headers: const {'User-Agent': BangumiApi.userAgent},
+              ),
+              width: 256,
+              height: 256,
+              policy: ResizeImagePolicy.fit,
+            ),
+      ];
+      for (final provider in providers.toSet()) {
+        if (!current()) return;
+        try {
+          final bytes = await readPlaybackArtwork(provider);
+          if (!current()) return;
+          if (bytes == null) continue;
+          _artwork = bytes;
+          break;
+        } catch (_) {
+          // A failed poster URL can fall back to Bangumi's other image endpoints.
+        }
+      }
+    }
+    if (current() && _artwork != null)
+      await _send('artwork', {'artwork': _artwork});
   }
 
   void suspend() {
@@ -113,6 +161,8 @@ class IosSystemPlayback {
     _finishedGeneration = null;
     if (_active != this) return;
     _active = null;
+    _artworkSession++;
+    _artworkRequested = false;
     _generation = null;
     _last = null;
     _channel.setMethodCallHandler(null);

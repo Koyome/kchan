@@ -45,6 +45,7 @@ import '../widgets/solar_icon.dart';
 
 class PlayerPage extends StatefulWidget {
   final Subject subject;
+  final ImageProvider? poster;
   final KazumiRule? rule; // 播放源规则（需要解析时提供）
   final String? pageUrl; // 源站播放页
   final String? playUrl; // 已有直链（历史续播）
@@ -82,6 +83,7 @@ class PlayerPage extends StatefulWidget {
   const PlayerPage({
     super.key,
     required this.subject,
+    this.poster,
     this.rule,
     this.pageUrl,
     this.playUrl,
@@ -452,7 +454,7 @@ class _PlayerPageState extends State<PlayerPage> {
       ? AndroidPlaybackNotification(widget.subject, _onNotificationCommand)
       : null;
   late final IosSystemPlayback? _iosSystemPlayback = _isIos
-      ? IosSystemPlayback(widget.subject, _onIosSystemCommand)
+      ? IosSystemPlayback(widget.subject, _onIosSystemCommand, poster: widget.poster)
       : null;
   bool _notificationNextPending = false;
   IosWebViewResolver? _iosResolver;
@@ -576,6 +578,13 @@ class _PlayerPageState extends State<PlayerPage> {
   /// 真正隐藏/恢复。
   void _toggleDanmaku() {
     final on = !_danmakuStyle.enabled;
+    final controller = _controller;
+    if (_isIos && on && controller != null) {
+      _danmakuClock.value = (
+        positionMs: controller.position.inMilliseconds,
+        playing: controller.isPlaying,
+      );
+    }
     setState(() {
       _danmakuStyle = _danmakuStyle.copyWith(enabled: on);
     });
@@ -818,6 +827,9 @@ class _PlayerPageState extends State<PlayerPage> {
       playing: controller.isPlaying && !controller.isCompleted,
       buffering: controller.isBuffering,
       canNext: _canSkipForSystem,
+      canPrevious: (_epSort > 1 && widget.crossEpisode != null) ||
+          _currentEpisodes.any((episode) => episode.sort < _epSort) ||
+          _lines.any((line) => line.episodes.any((episode) => episode.sort == _epSort - 1)),
     ));
   }
 
@@ -847,12 +859,13 @@ class _PlayerPageState extends State<PlayerPage> {
           await controller.play();
         case 'pause':
           await controller.pause();
+        case 'previous':
         case 'next':
           if (_notificationNextPending) return;
           _notificationNextPending = true;
           _autoNextTimer?.cancel();
           try {
-            await _jumpEpisode(1);
+            await _jumpEpisode(command == 'previous' ? -1 : 1);
           } finally {
             _notificationNextPending = false;
           }
@@ -2024,6 +2037,7 @@ class _PlayerPageState extends State<PlayerPage> {
   void _listenToPlayback(VideoHandle controller) {
     final traceRun = _adTracePlaybackId;
     var firstPositionLogged = false;
+    if (_isIos) _iosBuffering.value = controller.isBuffering && !controller.hasError;
     controller.addListener(() {
       if (!mounted || !identical(_controller, controller)) return;
       // 记录位置，供「断流重试」续播
@@ -2046,6 +2060,7 @@ class _PlayerPageState extends State<PlayerPage> {
         buffering: controller.isBuffering,
       );
       _syncIosSystemPlayback(controller);
+      if (_isIos) _iosBuffering.value = controller.isBuffering && !controller.hasError;
       final keepAwake = playing && (!_isIos || _lifecycle.state != AppLifecycleState.paused);
       if (keepAwake != _keepScreenOn) {
         _keepScreenOn = keepAwake;
@@ -2054,7 +2069,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
       // 仅刷新弹幕子树：整页 setState 会重建视频 Stack、手势、控制栏，
       // 高频 position 回调下尤其容易造成卡顿。播放/暂停也由同一时钟驱动。
-      if (_danmakus.isNotEmpty) {
+      if (_danmakus.isNotEmpty && (!_isIos || _danmakuStyle.enabled)) {
         final next = (positionMs: controller.position.inMilliseconds,
             playing: controller.isPlaying);
         if (next != _danmakuClock.value) _danmakuClock.value = next;
@@ -2687,12 +2702,12 @@ class _PlayerPageState extends State<PlayerPage> {
 
   /// 每秒汇总一次「已缓存区间」：磁盘分片（跨实例持久）+ mpv 当前窗口。
   void _startRangePolling() {
-    if (!_useMediaCache || !_canProbePlayerUi) return;
+    if (!_useMediaCache || !_canProbePlayerUi || (_isIos && !_iosRangeVisible)) return;
     _rangeTimer?.cancel();
     final probeClock = Stopwatch()..start();
     ({int wallMs, int positionMs, double speed})? lastSample;
-    _rangeTimer = Timer.periodic(const Duration(seconds: 1), (_) async {
-      if (!mounted) return;
+    Future<void> poll() async {
+      if (!mounted || !_canProbePlayerUi || (_isIos && !_iosRangeVisible)) return;
       final c = _controller;
       if (c == null) return;
       // 用实际时间和倍速计算预计推进量，正常的 2 倍速不会打成跳进度。
@@ -2742,7 +2757,8 @@ class _PlayerPageState extends State<PlayerPage> {
           ));
         }
       } catch (_) {}
-      if (!mounted || !_canProbePlayerUi || !identical(c, _controller)) return;
+      if (!mounted || !_canProbePlayerUi || (_isIos && !_iosRangeVisible) ||
+          !identical(c, _controller)) return;
       final merged = _mergeRanges(ranges);
       if (!_sameRanges(merged, _cachedRanges.value)) {
         _cachedRanges.value = merged;
@@ -2756,6 +2772,32 @@ class _PlayerPageState extends State<PlayerPage> {
             '${(bytes / 1024 / 1024).toStringAsFixed(1)}MB · '
             '区间 ${merged.length} 段');
       }
+    }
+    _rangeTimer = Timer.periodic(const Duration(seconds: 1), (_) => unawaited(poll()));
+    if (_isIos) unawaited(poll());
+  }
+
+  bool _iosRangeVisible = false;
+  final ValueNotifier<bool> _iosBuffering = ValueNotifier(false);
+  static const _bufferingIndicator = IgnorePointer(
+    child: Center(
+      child: SizedBox(
+        width: 42,
+        height: 42,
+        child: KLoadingMark(color: Colors.white70, strokeWidth: 2.5),
+      ),
+    ),
+  );
+
+  void _updateIosRangeVisibility(bool visible) {
+    if (!_isIos || visible == _iosRangeVisible) return;
+    _iosRangeVisible = visible;
+    if (!visible) {
+      _rangeTimer?.cancel();
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !_disposed) _startRangePolling();
     });
   }
 
@@ -2785,15 +2827,23 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
 
+  ({double episode, int id, int position, int duration})? _lastIosSavedProgress;
+
   void _saveProgress() {
     final c = _controller;
     if (c == null || !c.initialized) return;
     final pos = c.position.inMilliseconds;
     final dur = c.duration.inMilliseconds;
+    if (_isIos) {
+      final progress = (episode: _epSort, id: _epId, position: pos, duration: dur);
+      if (progress == _lastIosSavedProgress) return;
+      _lastIosSavedProgress = progress;
+    }
     // 【v2.1.17】必须写「当前正在播的这一集」，不能写打开页面时那一集
     Store.progress.updatePosition(widget.subject, _epSort, _epId, pos);
     Store.history.touchPosition(widget.subject.id, _epSort, pos, dur);
-    if (dur > 0 && pos / dur > .8) {
+    if (dur > 0 && pos / dur > .8 &&
+        (!_isIos || !Store.progress.isWatched(widget.subject.id, _epSort))) {
       Store.progress.markWatched(widget.subject, _epSort, epId: _epId);
     }
   }
@@ -3823,6 +3873,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _danmakuGeneration++;
     _danmakuApi.dispose();
     _danmakuClock.dispose();
+    _iosBuffering.dispose();
     // 【v2.1.16】缓存区间轮询与通知器
     _rangeTimer?.cancel();
     _rangeTimer = null;
@@ -3845,6 +3896,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final portrait = MediaQuery.orientationOf(context) == Orientation.portrait;
     // 【v2.1.12】全屏（横屏）时不使用「视频+选集」布局，避免选集和线路碍事
     final stacked = _isMobile && portrait && !_landscape;
+    _updateIosRangeVisibility(!stacked && _showUi && !_locked && _stage == _Stage.playing);
 
     if (stacked) {
       return Scaffold(
@@ -4379,19 +4431,18 @@ class _PlayerPageState extends State<PlayerPage> {
                       ),
                     ),
                   // 缓冲指示（v1.5.0：播放中卡顿转圈可见）
-                  ListenableBuilder(
+                  if (_isIos)
+                    ValueListenableBuilder<bool>(
+                      valueListenable: _iosBuffering,
+                      builder: (_, buffering, child) =>
+                          buffering ? child! : const SizedBox.shrink(),
+                      child: _bufferingIndicator,
+                    )
+                  else ListenableBuilder(
                     listenable: c,
-                    builder: (_, __) {
-                      if (!c.isBuffering || c.hasError) return const SizedBox.shrink();
-                      return const IgnorePointer(
-                        child: Center(
-                          child: SizedBox(
-                            width: 42, height: 42,
-                            child: KLoadingMark(color: Colors.white70, strokeWidth: 2.5),
-                          ),
-                        ),
-                      );
-                    },
+                    builder: (_, child) => c.isBuffering && !c.hasError
+                        ? child! : const SizedBox.shrink(),
+                    child: _bufferingIndicator,
                   ),
                   // 长按 2× 徽标
                   if (_longPressBoost)
