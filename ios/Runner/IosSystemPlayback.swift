@@ -177,7 +177,8 @@ final class IosSystemPlayback {
   @available(iOS 16.1, *)
   private func publishActivity(_ snapshot: Snapshot) {
     let state = PlaybackActivityAttributes.ContentState(
-      title: String(snapshot.title.prefix(64)), episode: String(snapshot.episode.prefix(64)),
+      title: String(String.UnicodeScalarView(snapshot.title.unicodeScalars.prefix(64))),
+      episode: String(String.UnicodeScalarView(snapshot.episode.unicodeScalars.prefix(64))),
       isPlaying: snapshot.playing, canNext: snapshot.canNext,
       position: snapshot.position, duration: snapshot.duration, rate: snapshot.rate,
       updatedAt: snapshot.updatedAt, artwork: thumbnail
@@ -261,7 +262,8 @@ final class IosSystemPlayback {
                 let source = CGImageSourceCreateWithData(data as CFData, nil),
                 let large = Self.image(source, maxPixels: 280) else { continue }
           artwork = large
-          for size in [48, 36, 28] {
+          // The same artwork is also used in the 18-point minimal presentation.
+          for size in [36, 28] {
             if let jpeg = Self.image(source, maxPixels: size)?.jpegData(compressionQuality: 0.4),
                jpeg.count <= 1800 {
               thumbnail = jpeg

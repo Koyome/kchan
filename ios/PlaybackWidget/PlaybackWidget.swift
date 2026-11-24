@@ -60,7 +60,7 @@ struct PlaybackWidget: Widget {
     _ state: PlaybackActivityAttributes.ContentState, width: CGFloat, height: CGFloat
   ) -> some View {
     Group {
-      if let data = state.artwork, let image = UIImage(data: data) {
+      if let data = state.artwork, let image = UIImage(data: data, scale: 2) {
         Image(uiImage: image).resizable().scaledToFill()
       } else {
         Image(systemName: "play.rectangle").font(.caption)
