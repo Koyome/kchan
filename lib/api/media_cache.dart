@@ -51,6 +51,7 @@ import 'package:path_provider/path_provider.dart';
 import 'ad_detect.dart';
 import 'ad_probe.dart';
 import 'ad_trace_playlist.dart';
+import 'ad_playback_log.dart';
 import 'diag_log.dart' show kLog;
 import '../store/local_store.dart';
 import 'playback_probe.dart';
@@ -158,6 +159,75 @@ class MediaCache {
   final Map<String, int> _probeFetches = {};
   final _adTracePlaylists = <String, ({int key, AdTracePlaylist trace})>{};
   int _adTraceReadOrder = 0;
+  int _nextAdLogId = 0;
+  final _adLogs = <String, EpisodeAdReport>{};
+
+  String trackAdPlayback(String url, EpisodeAdReport report) {
+    final id = (++_nextAdLogId).toString();
+    _adLogs[id] = report;
+    final uri = Uri.parse(url);
+    return uri.replace(queryParameters: {...uri.queryParameters, 'adlog': id}).toString();
+  }
+
+  void stopAdTracking(EpisodeAdReport? report) {
+    if (report != null) _adLogs.removeWhere((_, value) => identical(value, report));
+  }
+
+  /// Used only for HLS the player opened directly. This sample can differ
+  /// from the player's manifest, so its results never claim removal.
+  Future<void> sampleDirectAdPlaylist(
+    String url,
+    Map<String, String> headers,
+    EpisodeAdReport report, {
+    required bool Function() isCurrent,
+  }) async {
+    final initial = Uri.tryParse(url);
+    if (initial == null || !['http', 'https'].contains(initial.scheme)) return;
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
+    Future<({String text, Uri base})> read(Uri uri) async {
+      final req = await client.getUrl(uri);
+      headers.forEach((name, value) {
+        if (uri.origin != initial.origin &&
+            ['authorization', 'cookie', 'proxy-authorization'].contains(name.toLowerCase())) return;
+        req.headers.set(name, value);
+      });
+      final response = await req.close();
+      if (response.statusCode != HttpStatus.ok) throw const FormatException('playlist response');
+      final bytes = <int>[];
+      await for (final part in response) {
+        if (bytes.length + part.length > 1024 * 1024) {
+          throw const FormatException('playlist sample too large');
+        }
+        bytes.addAll(part);
+      }
+      final text = utf8.decode(bytes, allowMalformed: true);
+      if (!text.trimLeft().startsWith('#EXTM3U')) throw const FormatException('not HLS');
+      return (text: text, base: _responseUrl(uri, response));
+    }
+    try {
+      var sample = await read(initial).timeout(const Duration(seconds: 5));
+      if (!isCurrent()) return;
+      final variant = RegExp(r'^#EXT-X-STREAM-INF:[^\r\n]*\r?\n([^\r\n#][^\r\n]*)',
+          multiLine: true).firstMatch(sample.text)?.group(1);
+      if (variant != null) {
+        final target = sample.base.resolve(variant.trim());
+        if (!['http', 'https'].contains(target.scheme)) throw const FormatException('not HTTP');
+        sample = await read(target).timeout(const Duration(seconds: 5));
+      }
+      final trace = AdTracePlaylist(sample.text, sample.base, const {});
+      if (!isCurrent()) return;
+      report.useRoute('HLS 直连 · 已做旁路抽查，实际播放清单无法确认');
+      if (trace.master || trace.segmentCount == 0) {
+        report.useRoute('HLS 直连 · 抽查未读到媒体分片，本集检测未完成');
+      } else {
+        report.record(trace, sample.base.host, '抽查不参与剔除', sample: true);
+      }
+    } catch (_) {
+      if (isCurrent()) report.useRoute('HLS 直连 · 清单抽查失败，本集检测未完成');
+    } finally {
+      client.close(force: true);
+    }
+  }
   final Set<String> _have = {}; // 磁盘上已存在的分片文件名
   int _totalBytes = 0;
   int _nextId = 1;
@@ -761,22 +831,33 @@ class MediaCache {
     } catch (e) {
       kLog('[去广告] 码率探针失败（本次不删）: $e');
     }
-    final body = _rewritePlaylist(
+    final logId = req.uri.queryParameters['adlog'];
+    final report = _adLogs[logId];
+    final rewritten = _rewritePlaylist(
       playlist,
       t,
       rawLines,
       probeAdSegs: probeAdSegs,
       verification: await verification ?? emptyAdVerification,
+      adLogId: report == null ? null : logId,
+      adReport: report,
     );
     final res = req.response;
     res.headers.contentType =
         ContentType('application', 'vnd.apple.mpegurl', charset: 'utf-8');
     res.headers.set('Access-Control-Allow-Origin', '*');
     res.headers.set('Cache-Control', 'no-cache');
-    final bytes = utf8.encode(body);
+    final bytes = utf8.encode(rewritten.body);
     res.contentLength = bytes.length;
     res.add(bytes);
     await res.close();
+    if (report != null && identical(_adLogs[logId], report)) {
+      try {
+        rewritten.log?.call();
+      } catch (_) {
+        // Diagnostics must not change the response served to the player.
+      }
+    }
   }
 
   /// 拉播放列表（10 秒内同 URL 复用，避免 mpv 频繁刷新打爆源站）
@@ -961,12 +1042,14 @@ class MediaCache {
     return out;
   }
 
-  String _rewritePlaylist(
+  ({String body, void Function()? log}) _rewritePlaylist(
     _Playlist playlist,
     _Target owner,
     List<String> rawLines, {
     Set<int>? probeAdSegs,
     required AdVerification verification,
+    String? adLogId,
+    EpisodeAdReport? adReport,
   }) {
     final text = playlist.text;
     final base = playlist.base;
@@ -1201,6 +1284,15 @@ class MediaCache {
     }
 
     final adCandidates = dropSeg.length;
+    final loggedDetection = adReport == null ? null : <int, String>{
+      for (final i in dropSeg)
+        segs[i].uriIdx: '过滤规则命中',
+      for (final i in probeAdSegs ?? const <int>{})
+        if (i >= 0 && i < segs.length && dropSeg.contains(i))
+          segs[i].uriIdx: '码率探针命中',
+      for (final i in verification.candidates) i: '疑似已知素材（需内容校验）',
+      for (final i in verification.removed) i: '已核验的广告分片',
+    };
     var dropDecision = isVod ? 'vod' : 'slidingWindow';
     final filterEnabled = Store.settings.adFilterEnabled;
     // 只在点播（有 ENDLIST）里剔除：直播列表一直在变，删了会破坏时间轴
@@ -1317,7 +1409,7 @@ class MediaCache {
       if (isSub) {
         _childOf[owner.id] = id;
         traceChildren?.add(id);
-        out.add('/p/$id');
+        out.add(adLogId == null ? '/p/$id' : '/p/$id?adlog=$adLogId');
       } else {
         out.add('/s/$id');
         final idx = segs.indexWhere((s) => s.uriIdx == i);
@@ -1343,7 +1435,21 @@ class MediaCache {
         '${droppedSec > 0 ? " / 剔除 ${droppedSec}s → 剩 ${kept.length} 片" : " / 未发现广告块"}');
     // 播放列表已就绪 → 立刻开始高并发预取
     _maybeStartPrefetch(owner.id, isVod: isVod);
-    return out.join('\n');
+    return (
+      body: out.join('\n'),
+      log: adReport == null ? null : () {
+        final decision = switch (dropDecision) {
+          'disabled' => '广告过滤已关闭',
+          'slidingWindow' => '流式清单，保留时间轴',
+          'durationLimit' => '启发式命中超过时长保护上限',
+          _ => '广告过滤已开启',
+        };
+        adReport.record(
+          AdTracePlaylist(text, base, toDrop, detectedLines: loggedDetection!),
+          base.host, decision,
+        );
+      },
+    );
   }
 
   String _rewriteUriAttr(String line, _Target owner, Uri base,
