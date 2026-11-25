@@ -1,10 +1,16 @@
 # K酱 iOS 构建和安装
 
+## 当前主版本
+
+iPhone 和 iPad 当前主版本为 **V2.3.2 b51**，从 [K酱官网下载](https://kchan.top/)。
+
 ## 下载测试包
+
+**V2.3.2 b56** 是广告过滤测试版。
 
 1. 登录 GitHub 上有测试仓库权限的账号，打开 [K酱 iOS Actions](https://github.com/Koyome/kchan-ios-ci/actions/workflows/ios.yml)。
 2. 打开最近一次绿色构建，在页面底部下载 `Kchan-iOS-unsigned`。
-3. 解压外层 ZIP，拿到文件名含版本号和构建号的 IPA。同目录的 `.sha256` 可用于校验。Windows 上可以运行 `Get-FileHash -Algorithm SHA256 .\Kchan-iOS-v2.3.2-b52_no_sign.ipa`。
+3. 解压外层 ZIP，拿到文件名含版本号和构建号的 IPA。同目录的 `.sha256` 可用于校验。Windows 上可以运行 `Get-FileHash -Algorithm SHA256 .\Kchan-iOS-v2.3.2-b56_no_sign.ipa`。
 
 需要重新构建时，在同一页面点 **Run workflow**，选 `main`，再点 **Run workflow**。流程用 GitHub 的 macOS runner 编译 iPhone 和 iPad 共用的 arm64 包，最低系统要求为 iOS 或 iPadOS 15。
 
