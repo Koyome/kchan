@@ -1147,11 +1147,16 @@ class MediaCache {
       // D. 播放列表明确声明的 CUE 区间仍由共享规则处理。
       final shared = detectAdRanges(text);
       if (shared.isNotEmpty) {
-        var acc = 0;
+        // Round the cumulative time like detectAdRanges, not each EXTINF.
+        var seconds = 0.0;
         for (var i = 0; i < segs.length; i++) {
-          final start = acc;
-          acc += segs[i].durMs;
-          if (shared.any((r) => start >= r.startMs && acc <= r.endMs)) {
+          final durationLine = segs[i].durIdx;
+          if (durationLine < 0) continue;
+          final startMs = (seconds * 1000).round();
+          seconds += _parseExtinfSeconds(entries[durationLine].raw);
+          final endMs = (seconds * 1000).round();
+          if (endMs > startMs &&
+              shared.any((r) => startMs >= r.startMs && endMs <= r.endMs)) {
             dropSeg.add(i);
           }
         }
@@ -1366,12 +1371,15 @@ class MediaCache {
     });
   }
 
-  static int _parseExtinfMs(String line) {
+  static int _parseExtinfMs(String line) =>
+      (_parseExtinfSeconds(line) * 1000).round();
+
+  static double _parseExtinfSeconds(String line) {
     final body = line.substring(line.indexOf(':') + 1);
     final comma = body.indexOf(',');
     final numStr = (comma >= 0 ? body.substring(0, comma) : body).trim();
-    final v = double.tryParse(numStr) ?? 4.0;
-    return (v * 1000).round();
+    final seconds = double.tryParse(numStr);
+    return seconds != null && seconds.isFinite ? seconds : 0;
   }
 
   static String? _resolve(String base, String rel) {

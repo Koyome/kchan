@@ -178,6 +178,21 @@ void main() {
     }
   });
 
+  test('多段小数时长累加后仍能准确剔除插播边界分片', () async {
+    manifests['/fractional-cue'] = [
+      _header.trimRight(),
+      for (var i = 0; i < 30; i++) '#EXTINF:4.0004,\nfirst$i.ts',
+      _insertion.trimRight(),
+      '#EXTINF:6,\nlast.ts',
+      _end,
+    ].join('\n');
+    final url = await prepare('/fractional-cue');
+    final paths = _mediaLines(await read(url));
+    expect(paths, hasLength(31));
+    expect(await read(url.resolve(paths[29])), '/first29.ts');
+    expect(await read(url.resolve(paths[30])), '/last.ts');
+  });
+
   test('代理兜底复用过滤后的原清单，分片和初始化地址回源', () async {
     manifests['/fallback'] =
         '${_header}#EXT-X-MAP:URI="init.mp4"\n'
