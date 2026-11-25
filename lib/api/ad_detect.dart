@@ -27,6 +27,36 @@ typedef _AdBlock = ({Set<int> lines, List<Uri>? fingerprintUrls});
 typedef AdVerification = ({Set<int> removed, Set<int> candidates});
 const emptyAdVerification = (removed: <int>{}, candidates: <int>{});
 
+final _dateRangeAttribute = RegExp(r'([A-Z0-9-]+)=("[^"]*"|[^,"]*)\s*(?:,|$)');
+
+/// AVPlayer schedules these separate assets itself. Drop only their metadata,
+/// including updates to the same ID, so the primary video keeps its timeline.
+Set<int> hlsInterstitialLines(List<String> lines) {
+  const prefix = '#EXT-X-DATERANGE:';
+  final drop = <int>{};
+  final ids = <String>{};
+  final dateRanges = <int, String>{};
+  for (var i = 0; i < lines.length; i++) {
+    final line = lines[i].trim();
+    if (!line.startsWith(prefix)) continue;
+    final attributes = {
+      for (final match
+          in _dateRangeAttribute.allMatches(line.substring(prefix.length)))
+        match.group(1)!: match.group(2)!,
+    };
+    final id = attributes['ID'];
+    if (id != null) dateRanges[i] = id;
+    if (attributes['CLASS'] == '"com.apple.hls.interstitial"') {
+      drop.add(i);
+      if (id != null) ids.add(id);
+    }
+  }
+  for (final range in dateRanges.entries) {
+    if (ids.contains(range.value)) drop.add(range.key);
+  }
+  return drop;
+}
+
 /// akianime 两条线路使用不同的打包方式投放中插。要求完整的分片组和
 /// 两侧断点，忽略会变化的查询参数，允许广告在节目中移动。
 ///

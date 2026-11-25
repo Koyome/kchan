@@ -1828,17 +1828,42 @@ class _PlayerPageState extends State<PlayerPage> {
       final canFallback = (proxyUrl != info.url);
       if (!canFallback) rethrow;
       fellBack = true;
-      kLog('[缓存] 代理链路起播失败，回退直连播放: $e');
-      _cacheHandle = MediaCacheHandle(playUrl: info.url, directUrl: info.url);
-      final direct = await _followRedirects(info.url, info.headers);
-      if (!_isCurrent(gen)) return false;
-      openedUrl = direct.isEmpty ? info.url : direct;
+      kLog('[缓存] 代理链路起播失败: $e');
       diskCachedHls = false;
-      controller = await VideoHandle.network(
-        openedUrl,
-        headers: info.headers,
-        preferAvPlayer: _iosAirPlay,
-      );
+      VideoHandle? filteredController;
+      if (_isIos && playlistId != null && Store.settings.adFilterEnabled) {
+        final path = await MediaCache.instance
+            .buildStrippedPlaylistFile(info.url, info.headers,
+                cachedPlaylistId: playlistId,
+                onAdTrace: adTraceId == null ? null : (trace) => localTrace = trace);
+        if (!_isCurrent(gen)) return false;
+        if (path != null) {
+          try {
+            openedUrl = Uri.file(path).toString();
+            filteredController =
+                await VideoHandle.network(openedUrl, headers: info.headers);
+            _cacheHandle =
+                MediaCacheHandle(playUrl: openedUrl, directUrl: info.url);
+          } catch (error) {
+            kLog('[缓存] 本地过滤清单起播失败: $error');
+          }
+        }
+      }
+      if (filteredController != null) {
+        controller = filteredController;
+      } else {
+        if (!_isCurrent(gen)) return false;
+        kLog('[缓存] 回退直连播放');
+        _cacheHandle = MediaCacheHandle(playUrl: info.url, directUrl: info.url);
+        final direct = await _followRedirects(info.url, info.headers);
+        if (!_isCurrent(gen)) return false;
+        openedUrl = direct.isEmpty ? info.url : direct;
+        controller = await VideoHandle.network(
+          openedUrl,
+          headers: info.headers,
+          preferAvPlayer: _iosAirPlay,
+        );
+      }
     }
 
     // 【v2.1.17】起播过程中用户又切了线路/换了集 → 这次结果作废，

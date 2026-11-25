@@ -327,10 +327,11 @@ class MediaCache {
         final body = await utf8.decoder.bind(resp).join();
         // 【v2.2.0】已有分片 → 到位了
         if (body.contains('#EXTINF')) return;
-        // ① 代理改写过的子列表（/p/123）
-        final sub = RegExp(r'^/p/(\d+)$', multiLine: true).firstMatch(body);
+        // ① 代理改写过的子列表
+        final sub =
+            RegExp(r'^/p/\d+/index\.m3u8$', multiLine: true).firstMatch(body);
         if (sub != null) {
-          url = '$baseLocalUrl/p/${sub.group(1)}';
+          url = Uri.parse(url).resolve(sub.group(0)!).toString();
           continue;
         }
         // 【v2.2.0 · xigua 修复】主列表（#EXT-X-STREAM-INF）：分片在子列表上，
@@ -350,14 +351,15 @@ class MediaCache {
           }
           if (subUri != null) {
             // 子列表地址是相对主列表的 → 先取主列表的原始地址再 resolve
-            final target = _targets[Uri.parse(url).pathSegments.last];
+            final path = Uri.parse(url).pathSegments;
+            final target = path.length >= 2 ? _targets[path[1]] : null;
             final baseRaw = target?.url;
             if (baseRaw != null) {
               final abs = Uri.parse(baseRaw).resolve(subUri).toString();
               // 注册子列表并走代理
               final pid = _register(abs, target?.headers ?? const {},
                   playlist: true);
-              url = '$baseLocalUrl/p/$pid';
+              url = '$baseLocalUrl${_playlistPath(pid)}';
               kLog('[缓存] 主列表 → 子列表: $abs');
               continue;
             }
@@ -497,7 +499,7 @@ class MediaCache {
       // 两次都失败才认为代理不可用 —— 因为「代理不可用 = 广告拦不住」。
       for (var attempt = 0; attempt < 2; attempt++) {
         final pid = _register(url, headers, playlist: true);
-        final proxied = 'http://127.0.0.1:$_port/p/$pid';
+        final proxied = '$baseLocalUrl${_playlistPath(pid)}';
         final ok = await _selfCheck(proxied);
         if (ok) {
           return MediaCacheHandle(
@@ -534,132 +536,50 @@ class MediaCache {
   Future<String?> buildStrippedPlaylistFile(
     String url,
     Map<String, String> headers, {
+    String? cachedPlaylistId,
     void Function(AdTracePlaylist)? onAdTrace,
   }) async {
-    HttpClient? client;
     try {
-      client = HttpClient()
-        ..connectionTimeout = const Duration(seconds: 10)
-        ..autoUncompress = true;
-      try {
-        final uri = Uri.parse(url);
-        final req = await client.getUrl(uri);
-        headers.forEach((k, v) => req.headers.set(k, v));
-        final res = await req.close().timeout(const Duration(seconds: 15));
-        if (res.statusCode != 200 && res.statusCode != 206) {
-          _logAdFetch(url, res, id: 'local', attempt: 1);
-          kLog('[去广告] 播放列表 HTTP ${res.statusCode}');
-          return null;
+      final _Playlist? playlist;
+      if (cachedPlaylistId != null) {
+        // Reuse the manifest the player already saw. A new request may receive
+        // a different ad splice from the same CDN.
+        playlist = _playlistMemo[cachedPlaylistId];
+      } else {
+        final client = HttpClient()
+          ..connectionTimeout = const Duration(seconds: 10);
+        try {
+          playlist = await _fetchPrefetchPlaylist(client, Uri.parse(url), headers);
+        } finally {
+          client.close(force: true);
         }
-        final base = _responseUrl(uri, res);
-        final text = await utf8.decoder.bind(res).join();
-        _logAdFetch(url, res, id: 'local', attempt: 1, text: text);
-        if (!text.contains('#EXTM3U')) return null;
-        // 主列表（多码率）不含广告分片：交给播放器自己选码率
-        if (text.contains('#EXT-X-STREAM-INF')) {
-          kLog('[去广告] 主播放列表（无分片），跳过本地剔除');
-          return null;
-        }
-        final stripped = await _stripForLocalFile(
-          text,
-          base,
-          headers,
-          onAdTrace: onAdTrace,
-        );
-        final dir = Directory.systemTemp;
-        final f = File(
-            '${dir.path}${Platform.pathSeparator}kchan_adfree_${DateTime.now().millisecondsSinceEpoch}.m3u8');
-        await f.writeAsString(stripped, flush: true);
-        kLog('[去广告] 已生成本地去广告播放列表: ${f.path}');
-        return f.path;
-      } finally {
-        client.close(force: true);
       }
+      if (playlist == null) return null;
+      // 文件兜底只适用于完整、单一的点播列表。
+      final text = playlist.text;
+      if (!text.contains('#EXTM3U') ||
+          !text.contains('#EXT-X-ENDLIST') ||
+          !text.contains('#EXTINF:') ||
+          text.contains('#EXT-X-STREAM-INF:')) {
+        return null;
+      }
+      final stripped = await _filterPlaylist(
+        playlist,
+        _Target('local', url, headers, playlist: true),
+        absoluteUris: true,
+        onAdTrace: onAdTrace,
+      );
+      if (stripped == null) return null;
+      final dir = Directory.systemTemp;
+      final f = File(
+          '${dir.path}${Platform.pathSeparator}kchan_adfree_${DateTime.now().microsecondsSinceEpoch}.m3u8');
+      await f.writeAsString(stripped, flush: true);
+      kLog('[去广告] 已生成本地去广告播放列表: ${f.path}');
+      return f.path;
     } catch (e) {
       kLog('[去广告] 本地剔除失败（将直连）: $e');
       return null;
     }
-  }
-
-  /// 剔除广告并把分片地址绝对化，供本地文件兜底使用。
-  Future<String> _stripForLocalFile(
-    String text,
-    Uri base,
-    Map<String, String> headers, {
-    void Function(AdTracePlaylist)? onAdTrace,
-  }) async {
-    final lines = const LineSplitter().convert(text);
-    final checked = Store.settings.adFilterEnabled
-        ? (await AdProbe.verifiedLines(lines, base, headers)).removed
-        : const <int>{};
-    final filterEnabled = Store.settings.adFilterEnabled;
-    final ranges = filterEnabled ? detectAdRanges(text) : const <AdRange>[];
-    final verified = filterEnabled ? checked : const <int>{};
-    final out = <String>[];
-    var accMs = 0.0;
-    var pendingDur = 0.0;
-    var pendingExtinf = '';
-    var dropped = 0;
-    var verifiedRemoved = 0;
-    final droppedLines = onAdTrace == null ? null : <int>{};
-    var lineIndex = -1;
-    for (final raw in lines) {
-      lineIndex++;
-      final line = raw.trim();
-      if (line.isEmpty) continue;
-      if (line.startsWith('#')) {
-        if (line.startsWith('#EXTINF')) {
-          pendingExtinf = raw;
-          final body = line.contains(':') ? line.split(':')[1] : '';
-          pendingDur = double.tryParse(body.split(',').first) ?? 0;
-        } else if (line.startsWith('#EXT-X-ENDLIST') ||
-            line.startsWith('#EXT-X-VERSION') ||
-            line.startsWith('#EXT-X-TARGETDURATION') ||
-            line.startsWith('#EXT-X-MEDIA-SEQUENCE') ||
-            line.startsWith('#EXT-X-PLAYLIST-TYPE') ||
-            line.startsWith('#EXT-X-DISCONTINUITY')) {
-          if (!verified.contains(lineIndex)) out.add(raw);
-        }
-        // 其余标签（含 EXTINF）在遇到 URI 时一起写出
-        continue;
-      }
-      // 这是一条分片 URI
-      final startMs = accMs;
-      final endMs = accMs + pendingDur * 1000;
-      final isVerifiedAd = verified.contains(lineIndex);
-      final isAd = isVerifiedAd ||
-          ranges.any((range) => startMs < range.endMs && endMs > range.startMs);
-      accMs = endMs;
-      if (isAd) {
-        dropped++;
-        if (isVerifiedAd) verifiedRemoved++;
-        droppedLines?.add(lineIndex);
-        pendingExtinf = '';
-        pendingDur = 0;
-        continue;
-      }
-      if (pendingExtinf.isNotEmpty) {
-        out.add(pendingExtinf);
-        pendingExtinf = '';
-      }
-      out.add(base.resolve(line).toString());
-      pendingDur = 0;
-    }
-    if (onAdTrace != null) {
-      try {
-        onAdTrace(AdTracePlaylist(text, base, droppedLines!));
-      } catch (_) {
-        PlaybackProbe.log('AD_LIST', 'id=local traceUnavailable=true');
-      }
-    }
-    if (dropped > 0) {
-      kLog('[去广告] 本地列表剔除 $dropped 片（已核验 $verifiedRemoved 片）');
-      PlaybackProbe.log('PL',
-        'localStrip dropped=$dropped verified=$verifiedRemoved ranges=${ranges.length} '
-        'hash=${PlaybackProbe.hash(text)}');
-    }
-    final head = text.contains('#EXTM3U') ? '#EXTM3U' : '#EXTM3U';
-    return '$head\n${out.where((l) => l != '#EXTM3U').join('\n')}\n';
   }
 
   /// 拉一次本地代理，确认真能解出 m3u8
@@ -692,6 +612,18 @@ class MediaCache {
     if (u.contains('.m3u8')) return true;
     // 少数源把 m3u8 藏在 query 里（?url=xxx.m3u8 已在上面的 contains 命中）
     return false;
+  }
+
+  static String _playlistPath(String id) => '/p/$id/index.m3u8';
+
+  static final _hlsMediaExtension = RegExp(
+      r'\.(ts|m4s|mp4|m4a|aac|ac3|ec3|eac3|mp3|vtt|webvtt|cmfa|cmfv|m4v|mov)$');
+
+  static String _segmentPath(String id, String url, {String? defaultExtension}) {
+    final path = Uri.tryParse(url)?.path.toLowerCase() ?? '';
+    final extension = _hlsMediaExtension.firstMatch(path)?.group(1) ??
+        defaultExtension;
+    return extension == null ? '/s/$id' : '/s/$id/media.$extension';
   }
 
   String _register(String url, Map<String, String> headers,
@@ -748,35 +680,56 @@ class MediaCache {
       await req.response.close();
       return;
     }
-    final rawLines = playlist.lines;
-    final verification = Store.settings.adFilterEnabled
-        ? (playlist.verified ??=
-            AdProbe.verifiedLines(rawLines, playlist.base, t.headers))
-        : null;
-    Set<int> probeAdSegs = const {};
-    try {
-      if (Store.settings.adFilterEnabled) {
-        probeAdSegs = await _probeAdSegs(t, playlist);
-      }
-    } catch (e) {
-      kLog('[去广告] 码率探针失败（本次不删）: $e');
-    }
-    final body = _rewritePlaylist(
-      playlist,
-      t,
-      rawLines,
-      probeAdSegs: probeAdSegs,
-      verification: await verification ?? emptyAdVerification,
-    );
+    final body = await _filterPlaylist(playlist, t);
     final res = req.response;
     res.headers.contentType =
         ContentType('application', 'vnd.apple.mpegurl', charset: 'utf-8');
     res.headers.set('Access-Control-Allow-Origin', '*');
     res.headers.set('Cache-Control', 'no-cache');
-    final bytes = utf8.encode(body);
+    final bytes = utf8.encode(body!);
     res.contentLength = bytes.length;
     res.add(bytes);
     await res.close();
+  }
+
+  Future<String?> _filterPlaylist(
+    _Playlist playlist,
+    _Target t, {
+    bool absoluteUris = false,
+    void Function(AdTracePlaylist)? onAdTrace,
+  }) async {
+    final rawLines = playlist.lines;
+    // Removing a segment can change implicit byte offsets or encryption IVs.
+    final canStripSegments = playlist.text.contains('#EXT-X-ENDLIST') &&
+        !rawLines.any((raw) {
+          final line = raw.trim();
+          return line.startsWith('#EXT-X-BYTERANGE:') ||
+              line == '#EXT-X-GAP' ||
+              (line.startsWith('#EXT-X-KEY:') &&
+                  line != '#EXT-X-KEY:METHOD=NONE');
+        });
+    final verification = Store.settings.adFilterEnabled && canStripSegments
+        ? (playlist.verified ??=
+            AdProbe.verifiedLines(rawLines, playlist.base, t.headers))
+        : null;
+    Set<int> probeAdSegs = const {};
+    try {
+      if (Store.settings.adFilterEnabled && canStripSegments) {
+        probeAdSegs = await _probeAdSegs(t, playlist);
+      }
+    } catch (e) {
+      kLog('[去广告] 码率探针失败（本次不删）: $e');
+    }
+    return _rewritePlaylist(
+      playlist,
+      t,
+      rawLines,
+      probeAdSegs: probeAdSegs,
+      verification: await verification ?? emptyAdVerification,
+      canStripSegments: canStripSegments,
+      absoluteUris: absoluteUris,
+      onAdTrace: onAdTrace,
+    );
   }
 
   /// 拉播放列表（10 秒内同 URL 复用，避免 mpv 频繁刷新打爆源站）
@@ -961,12 +914,15 @@ class MediaCache {
     return out;
   }
 
-  String _rewritePlaylist(
+  String? _rewritePlaylist(
     _Playlist playlist,
     _Target owner,
     List<String> rawLines, {
     Set<int>? probeAdSegs,
     required AdVerification verification,
+    required bool canStripSegments,
+    required bool absoluteUris,
+    void Function(AdTracePlaylist)? onAdTrace,
   }) {
     final text = playlist.text;
     final base = playlist.base;
@@ -1030,7 +986,7 @@ class MediaCache {
         dropSeg.add(i);
       }
     }
-    if (segs.isNotEmpty) {
+    if (canStripSegments && segs.isNotEmpty) {
       final lower = text.toLowerCase();
       final adMarker = lower.contains('ad-injected') ||
           lower.contains('ad-insert') ||
@@ -1186,7 +1142,7 @@ class MediaCache {
         for (var i = 0; i < segs.length; i++) {
           final start = acc;
           acc += segs[i].durMs;
-          if (shared.any((r) => acc > r.startMs && start < r.endMs)) {
+          if (shared.any((r) => start >= r.startMs && acc <= r.endMs)) {
             dropSeg.add(i);
           }
         }
@@ -1231,9 +1187,28 @@ class MediaCache {
     // 精确核验过的分片独立于启发式判定，避免探针漏检或上限令其恢复播放。
     final verified = isVod && filterEnabled ? verification.removed : const <int>{};
     toDrop.addAll(verified);
+    if (filterEnabled) toDrop.addAll(hlsInterstitialLines(rawLines));
     final removed = segs.where((s) => toDrop.contains(s.uriIdx));
     final removedMs = removed.fold<int>(0, (ms, s) => ms + s.durMs);
     final droppedSec = (removedMs / 1000).round();
+
+    if (absoluteUris) {
+      if (toDrop.isEmpty) return null;
+      try {
+        onAdTrace?.call(AdTracePlaylist(text, base, toDrop));
+      } catch (_) {
+        PlaybackProbe.log('AD_LIST', 'id=local traceUnavailable=true');
+      }
+      return [
+        for (var i = 0; i < entries.length; i++)
+          if (!toDrop.contains(i))
+            if (entries[i].uri case final uri?)
+              _resolve(base.toString(), uri) ?? entries[i].raw
+            else
+              _rewriteUriAttr(entries[i].raw, base),
+        '',
+      ].join('\n');
+    }
 
     // ── 播放监测：记录播放器实际拿到的列表 + 删了什么 ──────────────
     try {
@@ -1291,13 +1266,16 @@ class MediaCache {
     final traceChildren =
         _adTracePlaylists[owner.id]?.trace.master == true ? <String>{} : null;
     var cursorMs = 0;
+    var variantUri = false;
+    final defaultExtension = text.contains('#EXT-X-MAP:') ? 'm4s' : 'ts';
     for (var i = 0; i < entries.length; i++) {
       final e = entries[i];
       if (toDrop.contains(i)) continue;
       if (e.isTag) {
         var l = e.raw;
         if (l.trim().isNotEmpty) {
-          l = _rewriteUriAttr(l, owner, base, playlistHint: false);
+          if (l.trimLeft().startsWith('#EXT-X-STREAM-INF:')) variantUri = true;
+          l = _rewriteUriAttr(l, base, owner: owner);
           if (l.startsWith('#EXT-X-ENDLIST')) {
             _playlistFetchedAt[owner.id] = DateTime.now().add(const Duration(minutes: 5));
           }
@@ -1306,20 +1284,21 @@ class MediaCache {
         continue;
       }
       final line = e.uri!;
+      final isSub = variantUri || _looksPlaylist(line);
+      variantUri = false;
       final abs = _resolve(base.toString(), line);
       if (abs == null) {
         out.add(e.raw);
         continue;
       }
-      final isSub = _looksPlaylist(abs) || line.contains('.m3u8');
       final id = _register(abs, owner.headers, playlist: isSub);
       _targets[id]?.owners.add(owner.id);
       if (isSub) {
         _childOf[owner.id] = id;
         traceChildren?.add(id);
-        out.add('/p/$id');
+        out.add(_playlistPath(id));
       } else {
-        out.add('/s/$id');
+        out.add(_segmentPath(id, abs, defaultExtension: defaultExtension));
         final idx = segs.indexWhere((s) => s.uriIdx == i);
         final dur = idx >= 0 ? segs[idx].durMs : 4000;
         kept.add(_Seg(id, cursorMs, cursorMs + dur, _fileNameFor(abs)));
@@ -1346,15 +1325,35 @@ class MediaCache {
     return out.join('\n');
   }
 
-  String _rewriteUriAttr(String line, _Target owner, Uri base,
-      {required bool playlistHint}) {
-    if (!line.contains('URI="')) return line;
-    return line.replaceAllMapped(RegExp(r'URI="([^"]+)"'), (m) {
-      final abs = _resolve(base.toString(), m.group(1)!);
+  static final _hlsUriAttribute = RegExp(r'([:,])URI="([^"]+)"');
+  static final _hlsAssetAttribute =
+      RegExp(r'([:,]X-ASSET-(?:URI|LIST))="([^"]+)"');
+
+  String _rewriteUriAttr(String line, Uri base, {_Target? owner}) {
+    if (!line.contains('URI="') && !line.contains('X-ASSET-LIST="')) return line;
+    final tag = line.trimLeft().split(':').first;
+    if (tag == '#EXT-X-DATERANGE') {
+      // Preserve the upstream URL if the user has turned ad filtering off.
+      return line.replaceAllMapped(_hlsAssetAttribute, (m) {
+        final abs = _resolve(base.toString(), m.group(2)!);
+        return abs == null ? m.group(0)! : '${m.group(1)}="$abs"';
+      });
+    }
+    return line.replaceAllMapped(_hlsUriAttribute, (m) {
+      final abs = _resolve(base.toString(), m.group(2)!);
       if (abs == null) return m.group(0)!;
-      final id = _register(abs, owner.headers, playlist: playlistHint);
+      if (owner == null) return '${m.group(1)}URI="$abs"';
+      final playlist = tag == '#EXT-X-MEDIA' ||
+          tag == '#EXT-X-I-FRAME-STREAM-INF' ||
+          tag == '#EXT-X-IMAGE-STREAM-INF' ||
+          tag == '#EXT-X-RENDITION-REPORT';
+      final id = _register(abs, owner.headers, playlist: playlist);
       _targets[id]?.owners.add(owner.id);
-      return 'URI="/s/$id"';
+      final path = playlist
+          ? _playlistPath(id)
+          : _segmentPath(id, abs,
+              defaultExtension: tag == '#EXT-X-MAP' ? 'mp4' : null);
+      return '${m.group(1)}URI="$path"';
     });
   }
 
@@ -1965,13 +1964,13 @@ class MediaCache {
                 false)) {
           return null;
         }
-        return '$baseLocalUrl/s/${first.id}';
+        return '$baseLocalUrl${_segmentPath(first.id, first.url)}';
       }
       if (variants != 1 || text.contains('#EXT-X-MEDIA:')) return null;
       final child = _childOf[id];
       if (child == null) return null;
       if (!_playlistSegs.containsKey(child) &&
-          !await _selfCheck('$baseLocalUrl/p/$child')) {
+          !await _selfCheck('$baseLocalUrl${_playlistPath(child)}')) {
         return null;
       }
       id = child;

@@ -1,0 +1,225 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:kchan/api/media_cache.dart';
+import 'package:kchan/store/local_store.dart';
+
+const _header = '#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:6\n';
+const _date = '2026-11-25T00:00:00Z';
+const _chapter =
+    '#EXT-X-DATERANGE:ID="chapter,1",CLASS="com.kchan.chapter",'
+    'START-DATE="$_date",DURATION=6';
+const _main = '#EXTINF:6,\nfirst.ts\n#EXTINF:6,\nlast.ts\n';
+const _end = '#EXT-X-ENDLIST\n';
+const _insertion =
+    '#EXT-X-CUE-OUT:4\n#EXTINF:4,\ninserted.ts\n'
+    '#EXT-X-CUE-IN\n';
+const _withCue = '#EXTINF:6,\nfirst.ts\n$_insertion#EXTINF:6,\nlast.ts\n';
+
+List<String> _mediaLines(String body) =>
+    const LineSplitter().convert(body).where((line) {
+      return line.isNotEmpty && !line.startsWith('#');
+    }).toList();
+
+void main() {
+  final cache = MediaCache.instance;
+  late HttpServer origin;
+  late HttpClient client;
+  late Directory directory;
+  late Uri base;
+  final manifests = <String, String>{};
+  final manifestRequests = <String, int>{};
+
+  setUpAll(() async {
+    directory = await Directory.systemTemp.createTemp('kchan-ios-hls-');
+    MediaCache.overrideDir = directory;
+    MediaCache.enabled = true;
+    MediaCache.autoPrefetch = false;
+    origin = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    base = Uri.parse('http://127.0.0.1:${origin.port}/');
+    client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
+    origin.listen((request) async {
+      final path = request.uri.path;
+      final body = manifests[path];
+      if (body != null) {
+        manifestRequests.update(path, (seen) => seen + 1, ifAbsent: () => 1);
+        request.response.headers.contentType = ContentType(
+          'application',
+          'vnd.apple.mpegurl',
+        );
+        request.response.add(utf8.encode(body));
+      } else {
+        request.response.write(path);
+      }
+      await request.response.close();
+    });
+  });
+
+  setUp(() => Store.settings.adFilterEnabled = true);
+
+  tearDownAll(() async {
+    client.close(force: true);
+    await origin.close(force: true);
+    await cache.clear();
+    await directory.delete();
+    MediaCache.overrideDir = null;
+    MediaCache.enabled = false;
+  });
+
+  Future<String> read(Uri url) async {
+    final request = await client.getUrl(url);
+    final response = await request.close();
+    final body = await utf8.decoder.bind(response).join();
+    expect(response.statusCode, HttpStatus.ok);
+    return body;
+  }
+
+  Future<Uri> prepare(String path) async {
+    final handle = await cache.prepare(
+      base.resolve(path).toString(),
+      const {},
+      isHls: true,
+    );
+    expect(handle.proxied, isTrue);
+    return Uri.parse(handle.playUrl);
+  }
+
+  test('扩展名缺失的多码率子清单仍用安卓的分片过滤', () async {
+    manifests['/master'] =
+        '#EXTM3U\n'
+        '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="text",NAME="中文",URI="captions"\n'
+        '#EXT-X-STREAM-INF:BANDWIDTH=1280000,SUBTITLES="text"\n'
+        'variant?token=123\n';
+    manifests['/variant'] = '$_header$_withCue$_end';
+    manifests['/captions'] = '${_header}#EXTINF:6,\npart.vtt\n$_end';
+
+    final masterUrl = await prepare('/master');
+    expect(masterUrl.path, endsWith('.m3u8'));
+    final master = await read(masterUrl);
+    final child = masterUrl.resolve(_mediaLines(master).single);
+    expect(child.path, endsWith('.m3u8'));
+    final paths = _mediaLines(await read(child));
+    expect(paths, hasLength(2));
+    expect(paths, everyElement(endsWith('.ts')));
+    expect(await read(child.resolve(paths.first)), '/first.ts');
+    expect(await read(child.resolve(paths.last)), '/last.ts');
+
+    final subtitle = RegExp(r'URI="([^"]+)"').firstMatch(master)!.group(1)!;
+    final textPath = masterUrl.resolve(subtitle);
+    expect(textPath.path, endsWith('.m3u8'));
+    final subtitleSegment = _mediaLines(await read(textPath)).single;
+    expect(subtitleSegment, endsWith('.vtt'));
+    expect(await read(textPath.resolve(subtitleSegment)), '/part.vtt');
+  });
+
+  test('禁止系统插播，但保留主片、章节和正片的节目时间', () async {
+    manifests['/interstitial'] =
+        '$_header'
+        '#EXT-X-PROGRAM-DATE-TIME:$_date\n'
+        '$_chapter\n'
+        '#EXT-X-DATERANGE:ID="one",CLASS="com.apple.hls.interstitial",'
+        'START-DATE="$_date",X-ASSET-URI="${base.resolve('/spot.m3u8')}"\n'
+        '#EXT-X-DATERANGE:ID="one",DURATION=21\n'
+        '#EXT-X-DATERANGE:ID="two",CLASS="com.apple.hls.interstitial",'
+        'START-DATE="$_date",X-ASSET-LIST="ad-list.json"\n'
+        '$_main$_end';
+    final url = await prepare('/interstitial');
+    final filtered = await read(url);
+    expect(filtered, isNot(contains('X-ASSET-')));
+    expect(filtered, isNot(contains('ID="one"')));
+    expect(filtered, contains(_chapter));
+    expect(filtered, contains('#EXT-X-PROGRAM-DATE-TIME:$_date'));
+    final segments = _mediaLines(filtered);
+    expect(segments, hasLength(2));
+    expect(await read(url.resolve(segments[0])), '/first.ts');
+    expect(await read(url.resolve(segments[1])), '/last.ts');
+
+    Store.settings.adFilterEnabled = false;
+    final original = await read(url);
+    expect(original, contains('X-ASSET-URI="${base.resolve('/spot.m3u8')}"'));
+    expect(
+      original,
+      contains('X-ASSET-LIST="${base.resolve('/ad-list.json')}"'),
+    );
+    expect(original, contains('ID="one",DURATION=21'));
+    expect(_mediaLines(original), segments);
+  });
+
+  test('沿用安卓两种已核验插播规则，保留广告后的正片断点', () async {
+    const cdn = 'https://rotated-cdn.test';
+    const rotated = '/20261003/84_9109598f/2000k/hls/751808405d700000';
+    const numbered = 'https://v.fengbao14.com/video/adjump/time/1793281984887';
+    for (final (path, asset, count, seconds) in [
+      ('/known-rotated', '$cdn$rotated', 7, 4),
+      ('/known-numbered', numbered, 9, 3),
+    ]) {
+      manifests[path] = [
+        _header.trimRight(),
+        '#EXTINF:6,',
+        'first.ts',
+        '#EXT-X-DISCONTINUITY',
+        for (var i = 0; i < count; i++) ...[
+          '#EXTINF:${i == count - 1 ? '1.76' : seconds},',
+          '${asset}${count == 7 ? i : i.toString().padLeft(7, '0')}.ts?renewed=1',
+        ],
+        '#EXT-X-DISCONTINUITY',
+        '#EXTINF:6,',
+        'last.ts',
+        _end,
+      ].join('\n');
+      final url = await prepare(path);
+      final filtered = await read(url);
+      final segments = _mediaLines(filtered);
+      expect(segments, hasLength(2));
+      expect('#EXT-X-DISCONTINUITY'.allMatches(filtered), hasLength(1));
+      expect(await read(url.resolve(segments.first)), '/first.ts');
+      expect(await read(url.resolve(segments.last)), '/last.ts');
+    }
+  });
+
+  test('本地兜底过滤同一份清单，分片和初始化地址保持有效', () async {
+    manifests['/fallback'] =
+        '${_header}#EXT-X-MAP:URI="init.mp4"\n'
+        '#EXTINF:6,\nfirst.m4s\n$_insertion#EXTINF:6,\nlast.m4s\n$_end';
+    final originUrl = base.resolve('/fallback').toString();
+    final handle = await cache.prepare(originUrl, const {}, isHls: true);
+    expect(handle.proxied, isTrue);
+    final count = manifestRequests['/fallback'];
+    manifests['/fallback'] = '$_header$_main$_end';
+    final filePath = await cache.buildStrippedPlaylistFile(
+      originUrl,
+      const {},
+      cachedPlaylistId: handle.playlistId,
+    );
+    expect(manifestRequests['/fallback'], count);
+    expect(filePath, isNotNull);
+    final file = File(filePath!);
+    addTearDown(file.delete);
+    final body = await file.readAsString();
+    expect(body, startsWith('#EXTM3U\n'));
+    expect(body, contains('#EXT-X-MAP:URI="${base.resolve('/init.mp4')}"'));
+    expect(_mediaLines(body), [
+      base.resolve('/first.m4s').toString(),
+      base.resolve('/last.m4s').toString(),
+    ]);
+  });
+
+  test('直播或字节范围清单保留原有分片顺序', () async {
+    manifests['/live'] = '$_header$_withCue';
+    manifests['/ranges'] = '${_header}#EXT-X-BYTERANGE:32@0\n$_withCue$_end';
+    for (final path in ['/live', '/ranges']) {
+      final url = await prepare(path);
+      final segments = _mediaLines(await read(url));
+      expect(segments, hasLength(3));
+      expect(await read(url.resolve(segments[1])), '/inserted.ts');
+    }
+    expect(
+      await cache.buildStrippedPlaylistFile(
+        base.resolve('/live').toString(),
+        const {},
+      ),
+      isNull,
+    );
+  });
+}
