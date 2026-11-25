@@ -178,7 +178,7 @@ void main() {
     }
   });
 
-  test('本地兜底过滤同一份清单，分片和初始化地址保持有效', () async {
+  test('代理兜底复用过滤后的原清单，分片和初始化地址回源', () async {
     manifests['/fallback'] =
         '${_header}#EXT-X-MAP:URI="init.mp4"\n'
         '#EXTINF:6,\nfirst.m4s\n$_insertion#EXTINF:6,\nlast.m4s\n$_end';
@@ -187,12 +187,32 @@ void main() {
     expect(handle.proxied, isTrue);
     final count = manifestRequests['/fallback'];
     manifests['/fallback'] = '$_header$_main$_end';
-    final filePath = await cache.buildStrippedPlaylistFile(
-      originUrl,
-      const {},
-      cachedPlaylistId: handle.playlistId,
-    );
+    final fallback = await cache.filteredFallbackUrl(handle.playlistId!);
+    expect(fallback, isNotNull);
+    final fallbackUrl = Uri.parse(fallback!);
+    expect(fallbackUrl.scheme, 'http');
+    expect(fallbackUrl.path, endsWith('.m3u8'));
+    final body = await read(fallbackUrl);
     expect(manifestRequests['/fallback'], count);
+    expect(body, startsWith('#EXTM3U\n'));
+    expect(body, contains('#EXT-X-MAP:URI="${base.resolve('/init.mp4')}"'));
+    expect(_mediaLines(body), [
+      base.resolve('/first.m4s').toString(),
+      base.resolve('/last.m4s').toString(),
+    ]);
+
+    Store.settings.adFilterEnabled = false;
+    expect(await cache.filteredFallbackUrl(handle.playlistId!), isNull);
+  });
+
+  test('本地文件过滤保留初始化和正片地址', () async {
+    manifests['/local-file'] =
+        '${_header}#EXT-X-MAP:URI="init.mp4"\n'
+        '#EXTINF:6,\nfirst.m4s\n$_insertion#EXTINF:6,\nlast.m4s\n$_end';
+    final filePath = await cache.buildStrippedPlaylistFile(
+      base.resolve('/local-file').toString(),
+      const {},
+    );
     expect(filePath, isNotNull);
     final file = File(filePath!);
     addTearDown(file.delete);

@@ -536,33 +536,18 @@ class MediaCache {
   Future<String?> buildStrippedPlaylistFile(
     String url,
     Map<String, String> headers, {
-    String? cachedPlaylistId,
     void Function(AdTracePlaylist)? onAdTrace,
   }) async {
     try {
       final _Playlist? playlist;
-      if (cachedPlaylistId != null) {
-        // Reuse the manifest the player already saw. A new request may receive
-        // a different ad splice from the same CDN.
-        playlist = _playlistMemo[cachedPlaylistId];
-      } else {
-        final client = HttpClient()
-          ..connectionTimeout = const Duration(seconds: 10);
-        try {
-          playlist = await _fetchPrefetchPlaylist(client, Uri.parse(url), headers);
-        } finally {
-          client.close(force: true);
-        }
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 10);
+      try {
+        playlist = await _fetchPrefetchPlaylist(client, Uri.parse(url), headers);
+      } finally {
+        client.close(force: true);
       }
-      if (playlist == null) return null;
-      // 文件兜底只适用于完整、单一的点播列表。
-      final text = playlist.text;
-      if (!text.contains('#EXTM3U') ||
-          !text.contains('#EXT-X-ENDLIST') ||
-          !text.contains('#EXTINF:') ||
-          text.contains('#EXT-X-STREAM-INF:')) {
-        return null;
-      }
+      if (playlist == null || !_isSingleVod(playlist)) return null;
       final stripped = await _filterPlaylist(
         playlist,
         _Target('local', url, headers, playlist: true),
@@ -580,6 +565,23 @@ class MediaCache {
       kLog('[去广告] 本地剔除失败（将直连）: $e');
       return null;
     }
+  }
+
+  static bool _isSingleVod(_Playlist playlist) {
+    final text = playlist.text;
+    return text.contains('#EXTM3U') &&
+        text.contains('#EXT-X-ENDLIST') &&
+        text.contains('#EXTINF:') &&
+        !text.contains('#EXT-X-STREAM-INF:');
+  }
+
+  /// Reuse the manifest from the failed attempt but let the player request
+  /// segments from the origin. Keep the manifest on HTTP for HLS demuxers.
+  Future<String?> filteredFallbackUrl(String playlistId) async {
+    final playlist = _playlistMemo[playlistId];
+    if (playlist == null || !_isSingleVod(playlist)) return null;
+    final url = '$baseLocalUrl${_playlistPath(playlistId)}?originSegments=1';
+    return await _selfCheck(url) ? url : null;
   }
 
   /// 拉一次本地代理，确认真能解出 m3u8
@@ -674,19 +676,26 @@ class MediaCache {
   }
 
   Future<void> _servePlaylist(HttpRequest req, _Target t) async {
-    final playlist = await _fetchPlaylist(t);
+    final originSegments = req.uri.queryParameters['originSegments'] == '1';
+    final playlist =
+        originSegments ? _playlistMemo[t.id] : await _fetchPlaylist(t);
     if (playlist == null) {
       req.response.statusCode = HttpStatus.badGateway;
       await req.response.close();
       return;
     }
-    final body = await _filterPlaylist(playlist, t);
+    final body = await _filterPlaylist(playlist, t, absoluteUris: originSegments);
     final res = req.response;
+    if (body == null) {
+      res.statusCode = HttpStatus.notFound;
+      await res.close();
+      return;
+    }
     res.headers.contentType =
         ContentType('application', 'vnd.apple.mpegurl', charset: 'utf-8');
     res.headers.set('Access-Control-Allow-Origin', '*');
     res.headers.set('Cache-Control', 'no-cache');
-    final bytes = utf8.encode(body!);
+    final bytes = utf8.encode(body);
     res.contentLength = bytes.length;
     res.add(bytes);
     await res.close();

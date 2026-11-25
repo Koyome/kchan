@@ -1807,6 +1807,7 @@ class _PlayerPageState extends State<PlayerPage> {
     VideoHandle controller;
     var openedUrl = proxyUrl;
     var fellBack = false;
+    var filteredFallback = false;
     var diskCachedHls = info.isHls && cacheHandle.proxied;
     final playlistId = cacheHandle.playlistId;
     final firstVideoSegment = _isAndroid && diskCachedHls && playlistId != null
@@ -1832,16 +1833,15 @@ class _PlayerPageState extends State<PlayerPage> {
       diskCachedHls = false;
       VideoHandle? filteredController;
       if (_isIos && playlistId != null && Store.settings.adFilterEnabled) {
-        final path = await MediaCache.instance
-            .buildStrippedPlaylistFile(info.url, info.headers,
-                cachedPlaylistId: playlistId,
-                onAdTrace: adTraceId == null ? null : (trace) => localTrace = trace);
+        final filteredUrl =
+            await MediaCache.instance.filteredFallbackUrl(playlistId);
         if (!_isCurrent(gen)) return false;
-        if (path != null) {
+        if (filteredUrl != null) {
           try {
-            openedUrl = Uri.file(path).toString();
+            openedUrl = filteredUrl;
             filteredController =
                 await VideoHandle.network(openedUrl, headers: info.headers);
+            filteredFallback = true;
             _cacheHandle =
                 MediaCacheHandle(playUrl: openedUrl, directUrl: info.url);
           } catch (error) {
@@ -1887,7 +1887,9 @@ class _PlayerPageState extends State<PlayerPage> {
     _controller = controller;
     if (adTraceId != null) {
       final playlistId = _cacheHandle?.playlistId;
-      final route = playlistId != null
+      final route = filteredFallback
+          ? 'filteredHls'
+          : playlistId != null
           ? 'proxyHls'
           : _cacheHandle?.proxied == true
               ? 'proxyFile'
