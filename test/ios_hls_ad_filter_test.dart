@@ -92,7 +92,7 @@ void main() {
         '#EXT-X-STREAM-INF:BANDWIDTH=1280000,SUBTITLES="text"\n'
         'variant?token=123\n';
     manifests['/variant'] = '$_header$_withCue$_end';
-    manifests['/captions'] = '${_header}#EXTINF:6,\npart.vtt\n$_end';
+    manifests['/captions'] = '$_header#EXTINF:6,\npart.vtt\n$_end';
 
     final masterUrl = await prepare('/master');
     expect(masterUrl.path, endsWith('.m3u8'));
@@ -161,7 +161,7 @@ void main() {
         '#EXT-X-DISCONTINUITY',
         for (var i = 0; i < count; i++) ...[
           '#EXTINF:${i == count - 1 ? '1.76' : seconds},',
-          '${asset}${count == 7 ? i : i.toString().padLeft(7, '0')}.ts?renewed=1',
+          '$asset${count == 7 ? i : i.toString().padLeft(7, '0')}.ts?renewed=1',
         ],
         '#EXT-X-DISCONTINUITY',
         '#EXTINF:6,',
@@ -195,7 +195,7 @@ void main() {
 
   test('代理兜底复用过滤后的原清单，分片和初始化地址回源', () async {
     manifests['/fallback'] =
-        '${_header}#EXT-X-MAP:URI="init.mp4"\n'
+        '$_header#EXT-X-MAP:URI="init.mp4"\n'
         '#EXTINF:6,\nfirst.m4s\n$_insertion#EXTINF:6,\nlast.m4s\n$_end';
     final originUrl = base.resolve('/fallback').toString();
     final handle = await cache.prepare(originUrl, const {}, isHls: true);
@@ -222,7 +222,7 @@ void main() {
 
   test('本地文件过滤保留初始化和正片地址', () async {
     manifests['/local-file'] =
-        '${_header}#EXT-X-MAP:URI="init.mp4"\n'
+        '$_header#EXT-X-MAP:URI="init.mp4"\n'
         '#EXTINF:6,\nfirst.m4s\n$_insertion#EXTINF:6,\nlast.m4s\n$_end';
     final filePath = await cache.buildStrippedPlaylistFile(
       base.resolve('/local-file').toString(),
@@ -242,7 +242,7 @@ void main() {
 
   test('直播或字节范围清单保留原有分片顺序', () async {
     manifests['/live'] = '$_header$_withCue';
-    manifests['/ranges'] = '${_header}#EXT-X-BYTERANGE:32@0\n$_withCue$_end';
+    manifests['/ranges'] = '$_header#EXT-X-BYTERANGE:32@0\n$_withCue$_end';
     for (final path in ['/live', '/ranges']) {
       final url = await prepare(path);
       final segments = _mediaLines(await read(url));
