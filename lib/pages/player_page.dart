@@ -16,7 +16,6 @@ import '../api/android_playback_notification.dart';
 import '../api/ios_system_playback.dart';
 import '../api/android_sniffer.dart';
 import '../api/ad_trace_playlist.dart';
-import '../api/ad_playback_log.dart';
 import '../api/android_webview_resolver.dart' show AndroidWebViewResolver;
 import '../api/edge_cdp_resolver.dart' show EdgeCdpResolver;
 import '../api/bangumi_api.dart';
@@ -536,7 +535,6 @@ class _PlayerPageState extends State<PlayerPage> {
     _resetSrDropSamples();
     _saveProgress();
     if (_lifecycle.state != AppLifecycleState.paused) return;
-    unawaited(AdPlaybackLog.instance.flush());
     if (_keepScreenOn) {
       _keepScreenOn = false;
       _setKeepScreenOn(false);
@@ -1488,7 +1486,6 @@ class _PlayerPageState extends State<PlayerPage> {
   Future<void> _resetForSwitch(KazumiRule rule, String pageUrl, String epTitle,
       double epSort, {int? targetEpisodeId, PlayerAlternative? alternative}) async {
     _saveProgress();
-    _stopEpisodeAdReport();
     _playbackNotification?.suspend();
     _iosSystemPlayback?.suspend();
     Future<void>? cleanup;
@@ -1628,16 +1625,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _playbackStarting = true;
     _startingGeneration = gen;
     try {
-      final started = await _startPlaybackInternal(info, via: via);
-      if (!started && _isIos && _episodeAdReport?.useRouteIfPending('本次未成功起播') == true) {
-        MediaCache.instance.stopAdTracking(_episodeAdReport);
-      }
-      return started;
-    } catch (_) {
-      if (_isIos && _episodeAdReport?.useRouteIfPending('本次未成功起播') == true) {
-        MediaCache.instance.stopAdTracking(_episodeAdReport);
-      }
-      rethrow;
+      return await _startPlaybackInternal(info, via: via);
     } finally {
       if (!_episodeAware || _startingGeneration == gen) _playbackStarting = false;
     }
@@ -1649,91 +1637,6 @@ class _PlayerPageState extends State<PlayerPage> {
   String? _adTracePlaybackId;
   AdTracePlaylist? _adTraceLocalPlaylist;
   String? _adTraceRoute;
-  EpisodeAdReport? _episodeAdReport;
-
-  void _stopEpisodeAdReport() {
-    final report = _episodeAdReport;
-    if (report == null) return;
-    report.useRouteIfPending('播放已取消');
-    MediaCache.instance.stopAdTracking(report);
-    _episodeAdReport = null;
-  }
-
-  void _showEpisodeAdLog() {
-    final log = AdPlaybackLog.instance..open();
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      showDragHandle: true,
-      useSafeArea: true,
-      builder: (sheetContext) => FractionallySizedBox(
-        heightFactor: .82,
-        child: AnimatedBuilder(
-          animation: log,
-          builder: (_, _) {
-            final current = _episodeAdReport;
-            final currentText = current?.text;
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                ListTile(
-                  title: const Text('广告日志'),
-                  subtitle: const Text('本机最近 50 次播放'),
-                  trailing: IconButton(
-                    tooltip: '复制本集日志',
-                    icon: const Icon(Icons.copy_outlined),
-                    onPressed: currentText == null
-                        ? null
-                        : () async {
-                            await Clipboard.setData(ClipboardData(text: currentText));
-                            if (sheetContext.mounted) {
-                              ScaffoldMessenger.of(sheetContext).showSnackBar(
-                                const SnackBar(content: Text('已复制本集日志')),
-                              );
-                            }
-                          },
-                  ),
-                ),
-                if (current != null && _controller != null)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    child: OutlinedButton.icon(
-                      onPressed: () {
-                        final controller = _controller;
-                        if (controller != null && identical(_episodeAdReport, current)) {
-                          current.mark(controller.position.inMilliseconds);
-                        }
-                      },
-                      icon: const Icon(Icons.flag_outlined),
-                      label: const Text('标记当前广告位置'),
-                    ),
-                  ),
-                Expanded(
-                  child: ListView(
-                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
-                    children: [
-                      SelectableText(currentText ?? '等待本集起播。'),
-                      for (final entry in log.reports.where((text) => text != currentText))
-                        ExpansionTile(
-                          title: Text(entry.split('\n').first, maxLines: 2,
-                              overflow: TextOverflow.ellipsis),
-                          children: [
-                            Padding(
-                              padding: const EdgeInsets.all(12),
-                              child: SelectableText(entry),
-                            ),
-                          ],
-                        ),
-                    ],
-                  ),
-                ),
-              ],
-            );
-          },
-        ),
-      ),
-    );
-  }
 
   void _markPlaybackAd() {
     final c = _controller;
@@ -1795,17 +1698,6 @@ class _PlayerPageState extends State<PlayerPage> {
     );
     if (_isIos) _currentInfo = info;
     kLog('[播放] 开始起播流程 ${Uri.parse(info.url).host}');
-    EpisodeAdReport? iosReport;
-    if (_isIos) {
-      _stopEpisodeAdReport();
-      iosReport = EpisodeAdReport(
-        widget.subject.displayName, _notificationEpisode,
-        [_rule?.name ?? '', if (_lines.isNotEmpty) _lineName]
-            .where((label) => label.isNotEmpty).join(' / '),
-      );
-      _episodeAdReport = iosReport;
-      AdPlaybackLog.instance.track(iosReport);
-    }
     final adTraceId = PlaybackProbe.tracingAds
         ? DateTime.now().microsecondsSinceEpoch.toString()
         : null;
@@ -1888,15 +1780,12 @@ class _PlayerPageState extends State<PlayerPage> {
     AdTracePlaylist? localTrace;
     final cacheHandle = await _preparePlayUrl(
       info,
-      onAdTrace: adTraceId == null && iosReport == null ? null : (trace) => localTrace = trace,
+      onAdTrace: adTraceId == null ? null : (trace) => localTrace = trace,
     );
     if (!_isCurrent(gen)) return false;
     _cacheHandle = cacheHandle;
 
     var proxyUrl = _cacheHandle?.playUrl ?? info.url;
-    if (cacheHandle.playlistId != null && iosReport != null) {
-      proxyUrl = MediaCache.instance.trackAdPlayback(proxyUrl, iosReport);
-    }
     // mp4 命中完整磁盘缓存时，缓存层给的是**本地文件路径** → 转成 file:// URI
     if (proxyUrl.startsWith('/') ||
         (_isWindows && RegExp(r'^(?:[A-Za-z]:[\\/]|\\\\)').hasMatch(proxyUrl))) {
@@ -1939,7 +1828,6 @@ class _PlayerPageState extends State<PlayerPage> {
       final canFallback = (proxyUrl != info.url);
       if (!canFallback) rethrow;
       fellBack = true;
-      MediaCache.instance.stopAdTracking(iosReport);
       kLog('[缓存] 代理链路起播失败，回退直连播放: $e');
       _cacheHandle = MediaCacheHandle(playUrl: info.url, directUrl: info.url);
       final direct = await _followRedirects(info.url, info.headers);
@@ -2124,22 +2012,6 @@ class _PlayerPageState extends State<PlayerPage> {
     }
     await controller.play();
     if (!_isCurrent(gen)) return false;
-    if (iosReport != null && identical(_episodeAdReport, iosReport)) {
-      final host = Uri.tryParse(openedUrl)?.host ?? '';
-      if (!fellBack && cacheHandle.playlistId != null) {
-        iosReport.useRoute('HLS 本地代理 · 检查播放器实际读取的清单');
-      } else if (!fellBack && localTrace != null && Uri.tryParse(openedUrl)?.scheme == 'file') {
-        iosReport.useRoute('HLS 本地清单 · 播放器已打开滤后清单');
-        iosReport.record(localTrace!, Uri.parse(info.url).host, '本地清单剔除结果');
-      } else if (info.isHls) {
-        iosReport.useRoute('HLS 直连 · $host · 播放器清单无法直接观测', discardProxy: true);
-        unawaited(MediaCache.instance.sampleDirectAdPlaylist(openedUrl, info.headers, iosReport,
-            isCurrent: () => !_disposed && identical(_episodeAdReport, iosReport)));
-      } else {
-        iosReport.useRoute('MP4 或其他媒体 · 无 HLS 清单可检测，无法判断画面内广告',
-            discardProxy: true);
-      }
-    }
     _showPlaybackNotification(controller, gen);
     _syncIosSystemPlayback(controller);
     if (_isWindows) recordHistory();
@@ -4271,8 +4143,6 @@ class _PlayerPageState extends State<PlayerPage> {
                   style: theme.textTheme.labelSmall
                       ?.copyWith(color: cs.onSurfaceVariant)),
               const Spacer(),
-              if (_isIos)
-                TextButton(onPressed: _showEpisodeAdLog, child: const Text('广告日志')),
               InkWell(
                 borderRadius: BorderRadius.circular(9),
                 onTap: _showEpisodeSheet,
@@ -4789,7 +4659,6 @@ class _PlayerPageState extends State<PlayerPage> {
   /// 之前 dispose() 里是 fire-and-forget，media-kit 的 dispose 还没走完
   /// 页面就没了，mpv 的音频线程会继续吐声音 —— 这就是「取消了还有声音」。
   Future<void> _teardownAudio() async {
-    _stopEpisodeAdReport();
     _playbackNotification?.clear();
     _iosSystemPlayback?.clear();
     final c = _controller;
@@ -4989,12 +4858,6 @@ class _PlayerPageState extends State<PlayerPage> {
                 onPressed: _markPlaybackAd,
                 icon: const Icon(Icons.flag_outlined, color: Colors.white, size: 20),
                 tooltip: '标记广告',
-              ),
-            if (_isIos)
-              IconButton(
-                onPressed: _showEpisodeAdLog,
-                icon: const Icon(Icons.receipt_long_outlined, color: Colors.white, size: 20),
-                tooltip: '广告日志',
               ),
             // 【v2.2.0】投屏到电视（DLNA）
             if (_isIos && _stage == _Stage.playing)

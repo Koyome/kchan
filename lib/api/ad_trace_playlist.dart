@@ -8,29 +8,15 @@ typedef _TraceSegment = ({
   int? playbackMs,
   int durationMs,
   String signals,
-  String? evidence,
-});
-
-typedef AdTraceFinding = ({
-  String source,
-  int startMs,
-  int endMs,
-  int removed,
-  int retained,
-  String evidence,
 });
 
 /// A diagnostic view of the upstream playlist and the timeline actually served.
 /// It has no input into the ad filter.
 class AdTracePlaylist {
-  AdTracePlaylist(
-    String text,
-    Uri base,
-    Set<int> droppedLines, {
-    Map<int, String> detectedLines = const {},
-  }) : manifest = PlaybackProbe.hash(text),
-       vod = text.contains('#EXT-X-ENDLIST'),
-       master = text.contains('#EXT-X-STREAM-INF') {
+  AdTracePlaylist(String text, Uri base, Set<int> droppedLines)
+    : manifest = PlaybackProbe.hash(text),
+      vod = text.contains('#EXT-X-ENDLIST'),
+      master = text.contains('#EXT-X-STREAM-INF') {
     final layout = StringBuffer();
     final signals = <String>[];
     var durationMs = 0;
@@ -122,22 +108,12 @@ class AdTracePlaylist {
       }
       final signalText = [...signals.toSet(), if (cueOpen) 'inCue'].join(',');
       final removed = droppedLines.contains(lineIndex);
-      final tags = signals.toSet();
-      final evidence =
-          detectedLines[lineIndex] ??
-          (cueOpen || tags.contains('cueOut') ? '清单广告区间' : null) ??
-          (tags.contains('interstitial') ? 'HLS 插播标记' : null) ??
-          (tags.contains('scte35') ? 'SCTE-35 插播信号' : null) ??
-          (tags.contains('providerAdTag') || tags.contains('adPath')
-              ? '疑似广告标签或路径'
-              : null);
       _segments.add((
         origin: origin,
         sourceMs: sourceMs,
         playbackMs: removed ? null : playbackMs,
         durationMs: durationMs,
         signals: signalText,
-        evidence: evidence ?? (removed ? '过滤规则命中' : null),
       ));
       layout.writeln('$durationMs/$origin/$signalText');
       sourceMs += durationMs;
@@ -170,43 +146,6 @@ class AdTracePlaylist {
   late final int sourceDurationMs;
   late final int playbackDurationMs;
   int sequence = 0;
-
-  int get segmentCount => _segments.length;
-
-  Iterable<AdTraceFinding> get findings sync* {
-    AdTraceFinding? previous;
-    for (final part in _segments) {
-      final evidence = part.evidence;
-      if (evidence == null) continue;
-      final source = part.origin.split('/').first;
-      final removed = part.playbackMs == null;
-      final endMs = part.sourceMs + part.durationMs;
-      if (previous != null &&
-          previous.endMs == part.sourceMs &&
-          previous.source == source &&
-          previous.evidence == evidence) {
-        previous = (
-          source: source,
-          startMs: previous.startMs,
-          endMs: endMs,
-          removed: previous.removed + (removed ? 1 : 0),
-          retained: previous.retained + (removed ? 0 : 1),
-          evidence: evidence,
-        );
-      } else {
-        if (previous != null) yield previous;
-        previous = (
-          source: source,
-          startMs: part.sourceMs,
-          endMs: endMs,
-          removed: removed ? 1 : 0,
-          retained: removed ? 0 : 1,
-          evidence: evidence,
-        );
-      }
-    }
-    if (previous != null) yield previous;
-  }
 
   String get summary =>
       'manifest=$manifest layout=$layoutId kind=${master
