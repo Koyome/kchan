@@ -380,7 +380,11 @@ class SettingsStore extends ChangeNotifier {
     danmakuFollowSpeed = _sp.getBool(_kDanmakuFollowSpeed) ?? true;
     danmakuShowTop = _sp.getBool(_kDanmakuShowTop) ?? true;
     danmakuShowBottom = _sp.getBool(_kDanmakuShowBottom) ?? false;
-    danmakuBlockedWords = _sp.getStringList(_kDanmakuBlockedWords) ?? const [];
+    danmakuBlockedWords = List.unmodifiable(
+      (_sp.getStringList(_kDanmakuBlockedWords) ?? const <String>[])
+          .map((word) => word.trim())
+          .where((word) => word.isNotEmpty),
+    );
     danmakuApiBaseUrl = _sp.getString(_kDanmakuApiBaseUrl) ?? '';
       proxyFollowSystem = _sp.getBool(_kProxyFollowSystem) ?? true;
       proxyManualEnabled = _sp.getBool(_kProxyManualEnabled) ?? false;
@@ -761,21 +765,31 @@ class SettingsStore extends ChangeNotifier {
     required bool followSpeed,
     required bool showTop,
     required bool showBottom,
-    required List<String> blockedWords,
   }) async {
     danmakuFollowSpeed = followSpeed;
     danmakuShowTop = showTop;
     danmakuShowBottom = showBottom;
-    danmakuBlockedWords = List.unmodifiable(blockedWords);
+    notifyListeners();
     await _w(() async {
       await Future.wait([
         _sp.setBool(_kDanmakuFollowSpeed, followSpeed),
         _sp.setBool(_kDanmakuShowTop, showTop),
         _sp.setBool(_kDanmakuShowBottom, showBottom),
-        _sp.setStringList(_kDanmakuBlockedWords, blockedWords),
       ]);
     });
-    notifyListeners();
+  }
+
+  Future<bool> setDanmakuBlockedWords(List<String> words) async {
+    if (!_spReady) return false;
+    final next = List<String>.unmodifiable(words);
+    try {
+      if (!await _sp.setStringList(_kDanmakuBlockedWords, next)) return false;
+      danmakuBlockedWords = next;
+      notifyListeners();
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<void> addSearchHistory(String kw) async {

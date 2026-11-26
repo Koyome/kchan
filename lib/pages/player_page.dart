@@ -40,7 +40,6 @@ import '../models.dart';
 import '../store/local_store.dart';
 import '../theme.dart';
 import '../widgets/danmaku_layer.dart';
-import '../widgets/danmaku_controls.dart';
 import '../widgets/ios_solar_icon.dart';
 import '../widgets/solar_icon.dart';
 
@@ -502,7 +501,10 @@ class _PlayerPageState extends State<PlayerPage> {
       if (controller != null) _syncIosSystemPlayback(controller);
     }, onError: (Object _) {});
     WidgetsBinding.instance.addObserver(_lifecycle);
-    _lifecycle.onPause = _isIos ? _onIosInactive : _saveProgress;
+    _lifecycle.onPause = _isIos ? _onIosInactive : () {
+      _footprintRevision++;
+      _saveProgress();
+    };
     if (_isIos) _lifecycle.onResume = _onIosResume;
     // 【v2.0.0】弹幕调度器与显示设置必须在 boot 之前就绪：
     // `_loadDanmaku()` 在起播成功后立即调用，那时如果 `_danmakuApi` 还是
@@ -513,11 +515,12 @@ class _PlayerPageState extends State<PlayerPage> {
       enabled: Store.settings.danmakuEnabled,
       opacity: Store.settings.danmakuOpacity,
       fontSize: Store.settings.danmakuFontSize,
-      followVideoSpeed: _isIos && Store.settings.danmakuFollowSpeed,
-      showTop: !_isIos || Store.settings.danmakuShowTop,
-      showBottom: !_isIos || Store.settings.danmakuShowBottom,
-      blockedWords: _isIos ? Store.settings.danmakuBlockedWords : const [],
+      followVideoSpeed: _isMobile && Store.settings.danmakuFollowSpeed,
+      showTop: !_isMobile || Store.settings.danmakuShowTop,
+      showBottom: !_isMobile || Store.settings.danmakuShowBottom,
+      blockedWords: _isMobile ? Store.settings.danmakuBlockedWords : const [],
     );
+    if (_isMobile) Store.settings.addListener(_onDanmakuPreferencesChanged);
     // 【快捷键】全局提前接管键盘事件（见 `_keyFocus` 处的说明）
     FocusManager.instance.addEarlyKeyEventHandler(_onGlobalKey);
     // ═══════════════════════════════════════════════════════════════════
@@ -586,7 +589,7 @@ class _PlayerPageState extends State<PlayerPage> {
   /// 真正隐藏/恢复。
   void _toggleDanmaku() {
     final on = !_danmakuStyle.enabled;
-    if (_isIos && on) _syncDanmakuClock(_controller);
+    if (_isMobile && on) _syncDanmakuClock(_controller);
     setState(() {
       _danmakuStyle = _danmakuStyle.copyWith(enabled: on);
     });
@@ -597,32 +600,31 @@ class _PlayerPageState extends State<PlayerPage> {
     final next = (
       positionMs: controller?.position.inMilliseconds ?? 0,
       playing: (controller?.isPlaying ?? false) &&
-          (!_isIos || !(controller?.isBuffering ?? false)),
-      speed: _isIos ? (controller?.speed ?? 1.0) : 1.0,
+          (!_isMobile || !(controller?.isBuffering ?? false)),
+      speed: _isMobile ? (controller?.speed ?? 1.0) : 1.0,
     );
     if (next != _danmakuClock.value) _danmakuClock.value = next;
   }
 
-  void _showDanmakuControls() {
-    showModalBottomSheet<void>(
-      context: context,
-      useSafeArea: true,
-      isScrollControlled: true,
-      showDragHandle: true,
-      builder: (_) => DanmakuControls(
-        initialStyle: _danmakuStyle,
-        onChanged: (style) {
-          if (!mounted) return;
-          setState(() => _danmakuStyle = style);
-          unawaited(Store.settings.setDanmakuPlaybackOptions(
-            followSpeed: style.followVideoSpeed,
-            showTop: style.showTop,
-            showBottom: style.showBottom,
-            blockedWords: style.blockedWords,
-          ));
-        },
-      ),
-    );
+  void _onDanmakuPreferencesChanged() {
+    final settings = Store.settings;
+    final style = _danmakuStyle;
+    if (!mounted || (style.followVideoSpeed == settings.danmakuFollowSpeed &&
+        style.showTop == settings.danmakuShowTop &&
+        style.showBottom == settings.danmakuShowBottom &&
+        style.fontSize == settings.danmakuFontSize &&
+        style.opacity == settings.danmakuOpacity &&
+        identical(style.blockedWords, settings.danmakuBlockedWords))) return;
+    setState(() {
+      _danmakuStyle = style.copyWith(
+        followVideoSpeed: settings.danmakuFollowSpeed,
+        showTop: settings.danmakuShowTop,
+        showBottom: settings.danmakuShowBottom,
+        blockedWords: settings.danmakuBlockedWords,
+        fontSize: settings.danmakuFontSize,
+        opacity: settings.danmakuOpacity,
+      );
+    });
   }
 
   bool _e2eToggleDone = false;
@@ -2099,7 +2101,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final traceRun = _adTracePlaybackId;
     var firstPositionLogged = false;
     final media = Uri.tryParse(_currentPlayUrl ?? '');
-    final footprint = _isIos && media != null && media.path.isNotEmpty
+    final footprint = _isMobile && media != null && media.path.isNotEmpty
         ? WatchCoverageSampler()
         : null;
     final clock = footprint == null ? null : (Stopwatch()..start());
@@ -2134,7 +2136,8 @@ class _PlayerPageState extends State<PlayerPage> {
           elapsedMs: clock!.elapsedMilliseconds,
           rate: controller.speed,
           revision: _footprintRevision,
-          eligible: _stage == _Stage.playing && _canProbePlayerUi &&
+          eligible: _stage == _Stage.playing &&
+              (_lifecycle.state == null || _lifecycle.state == AppLifecycleState.resumed) &&
               playing && controller.initialized &&
               controller.width > 0 && controller.height > 0 &&
               !controller.isBuffering && !controller.hasError && !controller.isCompleted,
@@ -2163,7 +2166,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
       // 仅刷新弹幕子树：整页 setState 会重建视频 Stack、手势、控制栏，
       // 高频 position 回调下尤其容易造成卡顿。播放/暂停也由同一时钟驱动。
-      if (_danmakus.isNotEmpty && (!_isIos || _danmakuStyle.enabled)) {
+      if (_danmakus.isNotEmpty && (!_isMobile || _danmakuStyle.enabled)) {
         _syncDanmakuClock(controller);
       }
       if (controller.hasError && !controller.isCompleted) {
@@ -2920,7 +2923,7 @@ class _PlayerPageState extends State<PlayerPage> {
   ({double episode, int id, int position, int duration})? _lastIosSavedProgress;
 
   void _saveProgress() {
-    if (_isIos) unawaited(Store.watchFootprint.flush());
+    if (_isMobile) unawaited(Store.watchFootprint.flush());
     final c = _controller;
     if (c == null || !c.initialized) return;
     final pos = c.position.inMilliseconds;
@@ -3674,7 +3677,7 @@ class _PlayerPageState extends State<PlayerPage> {
     } catch (e) {
       kLog('[播放] 设置倍速失败（忽略）: $e');
     }
-    if (mounted && _isIos && _danmakuStyle.enabled) {
+    if (mounted && _isMobile && _danmakuStyle.enabled) {
       _syncDanmakuClock(_controller);
     }
     await Store.settings.setPlaybackSpeed(v);
@@ -3966,6 +3969,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _controller?.dispose();
     _danmakuGeneration++;
     _danmakuApi.dispose();
+    if (_isMobile) Store.settings.removeListener(_onDanmakuPreferencesChanged);
     _danmakuClock.dispose();
     _iosBuffering.dispose();
     // 【v2.1.16】缓存区间轮询与通知器
@@ -4139,11 +4143,6 @@ class _PlayerPageState extends State<PlayerPage> {
                     : Icons.subtitles_off_rounded,
                 _toggleDanmaku,
               ),
-              if (_isIos && _stage == _Stage.playing)
-                Tooltip(
-                  message: '弹幕设置',
-                  child: _miniBtn(Icons.tune_rounded, _showDanmakuControls),
-                ),
               _miniBtn(Icons.fullscreen_rounded, _toggleFullscreen,
                 solar: 'full-screen', label: '全屏'),
             ],
@@ -4994,12 +4993,6 @@ class _PlayerPageState extends State<PlayerPage> {
                   size: 20,
                 ),
                 tooltip: _danmakuStyle.enabled ? '关闭弹幕' : '打开弹幕',
-              ),
-            if (_isIos && _stage == _Stage.playing)
-              IconButton(
-                onPressed: _showDanmakuControls,
-                icon: const Icon(Icons.tune_rounded, color: Colors.white, size: 20),
-                tooltip: '弹幕设置',
               ),
             IconButton(
               onPressed: () => Store.progress.markWatched(

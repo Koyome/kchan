@@ -167,7 +167,7 @@ class _MePageState extends State<MePage> with WidgetsBindingObserver {
               ],
             ),
           ),
-          if (useIosPresentation) ...[
+          if (useMobilePresentation) ...[
             const SizedBox(height: 14),
             AnimatedBuilder(
               animation: Store.watchFootprint,

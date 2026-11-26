@@ -142,18 +142,25 @@ void main() {
     expect(Store.watchFootprint.titleCount, 0);
   });
 
-  testWidgets('iOS 我的页面可打开观看足迹和两项统计', (tester) async {
-    await tester.runAsync(Store.watchFootprint.clear);
-    addTearDown(Store.watchFootprint.clear);
-    _play(Store.watchFootprint, 0, 90000);
-    await tester.pumpWidget(const MaterialApp(home: MePage()));
-    expect(find.text('1 部番剧 · 1 集'), findsOneWidget);
-    await tester.tap(find.text('观看足迹'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 350));
-    expect(find.text('看过的番剧'), findsOneWidget);
-    expect(find.text('观看总集数'), findsOneWidget);
-    expect(find.text('第一季'), findsOneWidget);
-    expect(find.text('已计入 1 集'), findsOneWidget);
-  }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
+  testWidgets(
+    '安卓和 iOS 的我的页面都能打开观看足迹和两项统计',
+    (tester) async {
+      await tester.runAsync(Store.watchFootprint.clear);
+      addTearDown(Store.watchFootprint.clear);
+      _play(Store.watchFootprint, 0, 90000);
+      await tester.pumpWidget(const MaterialApp(home: MePage()));
+      expect(find.text('1 部番剧 · 1 集'), findsOneWidget);
+      await tester.tap(find.text('观看足迹'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.text('看过的番剧'), findsOneWidget);
+      expect(find.text('观看总集数'), findsOneWidget);
+      expect(find.text('第一季'), findsOneWidget);
+      expect(find.text('已计入 1 集'), findsOneWidget);
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.iOS,
+    }),
+  );
 }

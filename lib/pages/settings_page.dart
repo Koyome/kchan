@@ -10,6 +10,7 @@ import '../api/bangumi_api.dart';
 import '../api/self_check.dart';
 import '../api/update_service.dart';
 import '../api/danmaku_api.dart' show DandanCredentials;
+import '../widgets/danmaku_controls.dart';
 import '../api/follow_updates.dart';
 import '../api/kazumi_rules.dart' show BuiltinRules, RuleRegistry;
 import '../api/remote/remote_config.dart';
@@ -314,6 +315,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 activeThumbColor: K.accent,
                 onChanged: (v) => Store.settings.setDanmakuEnabled(v),
               ),
+              if (useMobilePresentation) DanmakuControls(settings: Store.settings),
               // ---- 弹幕聚合实例（覆盖率关键）----
               //
               // 为什么放在最前面：B站单源实测只覆盖约 85%
