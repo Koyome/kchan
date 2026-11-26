@@ -6,11 +6,11 @@ iPhone 和 iPad 当前主版本为 **V2.3.2 b51**，从 [K酱官网下载](https
 
 ## 下载测试包
 
-**V2.3.2 b57** 是广告过滤与弹幕设置测试版。播放页的「弹幕设置」可以切换倍速跟随、顶部与底部弹幕，也可以输入要屏蔽的关键词。
+**V2.3.2 b58** 包含广告过滤、弹幕设置和观看足迹。播放页的「弹幕设置」可以切换倍速跟随、顶部与底部弹幕，也可以输入要屏蔽的关键词。「我的 → 观看足迹」显示实际看过的番剧与剧集数。
 
 1. 登录 GitHub 上有测试仓库权限的账号，打开 [K酱 iOS Actions](https://github.com/Koyome/kchan-ios-ci/actions/workflows/ios.yml)。
 2. 打开最近一次绿色构建，在页面底部下载 `Kchan-iOS-unsigned`。
-3. 解压外层 ZIP，拿到文件名含版本号和构建号的 IPA。同目录的 `.sha256` 可用于校验。Windows 上可以运行 `Get-FileHash -Algorithm SHA256 .\Kchan-iOS-v2.3.2-b57_no_sign.ipa`。
+3. 解压外层 ZIP，拿到文件名含版本号和构建号的 IPA。同目录的 `.sha256` 可用于校验。Windows 上可以运行 `Get-FileHash -Algorithm SHA256 .\Kchan-iOS-v2.3.2-b58_no_sign.ipa`。
 
 需要重新构建时，在同一页面点 **Run workflow**，选 `main`，再点 **Run workflow**。流程用 GitHub 的 macOS runner 编译 iPhone 和 iPad 共用的 arm64 包，最低系统要求为 iOS 或 iPadOS 15。
 

@@ -225,10 +225,12 @@ class _PlayerPageState extends State<PlayerPage> {
   /// 【v2.1.12】最近一次 seek 的时间：看门狗据此豁免误判
   DateTime? _lastSeekAt;
   int _userSeekRevision = 0;
+  int _footprintRevision = 0;
 
   /// 包装一次 seek：记录时间，供看门狗豁免
   void _markSeek({bool user = false}) {
     _lastSeekAt = DateTime.now();
+    _footprintRevision++;
     if (user) _userSeekRevision++;
   }
 
@@ -534,6 +536,7 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   void _onIosInactive() {
+    _footprintRevision++;
     _iosResumeWork?.cancel();
     _outWatchdog?.cancel();
     _rangeTimer?.cancel();
@@ -2095,6 +2098,16 @@ class _PlayerPageState extends State<PlayerPage> {
   void _listenToPlayback(VideoHandle controller) {
     final traceRun = _adTracePlaybackId;
     var firstPositionLogged = false;
+    final media = Uri.tryParse(_currentPlayUrl ?? '');
+    final footprint = _isIos && media != null && media.path.isNotEmpty
+        ? WatchCoverageSampler()
+        : null;
+    final clock = footprint == null ? null : (Stopwatch()..start());
+    final episode = _epSort;
+    final timeline = footprint == null ? '' : MediaCache.cacheKeyOf(
+      '${_rule?.name ?? ''}|$_lineName|${media!.host}${media.path}|'
+      '${_cacheHandle?.proxied ?? false}|${Store.settings.adFilterEnabled}',
+    );
     if (_isIos) _iosBuffering.value = controller.isBuffering && !controller.hasError;
     controller.addListener(() {
       if (!mounted || !identical(_controller, controller)) return;
@@ -2113,6 +2126,29 @@ class _PlayerPageState extends State<PlayerPage> {
       // 【v2.0.0】播放/暂停切换时同步防息屏状态：
       // 暂停时恢复系统默认（省电），继续播放时重新阻止息屏。
       final playing = controller.isPlaying;
+      if (footprint != null && !Store.watchFootprint.hasEpisode(widget.subject.id, episode)) {
+        final durationMs = controller.duration.inMilliseconds;
+        final span = footprint.observe(
+          positionMs: lm,
+          durationMs: durationMs,
+          elapsedMs: clock!.elapsedMilliseconds,
+          rate: controller.speed,
+          revision: _footprintRevision,
+          eligible: _stage == _Stage.playing && _canProbePlayerUi &&
+              playing && controller.initialized &&
+              controller.width > 0 && controller.height > 0 &&
+              !controller.isBuffering && !controller.hasError && !controller.isCompleted,
+        );
+        if (span != null) {
+          Store.watchFootprint.recordSpan(
+            subject: widget.subject,
+            episode: episode,
+            timeline: timeline,
+            durationMs: durationMs,
+            span: span,
+          );
+        }
+      }
       _playbackNotification?.syncState(
         playing: playing && !controller.isCompleted,
         buffering: controller.isBuffering,
@@ -2884,6 +2920,7 @@ class _PlayerPageState extends State<PlayerPage> {
   ({double episode, int id, int position, int duration})? _lastIosSavedProgress;
 
   void _saveProgress() {
+    if (_isIos) unawaited(Store.watchFootprint.flush());
     final c = _controller;
     if (c == null || !c.initialized) return;
     final pos = c.position.inMilliseconds;

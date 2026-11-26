@@ -14,6 +14,8 @@ import '../api/source_groups.dart';
 import '../api/video_sources.dart';
 import '../api/system_proxy.dart';
 
+part 'watch_footprint.dart';
+
 /// 收藏状态（与 Bangumi 编号一致）
 enum FavStatus {
   none(0, '未收藏'),
@@ -1224,6 +1226,7 @@ class Store {
   static final progress = ProgressStore();
   static final history = HistoryStore();
   static final followUpdates = FollowUpdatesStore();
+  static final watchFootprint = WatchFootprintStore();
 
   /// 应用数据目录（账号头像缓存等也放这里）
   static Directory? dir;
@@ -1243,6 +1246,7 @@ class Store {
       progress.init(dir_),
       history.init(dir_),
       followUpdates.init(dir_),
+      watchFootprint.init(dir_),
     ]);
   }
 
@@ -1251,5 +1255,6 @@ class Store {
     progress.clear();
     history.clear();
     followUpdates.clear();
+    await watchFootprint.clear();
   }
 }

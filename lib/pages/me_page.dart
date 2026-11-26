@@ -19,6 +19,7 @@ import 'account/profile_page.dart';
 import 'history_page.dart';
 import 'library_page.dart';
 import 'settings_page.dart';
+import 'watch_footprint_page.dart';
 
 class MePage extends StatefulWidget {
   const MePage({super.key});
@@ -166,6 +167,25 @@ class _MePageState extends State<MePage> with WidgetsBindingObserver {
               ],
             ),
           ),
+          if (useIosPresentation) ...[
+            const SizedBox(height: 14),
+            AnimatedBuilder(
+              animation: Store.watchFootprint,
+              builder: (_, __) => Card(
+                clipBehavior: Clip.antiAlias,
+                child: ListTile(
+                  leading: const Icon(Icons.insights_rounded),
+                  title: const Text('观看足迹'),
+                  subtitle: Text(
+                    '${Store.watchFootprint.titleCount} 部番剧 · '
+                    '${Store.watchFootprint.episodeCount} 集',
+                  ),
+                  trailing: Icon(Icons.chevron_right_rounded, color: colors.onSurfaceVariant),
+                  onTap: () => _openModule(const WatchFootprintPage()),
+                ),
+              ),
+            ),
+          ],
           const SizedBox(height: 14),
           Card(
             clipBehavior: Clip.antiAlias,

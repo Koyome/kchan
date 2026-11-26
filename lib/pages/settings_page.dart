@@ -667,7 +667,7 @@ class _SettingsPageState extends State<SettingsPage> {
                             context: context,
                             builder: (ctx) => AlertDialog(
                               title: const Text('清除全部本地数据？'),
-                              content: const Text('将删除本机的收藏、观看进度与历史记录。此操作不可撤销。'),
+                              content: const Text('将删除本机的收藏、观看进度、历史记录与观看足迹。此操作不可撤销。'),
                               actions: [
                                 TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
                                 FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('确认清除')),
