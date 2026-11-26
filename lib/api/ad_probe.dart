@@ -45,12 +45,20 @@ import 'ad_detect.dart';
 import 'diag_log.dart' show kLog;
 import 'playback_probe.dart';
 
+typedef _FragmentFingerprint = ({
+  int bytes,
+  String sha,
+  String? head,
+  String? tail,
+});
+
 class AdProbe {
   AdProbe._();
 
   static const _maxCandidates = 8;
   static const _concurrency = 8;
   static const _cacheTtl = Duration(minutes: 30);
+  static const _fingerprintWindow = 32 * 1024;
 
   /// 候选块时长上限（秒）
   static const _candidateMaxDur = 18.0;
@@ -60,20 +68,60 @@ class AdProbe {
 
   // 03:13 真机标记中插，按播放顺序核验过的七个完整 TS 分片。
   static const _lzFingerprints = [
-    (bytes: 993016,
+    (bytes: 993016, head: null, tail: null,
       sha: '23e13a36cb8655ed08723cc4db2c3c8d1fabc67524ba253999033d9d5052018f'),
-    (bytes: 1215608,
+    (bytes: 1215608, head: null, tail: null,
       sha: '1960fbbfd2f2b6fa23326b905feae6e9bb66de90c138d5810dd9be5c4ac3205a'),
-    (bytes: 1245876,
+    (bytes: 1245876, head: null, tail: null,
       sha: '909004e66c79289f8aa82496fa62d9a978082077048d2bf2ab9ec727d0497b5f'),
-    (bytes: 1100552,
+    (bytes: 1100552, head: null, tail: null,
       sha: 'd141ae3c958a04bb8de901091ae4f3fda78810ddccbec50ce4133883251e470b'),
-    (bytes: 855024,
+    (bytes: 855024, head: null, tail: null,
       sha: '9c15a232114035537eb267ea23f588ed9021102b96f0a3566d6b2c1526f77ae2'),
-    (bytes: 1056560,
+    (bytes: 1056560, head: null, tail: null,
       sha: '7209ae7e9f20d337ea9f63c4b7606ebef93c7fe1aa2ee325efb519016e2a44f4'),
-    (bytes: 616640,
+    (bytes: 616640, head: null, tail: null,
       sha: '1d4a3f8061c28248a74cf8110b948d9ec8ca8d1e35ee5ac28bf61ed8cf1e230b'),
+  ];
+
+  // MXdm's 16.47s insert, captured on two CDNs with different encodes.
+  static const _mxdmFingerprints = [
+    [
+      (bytes: 2796124,
+        sha: 'b90f351df669c22776527549dd3645c80e086cac9a4e9b9945c875f3fa124073',
+        head: '4b2d115f37bcd1b5d6025bf2548d655f5cc7a5dab8b413bb859154936a6b2395',
+        tail: '014c3a4a1d4eebc34e1ce98e7df0f53701fe4641696a9038636e105d65462d5d'),
+      (bytes: 1488396,
+        sha: 'ab9d785c53c2180cec17a3b02b25a2fb7eafbf169f2ded755bb0647eb0d2716a',
+        head: 'aa3c8694d3378d2ad64901d808d0c2fe8738b6b2222e9f2eaab425bb843d7747',
+        tail: 'f8f423636eeed7e6fc112764e63d0b15405b85259fff1b7bedf42fdf22a5b5ca'),
+      (bytes: 1734112,
+        sha: 'dd7556d8f6e16212f7671d85a52a201b6aeb45951b7ccab6e160fa61051c23da',
+        head: 'e5c6bb9a2746dd64484d4c923d6241a9a1d30690f656f6a19cc440293808e204',
+        tail: '1349bd925f16dc36d8d037283ce206f11cea8f708e46c518e23690585e4c5c81'),
+      (bytes: 656496,
+        sha: 'a5358c6d397931fdbd3d736943cacbe9be5148c92a3b441595592e81a27ead9b',
+        head: '0ad48f900daf55d8e6d58185756115d9e753277d9d480478052ad082c617eaed',
+        tail: '679316e423340178eb71f051f57a335e21fcf94a383b312be605ab3da676428a'),
+    ],
+    [
+      (bytes: 2794056,
+        sha: '5926a62746109f49a10f43a58ac0c597947462e788806c550e7d21cdedfe5175',
+        head: '638563fe49d9604cec4cfc6631d98cacf6291b9cd9ef909475d4123f3084a274',
+        tail: '6edb4f1544201406c24945bc7db77e7c348fdc810603331f72a37aa45986c372'),
+      (bytes: 1501932,
+        sha: 'f42d4813ad8085c69a51acdeb6032029ec673b171c0edcacceda2d971677d3c1',
+        head: '594331160bc1f6ddc03f174117299167f711c92b0e70d263163cf4a8e121917c',
+        tail: '1f9ed30bfc162de3d457d9831b309d51f46e8334377a63ce013ce0221554c71e'),
+      (bytes: 1717004,
+        sha: 'aec4fced1156e61141677fd4b0c53ff3f93d3cdb8ce0471f618a20d06d148ecd',
+        head: 'fb93d501d86a113cc00e96b87fdbd6a9b33d7f444082071417e8e322e1cfd1c3',
+        tail: 'c0d94dc0d6c607e4fef06aa2305050b57d467a6b4889a03a11021b3df494507d'),
+      (bytes: 652736,
+        sha: '65e662ffec160442fccdf93820be19524fc935c02df831a461e7cee526445bc3',
+        head: 'ff679e1fad1b2b100626bca99fce32f028c3bf69aef8a4fc95ba566445e84f5a',
+        tail: 'cbf081f82b43d0d29f0257a860b4294de4137c732abff99377c754970d767ef2'),
+    ],
   ];
 
   static Future<AdVerification> verifiedLines(
@@ -82,57 +130,131 @@ class AdProbe {
     Map<String, String> headers,
   ) =>
       verifiedAdLines(lines, base,
-          checkFingerprint: (urls) => _matchesLzContent(urls, headers));
+          checkFingerprint: (urls) => _matchesKnownContent(urls, headers));
 
-  static Future<bool> _matchesLzContent(
+  static Future<AdFingerprintResult> _matchesKnownContent(
     List<Uri> urls,
     Map<String, String> headers,
   ) async {
-    if (urls.length != _lzFingerprints.length) return false;
+    final variants = switch (urls.length) {
+      4 => _mxdmFingerprints,
+      7 => const [_lzFingerprints],
+      _ => const <List<_FragmentFingerprint>>[],
+    };
+    if (variants.isEmpty) return AdFingerprintResult.unavailable;
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 2)
       ..autoUncompress = false;
+    final sw = Stopwatch()..start();
     try {
       await Future.wait([
         for (var i = 0; i < urls.length; i++)
-          _checkLzSegment(client, urls[i], headers, i),
+          _checkKnownSegment(
+            client, urls[i], headers, [for (final variant in variants) variant[i]],
+          ),
       ], eagerError: true).timeout(const Duration(seconds: 4));
-      PlaybackProbe.log('ADP', 'verifiedFingerprint segments=${urls.length}');
-      return true;
+      PlaybackProbe.log('ADP', 'verifiedFingerprint segments=${urls.length} elapsedMs=${sw.elapsedMilliseconds}');
+      return AdFingerprintResult.verified;
+    } on TimeoutException {
+      PlaybackProbe.log('ADP', 'fingerprintTimeout segments=${urls.length} elapsedMs=${sw.elapsedMilliseconds}');
+      return AdFingerprintResult.timeout;
+    } on FormatException {
+      PlaybackProbe.log('ADP', 'fingerprintMismatch segments=${urls.length}');
+      return AdFingerprintResult.mismatch;
     } catch (_) {
-      return false;
+      PlaybackProbe.log('ADP', 'fingerprintUnavailable segments=${urls.length}');
+      return AdFingerprintResult.unavailable;
     } finally {
       client.close(force: true);
     }
   }
 
-  static Future<void> _checkLzSegment(
+  static Future<void> _checkKnownSegment(
     HttpClient client,
     Uri url,
     Map<String, String> headers,
-    int index,
+    List<_FragmentFingerprint> expected,
   ) async {
-    final expected = _lzFingerprints[index];
+    const headEnd = _fingerprintWindow - 1;
+    var response = await _requestFingerprint(
+      client, url, headers,
+      range: expected.first.head == null ? null : 'bytes=0-$headEnd',
+    );
+    if (expected.first.head != null &&
+        response.statusCode == HttpStatus.partialContent) {
+      final headRange = response.headers.value(HttpHeaders.contentRangeHeader);
+      final head = await _readFingerprint(response, _fingerprintWindow);
+      final matches = expected.where((entry) =>
+          headRange == 'bytes 0-$headEnd/${entry.bytes}' &&
+          head.bytes == _fingerprintWindow && head.sha == entry.head);
+      if (matches.isEmpty) throw const FormatException('Unrecognized fragment head');
+      final match = matches.first;
+      final tailStart = match.bytes - _fingerprintWindow;
+      final tailEnd = match.bytes - 1;
+      response = await _requestFingerprint(
+        client, url, headers, range: 'bytes=$tailStart-$tailEnd',
+      );
+      if (response.statusCode == HttpStatus.partialContent) {
+        final range = response.headers.value(HttpHeaders.contentRangeHeader);
+        if (range != 'bytes $tailStart-$tailEnd/${match.bytes}') {
+          throw const FormatException('Unexpected fragment range');
+        }
+        final tail = await _readFingerprint(response, _fingerprintWindow);
+        if (tail.bytes != _fingerprintWindow || tail.sha != match.tail) {
+          throw const FormatException('Unrecognized fragment tail');
+        }
+        return;
+      }
+    }
+    if (response.statusCode != HttpStatus.ok) {
+      throw HttpException('Fingerprint response HTTP ${response.statusCode}');
+    }
+    // A server that ignores Range returns a full response. Verify its full hash.
+    if (response.contentLength >= 0 &&
+        !expected.any((entry) => entry.bytes == response.contentLength)) {
+      throw const FormatException('Unexpected fragment length');
+    }
+    final limit = expected.map((entry) => entry.bytes).reduce(max);
+    final fingerprint = await _readFingerprint(response, limit);
+    if (!expected.any((entry) =>
+        entry.bytes == fingerprint.bytes && entry.sha == fingerprint.sha)) {
+      throw const FormatException('Unrecognized fragment');
+    }
+  }
+
+  static Future<HttpClientResponse> _requestFingerprint(
+    HttpClient client,
+    Uri url,
+    Map<String, String> headers, {
+    String? range,
+  }) async {
     final req = await client.getUrl(url);
     headers.forEach((name, value) => req.headers.set(name, value));
     req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
     req.headers.removeAll(HttpHeaders.rangeHeader);
-    final res = await req.close();
-    if (res.statusCode != HttpStatus.ok ||
-        (res.contentLength >= 0 && res.contentLength != expected.bytes)) {
-      throw const FormatException('Unexpected fragment response');
+    if (range != null) req.headers.set(HttpHeaders.rangeHeader, range);
+    final response = await req.close();
+    if (range != null &&
+        const {400, 403, 416, 501}.contains(response.statusCode)) {
+      await response.listen(null).cancel();
+      return _requestFingerprint(client, url, headers);
     }
+    return response;
+  }
+
+  static Future<({int bytes, String sha})> _readFingerprint(
+    HttpClientResponse response,
+    int limit,
+  ) async {
     var size = 0;
-    final digest = await sha256.bind(res.map((bytes) {
+    final digest = await sha256.bind(response.map((bytes) {
       size += bytes.length;
-      if (size > expected.bytes) {
+      if (size > limit) {
         throw const FormatException('Unexpected fragment length');
       }
       return bytes;
     })).single;
-    if (size != expected.bytes || digest.toString() != expected.sha) {
-      throw const FormatException('Unrecognized fragment');
-    }
+    return (bytes: size, sha: digest.toString());
   }
 
   /// 【v2.2.2】跨集学习：同一部番的广告插入点基本固定（实测第1集 4:58.9、

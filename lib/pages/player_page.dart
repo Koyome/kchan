@@ -40,6 +40,7 @@ import '../models.dart';
 import '../store/local_store.dart';
 import '../theme.dart';
 import '../widgets/danmaku_layer.dart';
+import '../widgets/danmaku_controls.dart';
 import '../widgets/ios_solar_icon.dart';
 import '../widgets/solar_icon.dart';
 
@@ -416,8 +417,8 @@ class _PlayerPageState extends State<PlayerPage> {
   List<DanmakuItem> _danmakus = const [];
 
   /// 弹幕时间轴只通知弹幕子树，避免每次播放器位置更新都重建整张播放页。
-  final ValueNotifier<({int positionMs, bool playing})> _danmakuClock =
-      ValueNotifier((positionMs: 0, playing: false));
+  final ValueNotifier<({int positionMs, bool playing, double speed})> _danmakuClock =
+      ValueNotifier((positionMs: 0, playing: false, speed: 1.0));
   int _danmakuGeneration = 0;
 
   /// 当前是否已置「禁止息屏」（避免重复调用 Win32 API）
@@ -510,6 +511,10 @@ class _PlayerPageState extends State<PlayerPage> {
       enabled: Store.settings.danmakuEnabled,
       opacity: Store.settings.danmakuOpacity,
       fontSize: Store.settings.danmakuFontSize,
+      followVideoSpeed: _isIos && Store.settings.danmakuFollowSpeed,
+      showTop: !_isIos || Store.settings.danmakuShowTop,
+      showBottom: !_isIos || Store.settings.danmakuShowBottom,
+      blockedWords: _isIos ? Store.settings.danmakuBlockedWords : const [],
     );
     // 【快捷键】全局提前接管键盘事件（见 `_keyFocus` 处的说明）
     FocusManager.instance.addEarlyKeyEventHandler(_onGlobalKey);
@@ -578,17 +583,43 @@ class _PlayerPageState extends State<PlayerPage> {
   /// 真正隐藏/恢复。
   void _toggleDanmaku() {
     final on = !_danmakuStyle.enabled;
-    final controller = _controller;
-    if (_isIos && on && controller != null) {
-      _danmakuClock.value = (
-        positionMs: controller.position.inMilliseconds,
-        playing: controller.isPlaying,
-      );
-    }
+    if (_isIos && on) _syncDanmakuClock(_controller);
     setState(() {
       _danmakuStyle = _danmakuStyle.copyWith(enabled: on);
     });
     _showHint(on ? '弹幕：开' : '弹幕：关');
+  }
+
+  void _syncDanmakuClock(VideoHandle? controller) {
+    final next = (
+      positionMs: controller?.position.inMilliseconds ?? 0,
+      playing: (controller?.isPlaying ?? false) &&
+          (!_isIos || !(controller?.isBuffering ?? false)),
+      speed: _isIos ? (controller?.speed ?? 1.0) : 1.0,
+    );
+    if (next != _danmakuClock.value) _danmakuClock.value = next;
+  }
+
+  void _showDanmakuControls() {
+    showModalBottomSheet<void>(
+      context: context,
+      useSafeArea: true,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => DanmakuControls(
+        initialStyle: _danmakuStyle,
+        onChanged: (style) {
+          if (!mounted) return;
+          setState(() => _danmakuStyle = style);
+          unawaited(Store.settings.setDanmakuPlaybackOptions(
+            followSpeed: style.followVideoSpeed,
+            showTop: style.showTop,
+            showBottom: style.showBottom,
+            blockedWords: style.blockedWords,
+          ));
+        },
+      ),
+    );
   }
 
   bool _e2eToggleDone = false;
@@ -1560,7 +1591,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _sameSourceRetried = false;
       _danmakuGeneration++; // 旧请求返回时不允许污染新一集
       _danmakus = const []; // 换源/换集后重新拉弹幕
-      _danmakuClock.value = (positionMs: 0, playing: false);
+      _syncDanmakuClock(null);
       _danmakuKey = UniqueKey();
       _danmakuLoadStarted = false; // 允许新的一集重新加载
     });
@@ -2097,9 +2128,7 @@ class _PlayerPageState extends State<PlayerPage> {
       // 仅刷新弹幕子树：整页 setState 会重建视频 Stack、手势、控制栏，
       // 高频 position 回调下尤其容易造成卡顿。播放/暂停也由同一时钟驱动。
       if (_danmakus.isNotEmpty && (!_isIos || _danmakuStyle.enabled)) {
-        final next = (positionMs: controller.position.inMilliseconds,
-            playing: controller.isPlaying);
-        if (next != _danmakuClock.value) _danmakuClock.value = next;
+        _syncDanmakuClock(controller);
       }
       if (controller.hasError && !controller.isCompleted) {
         final msg = controller.errorText ?? '未知错误';
@@ -2233,9 +2262,7 @@ class _PlayerPageState extends State<PlayerPage> {
       );
       if (!mounted || generation != _danmakuGeneration) return;
       // 网络返回时从真实播放位置开始，不从 0 毫秒补发整集弹幕。
-      final c = _controller;
-      _danmakuClock.value = (positionMs: c?.position.inMilliseconds ?? 0,
-          playing: c?.isPlaying ?? false);
+      _syncDanmakuClock(_controller);
       setState(() {
         _danmakus = list;
         _danmakuKey = UniqueKey();
@@ -3610,6 +3637,9 @@ class _PlayerPageState extends State<PlayerPage> {
     } catch (e) {
       kLog('[播放] 设置倍速失败（忽略）: $e');
     }
+    if (mounted && _isIos && _danmakuStyle.enabled) {
+      _syncDanmakuClock(_controller);
+    }
     await Store.settings.setPlaybackSpeed(v);
     if (mounted) setState(() {});
   }
@@ -4067,11 +4097,16 @@ class _PlayerPageState extends State<PlayerPage> {
               if (_isIos && _stage == _Stage.playing)
                 _miniBtn(Icons.cast, _openIosCast, solar: 'screencast', label: '投屏'),
               _miniBtn(
-                Store.settings.danmakuEnabled
+                _danmakuStyle.enabled
                     ? Icons.subtitles_rounded
                     : Icons.subtitles_off_rounded,
                 _toggleDanmaku,
               ),
+              if (_isIos && _stage == _Stage.playing)
+                Tooltip(
+                  message: '弹幕设置',
+                  child: _miniBtn(Icons.tune_rounded, _showDanmakuControls),
+                ),
               _miniBtn(Icons.fullscreen_rounded, _toggleFullscreen,
                 solar: 'full-screen', label: '全屏'),
             ],
@@ -4446,7 +4481,7 @@ class _PlayerPageState extends State<PlayerPage> {
                   // 弹幕时间轴只更新这棵子树，保留视频纹理和控制栏的稳定性。
                   if (_danmakus.isNotEmpty && Store.settings.danmakuEnabled)
                     Positioned.fill(
-                      child: ValueListenableBuilder<({int positionMs, bool playing})>(
+                      child: ValueListenableBuilder<({int positionMs, bool playing, double speed})>(
                         valueListenable: _danmakuClock,
                         builder: (_, clock, __) => DanmakuLayer(
                           key: _danmakuKey,
@@ -4454,6 +4489,7 @@ class _PlayerPageState extends State<PlayerPage> {
                           positionMs: clock.positionMs,
                           style: _danmakuStyle,
                           playing: clock.playing,
+                          playbackSpeed: clock.speed,
                         ),
                       ),
                     ),
@@ -4921,6 +4957,12 @@ class _PlayerPageState extends State<PlayerPage> {
                   size: 20,
                 ),
                 tooltip: _danmakuStyle.enabled ? '关闭弹幕' : '打开弹幕',
+              ),
+            if (_isIos && _stage == _Stage.playing)
+              IconButton(
+                onPressed: _showDanmakuControls,
+                icon: const Icon(Icons.tune_rounded, color: Colors.white, size: 20),
+                tooltip: '弹幕设置',
               ),
             IconButton(
               onPressed: () => Store.progress.markWatched(

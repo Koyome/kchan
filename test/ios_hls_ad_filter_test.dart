@@ -193,6 +193,50 @@ void main() {
     expect(await read(url.resolve(paths[30])), '/last.ts');
   });
 
+  test('安卓 b46 核验的 MXdm 四片在 iOS 清单中剔除，形状相似的分片保留', () async {
+    const ads = [
+      '900e0e30f885cde09d85074a490e6dc5.ts',
+      '09ef906d9676cf60969618cd0e7581f5.ts',
+      '3573545e5f9ebfea60f2daf89a5c22bc.ts',
+      'b592c028181c7521d087083cb4ede172.ts',
+    ];
+    const times = [6.633333, 3.333333, 4.8, 1.7];
+    String withInsert(List<String> parts) => [
+      _header.trimRight(),
+      '#EXTINF:6,\nfirst.ts',
+      '#EXT-X-DISCONTINUITY',
+      for (var i = 0; i < parts.length; i++)
+        '#EXTINF:${times[i]},\nmedia/${parts[i]}?token=rotated',
+      '#EXT-X-DISCONTINUITY',
+      '#EXTINF:6,\nlast.ts',
+      _end,
+    ].join('\n');
+    manifests['/mxdm'] = withInsert(ads);
+    manifests['/similar'] = withInsert(['a.ts', 'b.ts', 'c.ts', 'd.ts']);
+    final url = await prepare('/mxdm');
+    final filtered = await read(url);
+    final parts = _mediaLines(filtered);
+    expect(parts, hasLength(2));
+    expect('#EXT-X-DISCONTINUITY'.allMatches(filtered), hasLength(1));
+    expect(await read(url.resolve(parts.first)), '/first.ts');
+    expect(await read(url.resolve(parts.last)), '/last.ts');
+
+    expect(_mediaLines(await read(await prepare('/similar'))), hasLength(6));
+    Store.settings.adFilterEnabled = false;
+    expect(_mediaLines(await read(url)), hasLength(6));
+  });
+
+  test('带引号的 CUE 时长可过滤，跨边界的分片仍可播放', () async {
+    manifests['/open-cue'] =
+        '$_header#EXTINF:6,\nfirst.ts\n'
+        '#EXT-X-CUE-OUT:DURATION="6"\n#EXTINF:4,\ninserted.ts\n'
+        '#EXTINF:4,\noverlap.ts\n#EXTINF:6,\nlast.ts\n$_end';
+    final url = await prepare('/open-cue');
+    final parts = _mediaLines(await read(url));
+    expect(parts, hasLength(3));
+    expect(await read(url.resolve(parts[1])), '/overlap.ts');
+  });
+
   test('代理兜底复用过滤后的原清单，分片和初始化地址回源', () async {
     manifests['/fallback'] =
         '$_header#EXT-X-MAP:URI="init.mp4"\n'

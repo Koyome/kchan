@@ -39,6 +39,7 @@ library;
 // 避免歧义导入。两者语义不同：我们的是「从弹幕源拉到的原始数据」，
 // 它的是「已进入渲染管线的在场条目」。
 import 'package:canvas_danmaku/canvas_danmaku.dart' hide DanmakuItem;
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 
 import '../api/danmaku_source.dart';
@@ -49,18 +50,38 @@ class DanmakuStyle {
   final bool enabled;
   final double opacity;
   final double fontSize;
+  final bool followVideoSpeed;
+  final bool showTop;
+  final bool showBottom;
+  final List<String> blockedWords;
 
   const DanmakuStyle({
     this.enabled = true,
     this.opacity = 1.0,
     this.fontSize = 16,
+    this.followVideoSpeed = false,
+    this.showTop = true,
+    this.showBottom = true,
+    this.blockedWords = const [],
   });
 
-  DanmakuStyle copyWith({bool? enabled, double? opacity, double? fontSize}) =>
+  DanmakuStyle copyWith({
+    bool? enabled,
+    double? opacity,
+    double? fontSize,
+    bool? followVideoSpeed,
+    bool? showTop,
+    bool? showBottom,
+    List<String>? blockedWords,
+  }) =>
       DanmakuStyle(
         enabled: enabled ?? this.enabled,
         opacity: opacity ?? this.opacity,
         fontSize: fontSize ?? this.fontSize,
+        followVideoSpeed: followVideoSpeed ?? this.followVideoSpeed,
+        showTop: showTop ?? this.showTop,
+        showBottom: showBottom ?? this.showBottom,
+        blockedWords: blockedWords ?? this.blockedWords,
       );
 }
 
@@ -71,6 +92,7 @@ class DanmakuLayer extends StatefulWidget {
     required this.positionMs,
     required this.style,
     this.playing = true,
+    this.playbackSpeed = 1.0,
   });
 
   /// 全部弹幕（按 timeMs 升序）
@@ -83,6 +105,7 @@ class DanmakuLayer extends StatefulWidget {
 
   /// 播放器是否在播放（暂停时同步暂停弹幕动画）
   final bool playing;
+  final double playbackSpeed;
 
   @override
   State<DanmakuLayer> createState() => DanmakuLayerState();
@@ -90,6 +113,15 @@ class DanmakuLayer extends StatefulWidget {
 
 class DanmakuLayerState extends State<DanmakuLayer> {
   DanmakuController<void>? _c;
+  static const _scrollSeconds = 10.0;
+  static const _staticSeconds = 5.0;
+
+  double get _videoRate {
+    final speed = widget.playbackSpeed;
+    return speed.isFinite && speed > 0 ? speed : 1.0;
+  }
+
+  double get _animationRate => widget.style.followVideoSpeed ? _videoRate : 1.0;
 
   /// 下一条待发射弹幕的下标（正常播放时只前进，不重置）
   int _cursor = 0;
@@ -122,7 +154,12 @@ class DanmakuLayerState extends State<DanmakuLayer> {
     // 样式变化 → 必须走 updateOption（重建 widget 无效，见文件头说明）
     if (old.style.opacity != widget.style.opacity ||
         old.style.fontSize != widget.style.fontSize ||
-        old.style.enabled != widget.style.enabled) {
+        old.style.enabled != widget.style.enabled ||
+        old.style.showTop != widget.style.showTop ||
+        old.style.showBottom != widget.style.showBottom ||
+        old.style.followVideoSpeed != widget.style.followVideoSpeed ||
+        (widget.style.followVideoSpeed &&
+            old.playbackSpeed != widget.playbackSpeed)) {
       _applyStyle();
     }
 
@@ -135,7 +172,13 @@ class DanmakuLayerState extends State<DanmakuLayer> {
       }
     }
 
-    _pump();
+    if (widget.style.enabled &&
+        !listEquals(old.style.blockedWords, widget.style.blockedWords)) {
+      _resync(widget.positionMs);
+      _lastPos = widget.positionMs;
+    } else {
+      _pump();
+    }
   }
 
   /// 把当前设置写到 controller
@@ -146,11 +189,13 @@ class DanmakuLayerState extends State<DanmakuLayer> {
     c.updateOption(c.option.copyWith(
       fontSize: widget.style.fontSize,
       opacity: widget.style.opacity,
+      duration: _scrollSeconds / _animationRate,
+      staticDuration: _staticSeconds / _animationRate,
       // 【注意】把 hideXxx 从 false 改 true 会**立即清空该类型已在场的弹幕**，
       // 改回 false 不会恢复。所以关闭再打开会有一段空白，这是库的行为。
       hideScroll: !on,
-      hideTop: !on,
-      hideBottom: !on,
+      hideTop: !on || !widget.style.showTop,
+      hideBottom: !on || !widget.style.showBottom,
       hideSpecial: !on,
     ));
     // 打一行日志，便于确认开关真的生效（排查「能开不能关」时靠它定位）。
@@ -194,6 +239,14 @@ class DanmakuLayerState extends State<DanmakuLayer> {
   void _add(DanmakuItem e) {
     final c = _c;
     if (c == null) return;
+    if (e.mode == DanmakuMode.top && !widget.style.showTop) return;
+    if (e.mode == DanmakuMode.bottom && !widget.style.showBottom) return;
+    if (widget.style.blockedWords.isNotEmpty) {
+      final text = e.text.toLowerCase();
+      if (widget.style.blockedWords.any((word) => text.contains(word.toLowerCase()))) {
+        return;
+      }
+    }
     c.addDanmaku(DanmakuContentItem<void>(
       e.text,
       color: Color(0xFF000000 | e.color),
@@ -217,7 +270,7 @@ class DanmakuLayerState extends State<DanmakuLayer> {
     _cursor = end;
     // 0.3.3 没有 offset，只能从右边缘重新滚入最近一段。
     // 最多 60 条，防止弹幕密集区一次生成数百张字形图片。
-    final windowMs = (c.option.duration * 1000).round();
+    final windowMs = (c.option.duration * _videoRate * 1000).round();
     final start = _firstAfter(posMs - windowMs);
     final first = start > end - 60 ? start : end - 60;
     for (var i = first; i < end; i++) {
@@ -247,6 +300,7 @@ class DanmakuLayerState extends State<DanmakuLayer> {
         // 【注意】这里**不能** setState —— 它在 initState 阶段被调用
         _c = c;
         _applyStyle();
+        if (!widget.playing) c.pause();
         // controller 就绪后补一次 pump，避免首帧前到点的弹幕被漏掉
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) _pump();
@@ -257,16 +311,16 @@ class DanmakuLayerState extends State<DanmakuLayer> {
         opacity: widget.style.opacity,
         fontWeight: 4,
         // 滚动弹幕横穿屏幕的秒数
-        duration: 10,
+        duration: _scrollSeconds / _animationRate,
         // 顶部/底部静止弹幕停留秒数
-        staticDuration: 5,
+        staticDuration: _staticSeconds / _animationRate,
         strokeWidth: 1.5,
         lineHeight: 1.6,
         // 为底部控制栏预留空间，避免弹幕压住控件
         safeArea: true,
         hideScroll: !widget.style.enabled,
-        hideTop: !widget.style.enabled,
-        hideBottom: !widget.style.enabled,
+        hideTop: !widget.style.enabled || !widget.style.showTop,
+        hideBottom: !widget.style.enabled || !widget.style.showBottom,
       ),
     );
   }

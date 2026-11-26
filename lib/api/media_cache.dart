@@ -1152,11 +1152,9 @@ class MediaCache {
         for (var i = 0; i < segs.length; i++) {
           final durationLine = segs[i].durIdx;
           if (durationLine < 0) continue;
-          final startMs = (seconds * 1000).round();
+          final start = seconds;
           seconds += _parseExtinfSeconds(entries[durationLine].raw);
-          final endMs = (seconds * 1000).round();
-          if (endMs > startMs &&
-              shared.any((r) => startMs >= r.startMs && endMs <= r.endMs)) {
+          if (containsWholeAdSegment(shared, start * 1000, seconds * 1000)) {
             dropSeg.add(i);
           }
         }

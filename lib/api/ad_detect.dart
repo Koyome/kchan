@@ -4,7 +4,7 @@
 ///
 /// [detectAdRanges] 识别**播放列表自己声明的广告区间**：
 ///   · `#EXT-X-CUE-OUT` … `#EXT-X-CUE-IN` 成对出现；
-///   · `#EXT-X-CUE-OUT:DURATION=xx` 不带 CUE-IN 时，按声明的秒数截取。
+///   · CUE-OUT 的数字时长或 DURATION 属性可用于未闭合的广告区间。
 ///
 /// 为什么不再用「时长整齐 / discontinuity 块」：
 ///   实测有源（DM84）**正片本身**就被切成几十个 discontinuity + 整齐 4.17s 小段，
@@ -18,14 +18,45 @@ typedef AdRange = ({int startMs, int endMs});
 
 const _lzAdPath = '/20261003/84_9109598f/2000k/hls/751808405d700000';
 const _lzAdDurations = [4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 1.76];
+const _mxdmAdDurations = [6.633333, 3.333333, 4.8, 1.7];
+const _mxdmAdFiles = [
+  [
+    '2dbd0132f0b9a3e79a9da36de81e5a93.ts',
+    '3b0bdd0575230d026f9f5d784147c4bf.ts',
+    '3af3764df5d5cdab881be5dc5f1e6398.ts',
+    'aa2fe8e9d92eab53387a7fafb6e60c11.ts',
+  ],
+  [
+    'fb3aad0adf29c104c5de66a08305f1d8.ts',
+    'e81a8f31f1767d8989475c9b3667e7d8.ts',
+    '26d64a38d4c5bf0cf1f27323fe183b54.ts',
+    '71f42f5cc2873d0c8e23250ff607a44f.ts',
+  ],
+  [
+    '900e0e30f885cde09d85074a490e6dc5.ts',
+    '09ef906d9676cf60969618cd0e7581f5.ts',
+    '3573545e5f9ebfea60f2daf89a5c22bc.ts',
+    'b592c028181c7521d087083cb4ede172.ts',
+  ],
+];
 const _fengbaoAdHost = 'v.fengbao14.com';
 final _fengbaoAdFirstPart = RegExp(r'^(/video/adjump/time/[0-9]{13})0000000\.ts$');
 const _maxVerifiedAdSegments = 20;
 const _maxFingerprintCandidates = 2;
 typedef _AdSegment = ({int durationLine, int uriLine, double seconds, String url});
 typedef _AdBlock = ({Set<int> lines, List<Uri>? fingerprintUrls});
-typedef AdVerification = ({Set<int> removed, Set<int> candidates});
-const emptyAdVerification = (removed: <int>{}, candidates: <int>{});
+enum AdFingerprintResult { verified, mismatch, timeout, unavailable }
+
+typedef AdVerification = ({
+  Set<int> removed,
+  Set<int> candidates,
+  Map<int, AdFingerprintResult> failures,
+});
+const emptyAdVerification = (
+  removed: <int>{},
+  candidates: <int>{},
+  failures: <int, AdFingerprintResult>{},
+);
 
 final _dateRangeAttribute = RegExp(r'([A-Z0-9-]+)=("[^"]*"|[^,"]*)\s*(?:,|$)');
 
@@ -57,19 +88,20 @@ Set<int> hlsInterstitialLines(List<String> lines) {
   return drop;
 }
 
-/// akianime 两条线路使用不同的打包方式投放中插。要求完整的分片组和
-/// 两侧断点，忽略会变化的查询参数，允许广告在节目中移动。
+/// 已核验的中插要求完整的分片组和两侧断点。忽略会变化的查询参数，
+/// 允许广告在节目中移动。
 ///
 /// 命中时返回 EXTINF、URI 和入口断点行号，保留恢复正片的断点。
 /// 同形状但路径不同的块需要内容校验，避免交给域名等启发式判定。
 Future<AdVerification> verifiedAdLines(
   List<String> lines,
   Uri base, {
-  Future<bool> Function(List<Uri>)? checkFingerprint,
+  Future<AdFingerprintResult> Function(List<Uri>)? checkFingerprint,
 }) async {
   final removed = <int>{};
   final needsFingerprint = <int>{};
   final candidates = <_AdBlock>[];
+  final failures = <int, AdFingerprintResult>{};
   final block = <_AdSegment>[];
   var leftBoundary = -1;
   var leftSegment = 0;
@@ -133,12 +165,17 @@ Future<AdVerification> verifiedAdLines(
   if (!vod) return emptyAdVerification;
   if (checkFingerprint != null && candidates.isNotEmpty) {
     await Future.wait(candidates.map((candidate) async {
-      if (await checkFingerprint(candidate.fingerprintUrls!)) {
+      final result = await checkFingerprint(candidate.fingerprintUrls!);
+      if (result == AdFingerprintResult.verified) {
         removed.addAll(candidate.lines);
+      } else {
+        for (final line in candidate.lines) {
+          failures[line] = result;
+        }
       }
     }));
   }
-  return (removed: removed, candidates: needsFingerprint);
+  return (removed: removed, candidates: needsFingerprint, failures: failures);
 }
 
 _AdBlock? _verifiedAdBlock(List<_AdSegment> block, Uri base, int boundary) {
@@ -176,13 +213,49 @@ _AdBlock? _verifiedAdBlock(List<_AdSegment> block, Uri base, int boundary) {
     }
   }
 
-  if (block.length != _lzAdDurations.length) return null;
+  if (_matchesDurations(block, _mxdmAdDurations)) {
+    // Same creative, independently encoded on two CDNs. With changed paths,
+    // classify from the bytes rather than the surrounding show's bitrate.
+    final knownFiles = _mxdmAdFiles.any((files) {
+      for (var i = 0; i < files.length; i++) {
+        if (!urls[i].path.endsWith('/${files[i]}')) return false;
+      }
+      return true;
+    });
+    return (lines: lines, fingerprintUrls: knownFiles ? null : urls);
+  }
+
+  if (!_matchesDurations(block, _lzAdDurations)) return null;
   var samePaths = true;
   for (var i = 0; i < block.length; i++) {
-    if (block[i].seconds != _lzAdDurations[i]) return null;
     if (urls[i].path != '$_lzAdPath$i.ts') samePaths = false;
   }
   return (lines: lines, fingerprintUrls: samePaths ? null : urls);
+}
+
+bool _matchesDurations(List<_AdSegment> block, List<double> expected) {
+  if (block.length != expected.length) return false;
+  for (var i = 0; i < block.length; i++) {
+    if (block[i].seconds != expected[i]) return false;
+  }
+  return true;
+}
+
+const _cueOut = '#EXT-X-CUE-OUT';
+const _cueIn = '#EXT-X-CUE-IN';
+const _maxCueSeconds = 150.0;
+final _cueDuration = RegExp(
+  r'(?:^|,)\s*DURATION\s*=\s*(?:"([\d.]+)"|([\d.]+))\s*(?=,|$)',
+  caseSensitive: false,
+);
+
+/// Keep any fragment that straddles a declared ad boundary.
+bool containsWholeAdSegment(List<AdRange> ranges, double startMs, double endMs) {
+  if (ranges.isEmpty || !startMs.isFinite || !endMs.isFinite) return false;
+  final start = startMs.round();
+  final end = endMs.round();
+  return end > start &&
+      ranges.any((range) => start >= range.startMs && end <= range.endMs);
 }
 
 /// 从 m3u8 文本里识别**播放列表声明的**广告区间。
@@ -198,18 +271,20 @@ List<AdRange> detectAdRanges(String text) {
   for (final raw in lines) {
     final l = raw.trim();
     if (l.isEmpty) continue;
-    if (l.startsWith('#EXT-X-CUE-OUT')) {
+    if (l == _cueOut || l.startsWith('$_cueOut:')) {
       outStart ??= acc;
-      final m = RegExp(r'DURATION=([\d.]+)', caseSensitive: false)
-          .firstMatch(l);
-      final d = double.tryParse(m?.group(1) ?? '');
-      if (d != null && d > 0) outDuration = d;
+      if (l.length > _cueOut.length) {
+        final payload = l.substring(_cueOut.length + 1).trim();
+        final duration = _cueDuration.firstMatch(payload);
+        final d = double.tryParse(duration?.group(1) ?? duration?.group(2) ?? payload);
+        if (d != null && d > 0 && d <= _maxCueSeconds) outDuration ??= d;
+      }
       continue;
     }
-    if (l.startsWith('#EXT-X-CUE-IN')) {
+    if (l == _cueIn || l.startsWith('$_cueIn:')) {
       if (outStart != null && acc > outStart) {
         // 区间上限：超过 150s 的「广告」多半是 cue 标错，不删
-        if (acc - outStart <= 150) {
+        if (acc - outStart <= _maxCueSeconds) {
           ranges.add((
             startMs: (outStart * 1000).round(),
             endMs: (acc * 1000).round(),
@@ -222,7 +297,8 @@ List<AdRange> detectAdRanges(String text) {
     }
     if (l.startsWith('#EXTINF')) {
       final body = l.split(':').length > 1 ? l.split(':')[1] : '';
-      final d = double.tryParse(body.split(',').first.trim()) ?? 0;
+      final d = double.tryParse(body.split(',').first.trim());
+      if (d == null || !d.isFinite || d <= 0) continue;
       acc += d;
       // 只有 CUE-OUT（没有 CUE-IN）但声明了时长：到点自动闭合
       if (outStart != null && outDuration != null) {
@@ -299,8 +375,7 @@ List<AdRange> detectAdRanges(String text) {
     final start = acc;
     final end = acc + dur;
     // 【精准模式 A】整片包含才删（边界片保留，正片 0 损失）
-    final hit = ranges.any(
-        (r) => start * 1000 >= r.startMs - 1 && end * 1000 <= r.endMs + 1);
+    final hit = containsWholeAdSegment(ranges, start * 1000, end * 1000);
     acc = end;
     if (hit) {
       dropped++;

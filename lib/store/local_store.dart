@@ -205,6 +205,10 @@ class SettingsStore extends ChangeNotifier {
   static const _kDanmakuAppSecret = 'danmaku_app_secret';
   static const _kDanmakuOpacity = 'danmaku_opacity';
   static const _kDanmakuFontSize = 'danmaku_font_size';
+  static const _kDanmakuFollowSpeed = 'danmaku_follow_speed';
+  static const _kDanmakuShowTop = 'danmaku_show_top';
+  static const _kDanmakuShowBottom = 'danmaku_show_bottom';
+  static const _kDanmakuBlockedWords = 'danmaku_blocked_words';
   static const _kDanmakuApiBaseUrl = 'danmaku_api_base_url';
   // v1.4.0：网络出口（代理）设置
   static const _kProxyFollowSystem = 'proxy_follow_system';
@@ -273,6 +277,10 @@ class SettingsStore extends ChangeNotifier {
   double danmakuOpacity = 1.0;
   /// 弹幕字号
   double danmakuFontSize = 16;
+  bool danmakuFollowSpeed = true;
+  bool danmakuShowTop = true;
+  bool danmakuShowBottom = false;
+  List<String> danmakuBlockedWords = const [];
   /// 自建 danmu_api 聚合实例地址（空 = 未配置）
   String danmakuApiBaseUrl = '';
 
@@ -367,6 +375,10 @@ class SettingsStore extends ChangeNotifier {
       danmakuAppSecret = _sp.getString(_kDanmakuAppSecret) ?? '';
     danmakuOpacity = (_sp.getDouble(_kDanmakuOpacity) ?? 1.0).clamp(0.1, 1.0);
     danmakuFontSize = (_sp.getDouble(_kDanmakuFontSize) ?? 16).clamp(10.0, 40.0);
+    danmakuFollowSpeed = _sp.getBool(_kDanmakuFollowSpeed) ?? true;
+    danmakuShowTop = _sp.getBool(_kDanmakuShowTop) ?? true;
+    danmakuShowBottom = _sp.getBool(_kDanmakuShowBottom) ?? false;
+    danmakuBlockedWords = _sp.getStringList(_kDanmakuBlockedWords) ?? const [];
     danmakuApiBaseUrl = _sp.getString(_kDanmakuApiBaseUrl) ?? '';
       proxyFollowSystem = _sp.getBool(_kProxyFollowSystem) ?? true;
       proxyManualEnabled = _sp.getBool(_kProxyManualEnabled) ?? false;
@@ -741,6 +753,27 @@ class SettingsStore extends ChangeNotifier {
     danmakuFontSize = v.clamp(10.0, 40.0);
     notifyListeners();
     await _w(() => _sp.setDouble(_kDanmakuFontSize, danmakuFontSize));
+  }
+
+  Future<void> setDanmakuPlaybackOptions({
+    required bool followSpeed,
+    required bool showTop,
+    required bool showBottom,
+    required List<String> blockedWords,
+  }) async {
+    danmakuFollowSpeed = followSpeed;
+    danmakuShowTop = showTop;
+    danmakuShowBottom = showBottom;
+    danmakuBlockedWords = List.unmodifiable(blockedWords);
+    await _w(() async {
+      await Future.wait([
+        _sp.setBool(_kDanmakuFollowSpeed, followSpeed),
+        _sp.setBool(_kDanmakuShowTop, showTop),
+        _sp.setBool(_kDanmakuShowBottom, showBottom),
+        _sp.setStringList(_kDanmakuBlockedWords, blockedWords),
+      ]);
+    });
+    notifyListeners();
   }
 
   Future<void> addSearchHistory(String kw) async {
