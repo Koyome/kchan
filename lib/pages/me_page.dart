@@ -18,6 +18,7 @@ import 'account/login_page.dart';
 import 'account/profile_page.dart';
 import 'history_page.dart';
 import 'library_page.dart';
+import 'offline_download_page.dart';
 import 'settings_page.dart';
 import 'watch_footprint_page.dart';
 
@@ -169,6 +170,16 @@ class _MePageState extends State<MePage> with WidgetsBindingObserver {
           ),
           if (useMobilePresentation) ...[
             const SizedBox(height: 14),
+            Card(
+              clipBehavior: Clip.antiAlias,
+              child: ListTile(
+                leading: const Icon(Icons.download_outlined),
+                title: const Text('离线下载'),
+                trailing: Icon(Icons.chevron_right_rounded, color: colors.onSurfaceVariant),
+                onTap: () => _openModule(const OfflineDownloadPage()),
+              ),
+            ),
+            const SizedBox(height: 8),
             AnimatedBuilder(
               animation: Store.watchFootprint,
               builder: (_, __) => Card(

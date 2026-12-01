@@ -49,6 +49,7 @@ class PlayerPage extends StatefulWidget {
   final KazumiRule? rule; // 播放源规则（需要解析时提供）
   final String? pageUrl; // 源站播放页
   final String? playUrl; // 已有直链（历史续播）
+  final bool offline;
   final String episodeTitle;
   final double episodeSort;
   final int episodeId;
@@ -87,6 +88,7 @@ class PlayerPage extends StatefulWidget {
     this.rule,
     this.pageUrl,
     this.playUrl,
+    this.offline = false,
     required this.episodeTitle,
     required this.episodeSort,
     this.episodeId = 0,
@@ -1094,7 +1096,10 @@ class _PlayerPageState extends State<PlayerPage> {
     if (widget.playUrl != null &&
         widget.playUrl!.isNotEmpty &&
         overridePageUrl == null) {
-      await _startPlayback(PlayInfo(url: widget.playUrl!));
+      final started = await _startPlayback(PlayInfo(url: widget.playUrl!));
+      if (!started && widget.offline && mounted) {
+        await _failover(reason: '无法播放这集本地视频');
+      }
       return;
     }
 
@@ -1769,6 +1774,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final originalUrl = info.url;
 
     void recordHistory() {
+      if (widget.offline) return;
       try {
         Store.history.push(HistoryEntry(
           subject: widget.subject,
@@ -1830,7 +1836,8 @@ class _PlayerPageState extends State<PlayerPage> {
         proxyUrl = Uri.file(proxyUrl).toString();
       } catch (_) {}
     }
-    if (proxyUrl == info.url && Uri.tryParse(proxyUrl)?.scheme.startsWith('http') == true) {
+    if (!widget.offline &&
+        proxyUrl == info.url && Uri.tryParse(proxyUrl)?.scheme.startsWith('http') == true) {
       // 不走代理（如 .flv）：这时才需要自己跟随跳转
       final direct = await _followRedirects(info.url, info.headers);
       if (direct.isNotEmpty && direct != info.url) {
@@ -2288,6 +2295,7 @@ class _PlayerPageState extends State<PlayerPage> {
   /// 【原则】弹幕是附加功能：任何失败都只记日志 + 给个轻提示，
   /// **绝不影响视频播放**（不抛异常、不阻塞起播、不改播放状态）。
   Future<void> _loadDanmaku() async {
+    if (widget.offline) return;
     if (_danmakuLoadStarted) return;
     _danmakuLoadStarted = true;
     if (!Store.settings.danmakuEnabled) return;
@@ -2760,7 +2768,7 @@ class _PlayerPageState extends State<PlayerPage> {
     PlayInfo info, {
     void Function(AdTracePlaylist)? onAdTrace,
   }) async {
-    if (!_useMediaCache || !MediaCache.enabled || _iosAirPlay) {
+    if (widget.offline || !_useMediaCache || !MediaCache.enabled || _iosAirPlay) {
       return MediaCacheHandle(playUrl: info.url, directUrl: info.url);
     }
     try {
@@ -2944,7 +2952,9 @@ class _PlayerPageState extends State<PlayerPage> {
     }
     // 【v2.1.17】必须写「当前正在播的这一集」，不能写打开页面时那一集
     Store.progress.updatePosition(widget.subject, _epSort, _epId, pos);
-    Store.history.touchPosition(widget.subject.id, _epSort, pos, dur);
+    if (!widget.offline) {
+      Store.history.touchPosition(widget.subject.id, _epSort, pos, dur);
+    }
     if (dur > 0 && pos / dur > .8 &&
         (!_isIos || !Store.progress.isWatched(widget.subject.id, _epSort))) {
       Store.progress.markWatched(widget.subject, _epSort, epId: _epId);

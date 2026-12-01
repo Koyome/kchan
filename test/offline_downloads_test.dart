@@ -1,0 +1,403 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:kchan/api/kazumi_rules.dart';
+import 'package:kchan/api/offline_downloads.dart';
+import 'package:kchan/api/offline_media.dart';
+import 'package:kchan/api/play_resolver.dart';
+import 'package:kchan/models.dart';
+
+void main() {
+  late Directory storage;
+  late HttpServer upstream;
+  late Future<void> Function(HttpRequest) serve;
+  late Uri base;
+  late HttpClient client;
+
+  setUp(() async {
+    storage = await Directory.systemTemp.createTemp('kchan-offline-test-');
+    upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    base = Uri.parse('http://127.0.0.1:${upstream.port}/');
+    client = HttpClient();
+    upstream.listen((request) => unawaited(serve(request)));
+  });
+
+  tearDown(() async {
+    client.close(force: true);
+    await upstream.close(force: true);
+    await storage.delete(recursive: true);
+  });
+
+  test('saves a complete local timeline without marked ads', () async {
+    final hits = <String>[];
+    serve = (r) async {
+      hits.add(r.uri.path);
+      if (r.uri.path == '/index.m3u8') {
+        await _send(
+          r,
+          utf8.encode('''
+#EXTM3U
+#EXT-X-TARGETDURATION:5
+#EXT-X-DATERANGE:ID="ad",CLASS="com.apple.hls.interstitial",START-DATE="2026-01-01T00:00:00Z",X-ASSET-URI="separate-ad.m3u8"
+#EXTINF:5.0,
+start.ts
+#EXT-X-DISCONTINUITY
+#EXT-X-CUE-OUT:5
+#EXTINF:5.0,
+commercial.ts
+#EXT-X-CUE-IN
+#EXT-X-DISCONTINUITY
+#EXTINF:5.0,
+finish.ts
+#EXT-X-ENDLIST
+'''),
+        );
+      } else {
+        await _send(r, utf8.encode(r.uri.path));
+      }
+    };
+    final progress = <OfflineProgress>[];
+    final pack = await OfflineMedia(
+      progress.add,
+    ).save(base.resolve('index.m3u8'), const {}, storage, hls: true);
+    expect(pack.removedAds, 1);
+    expect(hits, unorderedEquals(['/index.m3u8', '/start.ts', '/finish.ts']));
+    expect(progress.map((p) => p.completed), [0, 1, 2]);
+    expect(progress.map((p) => p.total), [2, 2, 2]);
+    final manifest = await File('${storage.path}/index.m3u8').readAsString();
+    expect(manifest, contains('#EXT-X-ENDLIST'));
+    expect(manifest, isNot(contains('commercial')));
+    expect(manifest, isNot(contains('ASSET-URI')));
+    expect(manifest, isNot(contains('CUE')));
+    expect(
+      pack.files.keys,
+      unorderedEquals(['index.m3u8', 'media0.ts', 'media1.ts']),
+    );
+  });
+
+  test('cuts a dated ad whose start and end align with segments', () async {
+    final seen = <String>[];
+    serve = (r) async {
+      seen.add(r.uri.path);
+      await _send(
+        r,
+        utf8.encode(
+          r.uri.path == '/dated.m3u8'
+              ? '''
+#EXTM3U
+#EXT-X-TARGETDURATION:5
+#EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:00.000Z
+#EXTINF:5.0,
+start.ts
+#EXT-X-DATERANGE:ID="scte",START-DATE="2026-01-01T00:00:05.000Z",SCTE35-OUT=0x1234
+#EXTINF:5.0,
+commercial.ts
+#EXT-X-DATERANGE:ID="scte",END-DATE="2026-01-01T00:00:10.000Z",SCTE35-IN=0x5678
+#EXTINF:5.0,
+finish.ts
+#EXT-X-ENDLIST
+'''
+              : r.uri.path,
+        ),
+      );
+    };
+    final pack = await OfflineMedia(
+      (_) {},
+    ).save(base.resolve('dated.m3u8'), const {}, storage, hls: true);
+    expect(pack.removedAds, 1);
+    expect(seen, unorderedEquals(['/dated.m3u8', '/start.ts', '/finish.ts']));
+  });
+
+  test('stops on a partial ad boundary and on a live playlist', () async {
+    serve = (r) async => _send(
+      r,
+      utf8.encode('''
+#EXTM3U
+#EXT-X-TARGETDURATION:5
+#EXT-X-CUE-OUT:3
+#EXTINF:5.0,
+mixed.ts
+#EXTINF:5.0,
+finish.ts
+${r.uri.path == '/mixed.m3u8' ? '#EXT-X-ENDLIST' : ''}
+'''),
+    );
+    for (final path in ['mixed.m3u8', 'live.m3u8']) {
+      await expectLater(
+        OfflineMedia(
+          (_) {},
+        ).save(base.resolve(path), const {}, storage, hls: true),
+        throwsA(isA<OfflineMediaException>()),
+      );
+    }
+    expect(await storage.list().toList(), isEmpty);
+  });
+
+  test(
+    'stores HLS initialization, byte ranges, keys and linked audio locally',
+    () async {
+      final blob = List.generate(30, (i) => i);
+      final ranges = <String>[];
+      serve = (r) async {
+        final manifest = switch (r.uri.path) {
+          '/master.m3u8' =>
+            '''
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Original",DEFAULT=YES,URI="audio.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=500,AUDIO="audio"
+video.m3u8
+''',
+          '/audio.m3u8' =>
+            '''
+#EXTM3U
+#EXT-X-TARGETDURATION:4
+#EXTINF:4.0,
+audio.aac
+#EXT-X-ENDLIST
+''',
+          '/video.m3u8' =>
+            '''
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:2
+#EXT-X-KEY:METHOD=AES-128,URI="key",IV=0x00000000000000000000000000000000
+#EXT-X-MAP:URI="container.mp4",BYTERANGE="8@0"
+#EXTINF:2.0,
+#EXT-X-BYTERANGE:6@8
+container.mp4
+#EXTINF:2.0,
+#EXT-X-BYTERANGE:6
+container.mp4
+#EXT-X-ENDLIST
+''',
+          _ => null,
+        };
+        if (manifest != null) {
+          await _send(r, utf8.encode(manifest));
+        } else if (r.uri.path == '/container.mp4') {
+          final header = r.headers.value(HttpHeaders.rangeHeader)!;
+          ranges.add(header);
+          final parts = header.substring(6).split('-').map(int.parse).toList();
+          r.response.statusCode = 206;
+          r.response.headers.set(
+            HttpHeaders.contentRangeHeader,
+            'bytes ${parts[0]}-${parts[1]}/${blob.length}',
+          );
+          await _send(r, blob.sublist(parts[0], parts[1] + 1));
+        } else {
+          await _send(r, r.uri.path == '/key' ? List.filled(16, 1) : [1, 2, 3]);
+        }
+      };
+      final pack = await OfflineMedia(
+        (_) {},
+      ).save(base.resolve('master.m3u8'), const {}, storage, hls: true);
+      expect(
+        ranges,
+        unorderedEquals(['bytes=0-7', 'bytes=8-13', 'bytes=14-19']),
+      );
+      final master = await File('${storage.path}/index.m3u8').readAsString();
+      final video = await File(
+        '${storage.path}/index-video.m3u8',
+      ).readAsString();
+      expect(master, contains('AUDIO="audio"'));
+      expect(master, isNot(contains('URI="audio.m3u8"')));
+      expect(video, contains('#EXT-X-KEY:METHOD=AES-128,URI="media'));
+      expect(video, isNot(contains('BYTERANGE')));
+      expect(pack.files.values, containsAll([16, 8, 6, 3]));
+    },
+  );
+
+  test(
+    'MP4 reconnects at the validated offset and can be read and seeked offline',
+    () async {
+      final bytes = _movie();
+      var calls = 0;
+      serve = (r) async {
+        calls++;
+        r.response.headers.set(HttpHeaders.etagHeader, '"sample"');
+        if (calls == 1) {
+          final socket = await r.response.detachSocket(writeHeaders: false);
+          socket.add(
+            ascii.encode(
+              'HTTP/1.1 200 OK\r\n'
+              'Content-Length: ${bytes.length}\r\nETag: "sample"\r\nConnection: close\r\n\r\n',
+            ),
+          );
+          socket.add(bytes.sublist(0, 24));
+          await socket.flush();
+          await socket.close();
+        } else {
+          expect(r.headers.value(HttpHeaders.rangeHeader), 'bytes=24-');
+          expect(r.headers.value(HttpHeaders.ifRangeHeader), '"sample"');
+          r.response.statusCode = 206;
+          r.response.headers.set(
+            HttpHeaders.contentRangeHeader,
+            'bytes 24-${bytes.length - 1}/${bytes.length}',
+          );
+          await _send(r, bytes.sublist(24));
+        }
+      };
+      final progress = <OfflineProgress>[];
+      final pack = await OfflineMedia(
+        progress.add,
+      ).save(base.resolve('direct.mp4'), const {}, storage, hls: false);
+      expect(calls, 2);
+      expect(progress.last.bytes, bytes.length);
+      expect(progress.last.totalBytes, bytes.length);
+      expect(await File('${storage.path}/video.mp4').readAsBytes(), bytes);
+      await upstream.close(force: true);
+
+      final playback = await OfflinePlayback.start(
+        storage,
+        pack.entry,
+        pack.files,
+      );
+      addTearDown(playback.close);
+      final uri = Uri.parse(playback.url);
+      final get = await client.getUrl(uri);
+      get.headers.set(HttpHeaders.rangeHeader, 'bytes=-8');
+      final response = await get.close();
+      expect(response.statusCode, 206);
+      expect(
+        response.headers.value(HttpHeaders.contentRangeHeader),
+        'bytes ${bytes.length - 8}-${bytes.length - 1}/${bytes.length}',
+      );
+      expect(
+        await response.expand((bytes) => bytes).toList(),
+        bytes.sublist(bytes.length - 8),
+      );
+
+      final head = await (await client.headUrl(uri)).close();
+      expect(head.contentLength, bytes.length);
+      await head.drain<void>();
+      final wrongPath = await (await client.getUrl(
+        uri.resolve('complete.json'),
+      )).close();
+      expect(wrongPath.statusCode, 404);
+      await wrongPath.drain<void>();
+    },
+  );
+
+  test('truncated MP4 is rejected even with a clean HTTP response', () async {
+    final bytes = _movie();
+    serve = (r) async => _send(r, bytes.sublist(0, bytes.length - 3));
+    await expectLater(
+      OfflineMedia(
+        (_) {},
+      ).save(base.resolve('direct.mp4'), const {}, storage, hls: false),
+      throwsA(isA<OfflineMediaException>()),
+    );
+    expect(await File('${storage.path}/video.mp4').exists(), isFalse);
+  });
+
+  test(
+    'keeps selected lines distinct and never restores missing files as ready',
+    () async {
+      const good = SourceFixture('好线路', '/good.mp4');
+      const broken = SourceFixture('坏线路', '/broken.m3u8');
+      final goodRequest = _request(good);
+      final badRequest = _request(broken);
+      final calls = <String>[];
+      serve = (r) async {
+        if (r.uri.path == good.path) {
+          await _send(r, _movie());
+        } else if (r.uri.path == broken.path) {
+          await _send(
+            r,
+            utf8.encode('''
+#EXTM3U
+#EXT-X-TARGETDURATION:4
+#EXTINF:4.0,
+missing.ts
+#EXT-X-ENDLIST
+'''),
+          );
+        } else {
+          r.response.statusCode = 404;
+          await r.response.close();
+        }
+      };
+      final manager = OfflineDownloads(storage: () async => storage);
+      manager.setResolver((request, _) async {
+        calls.add(request.line);
+        return ResolvedStream(url: base.resolve(request.page).toString());
+      });
+      expect(await manager.enqueue([badRequest, goodRequest, goodRequest]), 2);
+      final goodItem = manager.items.firstWhere(
+        (i) => i.request.line == good.name,
+      );
+      final badItem = manager.items.firstWhere(
+        (i) => i.request.line == broken.name,
+      );
+      await _until(() => goodItem.state == OfflineState.ready);
+      expect(calls, [broken.name, good.name]);
+      expect(goodItem.fraction, 1);
+      expect(badItem.state, OfflineState.failed);
+      expect(badItem.fraction, isNot(1));
+      await expectLater(
+        manager.open(badItem),
+        throwsA(isA<OfflineMediaException>()),
+      );
+
+      final restored = OfflineDownloads(storage: () async => storage);
+      await restored.load();
+      final local = restored.items.firstWhere(
+        (i) => i.request.line == good.name,
+      );
+      expect(local.state, OfflineState.ready);
+      final file = File(
+        '${storage.path}/offline-v1/${goodRequest.id}/content/video.mp4',
+      );
+      await file.writeAsBytes([0]);
+      await expectLater(
+        restored.open(local),
+        throwsA(isA<OfflineMediaException>()),
+      );
+      expect(local.state, OfflineState.failed);
+    },
+  );
+}
+
+class SourceFixture {
+  const SourceFixture(this.name, this.path);
+  final String name;
+  final String path;
+}
+
+OfflineRequest _request(SourceFixture source) => OfflineRequest(
+  subject: Subject.fromJson({'id': 1, 'name': '示例'}),
+  rule: KazumiRule.fromJson({'name': '测试源'}),
+  line: source.name,
+  page: source.path,
+  title: '第 1 集',
+  sort: 1,
+);
+
+Future<void> _send(HttpRequest request, List<int> bytes) async {
+  request.response.contentLength = bytes.length;
+  request.response.add(bytes);
+  await request.response.close();
+}
+
+List<int> _movie() => [
+  ..._atom('ftyp', ascii.encode('mp42')),
+  ..._atom('moov', List.filled(12, 0)),
+  ..._atom('mdat', List.generate(32, (i) => i)),
+];
+
+List<int> _atom(String type, List<int> bytes) => [
+  ...(ByteData(4)..setUint32(0, bytes.length + 8)).buffer.asUint8List(),
+  ...ascii.encode(type),
+  ...bytes,
+];
+
+Future<void> _until(bool Function() condition) async {
+  for (var attempt = 0; !condition() && attempt < 100; attempt++) {
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+  }
+  expect(condition(), isTrue);
+}

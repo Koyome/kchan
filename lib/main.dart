@@ -39,6 +39,7 @@ import 'pages/library_page.dart';
 import 'pages/history_page.dart';
 import 'pages/me_page.dart';
 import 'pages/settings_page.dart';
+import 'widgets/offline_download_host.dart';
 import 'widgets/solar_icon.dart';
 
 
@@ -473,11 +474,13 @@ class KChanApp extends StatelessWidget {
           darkTheme: K.dark(),
           themeMode: mode == 1 ? ThemeMode.light : (mode == 2 ? ThemeMode.dark : ThemeMode.system),
           locale: const Locale('zh', 'CN'),
-          builder: useIosPresentation ? (context, child) {
+          builder: useMobilePresentation ? (context, child) {
+            final host = OfflineDownloadHost(child: child!);
+            if (!useIosPresentation) return host;
             final media = MediaQuery.of(context);
             return MediaQuery(
               data: media.copyWith(textScaler: _IosTextScaler(media.textScaler)),
-              child: child!,
+              child: host,
             );
           } : null,
           supportedLocales: const [Locale('zh', 'CN'), Locale('en')],
