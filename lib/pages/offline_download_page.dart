@@ -1,191 +1,8 @@
 import 'package:flutter/material.dart';
 
-import '../api/kazumi_rules.dart';
 import '../api/offline_downloads.dart';
 import '../api/offline_media.dart';
-import '../api/video_sources.dart';
-import '../models.dart';
 import 'player_page.dart';
-
-typedef OfflineLine = ({
-  String id,
-  KazumiRule rule,
-  String label,
-  List<SourceEpisode> episodes,
-});
-
-class OfflineEpisodePicker extends StatefulWidget {
-  const OfflineEpisodePicker({
-    super.key,
-    required this.subject,
-    required this.sources,
-    required this.lines,
-    required this.loading,
-    required this.retry,
-  });
-
-  final Subject subject;
-  final Listenable sources;
-  final List<OfflineLine> Function() lines;
-  final bool Function() loading;
-  final VoidCallback retry;
-
-  @override
-  State<OfflineEpisodePicker> createState() => _OfflineEpisodePickerState();
-}
-
-class _OfflineEpisodePickerState extends State<OfflineEpisodePicker> {
-  final _selected = <String>{};
-  String? _lineId;
-  bool _saving = false;
-
-  Future<void> _enqueue(OfflineLine line, List<SourceEpisode> episodes) async {
-    setState(() => _saving = true);
-    try {
-      final added = await OfflineDownloads.instance.enqueue([
-        for (final episode in episodes)
-          OfflineRequest(
-            subject: widget.subject,
-            rule: line.rule,
-            line: line.label,
-            page: episode.pageUrl,
-            title: episode.title,
-            sort: episode.sort.toDouble(),
-          ),
-      ]);
-      if (mounted) Navigator.pop(context, added);
-    } catch (_) {
-      if (!mounted) return;
-      setState(() => _saving = false);
-      _message(context, '无法保存下载任务，请检查本机存储空间');
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: widget.sources,
-      builder: (context, _) {
-        final lines = widget.lines();
-        final line = lines.where((line) => line.id == _lineId).firstOrNull;
-        final episodes = line?.episodes ?? const <SourceEpisode>[];
-        final selected = episodes
-            .where((episode) => _selected.contains(episode.pageUrl))
-            .toList();
-        return SafeArea(
-          top: false,
-          child: Column(
-            children: [
-              Text('选择下载线路和剧集', style: Theme.of(context).textTheme.titleLarge),
-              if (lines.isEmpty)
-                Expanded(
-                  child: Center(
-                    child: widget.loading()
-                        ? const CircularProgressIndicator(
-                            semanticsLabel: '正在查找可用线路',
-                          )
-                        : TextButton(
-                            onPressed: widget.retry,
-                            child: const Text('暂无可用线路，重新加载'),
-                          ),
-                  ),
-                )
-              else ...[
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-                  child: DropdownButton<String>(
-                    isExpanded: true,
-                    value: line?.id,
-                    hint: const Text('选择视频线路'),
-                    items: [
-                      for (final choice in lines)
-                        DropdownMenuItem(
-                          value: choice.id,
-                          child: Text(
-                            '${choice.rule.name} · ${choice.label}',
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                    ],
-                    onChanged: _saving
-                        ? null
-                        : (id) => setState(() {
-                            _lineId = id;
-                            _selected.clear();
-                          }),
-                  ),
-                ),
-                if (line == null)
-                  const Spacer()
-                else ...[
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: TextButton(
-                      onPressed: _saving
-                          ? null
-                          : () => setState(() {
-                              _selected.clear();
-                              if (selected.length != episodes.length) {
-                                _selected.addAll(
-                                  episodes.map((episode) => episode.pageUrl),
-                                );
-                              }
-                            }),
-                      child: Text(
-                        selected.length == episodes.length ? '取消全选' : '全选',
-                      ),
-                    ),
-                  ),
-                  Expanded(
-                    child: ListView.builder(
-                      itemCount: episodes.length,
-                      itemBuilder: (_, index) {
-                        final episode = episodes[index];
-                        return CheckboxListTile(
-                          dense: true,
-                          value: _selected.contains(episode.pageUrl),
-                          title: Text(
-                            episode.title.isEmpty
-                                ? '第 ${episode.sort} 集'
-                                : episode.title,
-                          ),
-                          onChanged: _saving
-                              ? null
-                              : (value) => setState(() {
-                                  if (value == true) {
-                                    _selected.add(episode.pageUrl);
-                                  } else {
-                                    _selected.remove(episode.pageUrl);
-                                  }
-                                }),
-                        );
-                      },
-                    ),
-                  ),
-                ],
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-                  child: SizedBox(
-                    width: double.infinity,
-                    child: FilledButton.icon(
-                      onPressed: line == null || selected.isEmpty || _saving
-                          ? null
-                          : () => _enqueue(line, selected),
-                      icon: const Icon(Icons.download_rounded),
-                      label: Text(
-                        _saving ? '正在添加…' : '下载 ${selected.length} 集',
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ],
-          ),
-        );
-      },
-    );
-  }
-}
 
 class OfflineDownloadPage extends StatelessWidget {
   const OfflineDownloadPage({super.key});
@@ -194,6 +11,7 @@ class OfflineDownloadPage extends StatelessWidget {
     try {
       final playback = await OfflineDownloads.instance.open(item);
       try {
+        final danmaku = await OfflineDownloads.instance.danmakuFor(item);
         if (!context.mounted) return;
         final request = item.request;
         await Navigator.of(context).push<void>(
@@ -204,6 +22,7 @@ class OfflineDownloadPage extends StatelessWidget {
               episodeSort: request.sort,
               playUrl: playback.url,
               offline: true,
+              offlineDanmaku: danmaku,
             ),
           ),
         );
@@ -266,7 +85,7 @@ class OfflineDownloadPage extends StatelessWidget {
               builder: (context, _) {
                 final items = downloads.items;
                 if (items.isEmpty) {
-                  return const Center(child: Text('暂无下载，从番剧详情添加剧集'));
+                  return const Center(child: Text('暂无下载，从播放选集页添加剧集'));
                 }
                 return ListView.builder(
                   padding: const EdgeInsets.all(12),
@@ -326,6 +145,14 @@ class _OfflineRow extends StatelessWidget {
         '${progress.completed}/${progress.total} 项',
       if (item.bytes > 0)
         '${(item.bytes / (1024 * 1024)).toStringAsFixed(1)} MB',
+      if (ready)
+        item.danmakuSaved
+            ? '弹幕已下载'
+            : item.downloadingDanmaku
+            ? '正在下载弹幕'
+            : item.danmakuUnavailable
+            ? '暂无可用弹幕'
+            : '弹幕待下载',
     ].join(' · ');
     final title = request.title.isEmpty
         ? '第 ${request.sort.toStringAsFixed(0)} 集'
@@ -370,6 +197,13 @@ class _OfflineRow extends StatelessWidget {
                 onPressed: () => OfflineDownloads.instance.retry(item),
                 tooltip: '重新下载',
                 icon: const Icon(Icons.refresh_rounded),
+              ),
+            if (ready && !item.danmakuSaved && !item.downloadingDanmaku)
+              IconButton(
+                onPressed: () =>
+                    OfflineDownloads.instance.downloadDanmaku(item),
+                tooltip: '补下弹幕',
+                icon: const Icon(Icons.chat_bubble_outline_rounded),
               ),
             IconButton(
               onPressed: delete,

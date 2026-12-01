@@ -21,7 +21,6 @@ import '../theme.dart';
 import '../widgets/comments_section.dart';
 import '../widgets/common.dart';
 import '../widgets/loading.dart';
-import 'offline_download_page.dart';
 import 'player_page.dart';
 import 'search_page.dart';
 
@@ -745,17 +744,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
     );
   }
 
-  SliverAppBar _androidAppBar() => SliverAppBar(
-        pinned: true,
-        actions: [
-          if (useMobilePresentation && !_loading && (_detail ?? widget.initial) != null)
-            IconButton(
-              tooltip: '离线下载',
-              onPressed: _showOfflinePicker,
-              icon: const Icon(Icons.download_outlined),
-            ),
-        ],
-      );
+  SliverAppBar _androidAppBar() => const SliverAppBar(pinned: true);
 
   Widget _windowsPosterHeader() {
     final subject = _detail ?? _verifiedRating ?? widget.initial;
@@ -1485,54 +1474,6 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
     return list;
   }
 
-  List<OfflineLine> _offlineLines() {
-    final lines = <OfflineLine>[];
-    for (final source in _playableSources) {
-      final roads = source.bangumi.roads;
-      final rule = source.source.rule;
-      final id = source.source.id;
-      for (final (index, road) in roads.indexed) {
-        final episodes = road.episodes.where((ep) => ep.pageUrl.isNotEmpty).toList();
-        if (episodes.isEmpty) continue;
-        final number = '线路 ${index + 1}';
-        final name = road.name.trim();
-        final label = name.isEmpty || name == number ? number : '$number · $name';
-        lines.add((id: '$id/$index', rule: rule, label: label, episodes: episodes));
-      }
-      if (!roads.any((road) => road.episodes.any((ep) => ep.pageUrl.isNotEmpty))) {
-        final episodes = source.bangumi.episodes.where((ep) => ep.pageUrl.isNotEmpty).toList();
-        if (episodes.isNotEmpty) {
-          lines.add((id: '$id/default', rule: rule, label: '默认线路', episodes: episodes));
-        }
-      }
-    }
-    return lines;
-  }
-
-  Future<void> _showOfflinePicker() async {
-    final subject = _detail ?? widget.initial;
-    if (subject == null) return;
-    if (!_sourceTried) unawaited(_loadSources(subject));
-    final count = await showModalBottomSheet<int>(
-      context: context,
-      useSafeArea: true,
-      isScrollControlled: true,
-      showDragHandle: true,
-      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * .8),
-      builder: (_) => OfflineEpisodePicker(
-        subject: subject,
-        sources: _sourcesRevision,
-        lines: _offlineLines,
-        loading: () => _sourceLoading,
-        retry: () => unawaited(_refreshAllSources()),
-      ),
-    );
-    if (!mounted || count == null) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(count == 0 ? '所选剧集已在下载列表中' : '已添加 $count 集到离线下载')),
-    );
-  }
-
   /// 「开始观看」：用当前选中源（或第一条可用源）的第一集起播
   Future<void> _startWatching(AggregatedSource agg) async {
     final s = _detail ?? widget.initial;
@@ -2116,12 +2057,14 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
 
   /// 把某个聚合源的线路转成播放页用的模型
   static List<PlayerLine> _playerLinesOf(AggregatedSource agg) {
-    final roads = agg.bangumi.roads.where((r) => r.episodes.isNotEmpty).toList();
+    final roads = agg.bangumi.roads.indexed
+        .where((entry) => entry.$2.episodes.isNotEmpty).toList();
     if (roads.isEmpty) {
       if (agg.bangumi.episodes.isEmpty) return const [];
       return [
         PlayerLine(
           name: '播放线路1',
+          offlineLabel: '默认线路',
           episodes: [
             for (final e in agg.bangumi.episodes)
               PlayerEpisodeOption.fromSource(e),
@@ -2132,11 +2075,12 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
     return [
       for (var i = 0; i < roads.length; i++)
         PlayerLine(
-          name: roads[i].name.trim().isEmpty
+          name: roads[i].$2.name.trim().isEmpty
               ? '播放线路${i + 1}'
-              : roads[i].name,
+              : roads[i].$2.name,
+          offlineLabel: PlayerLine.downloadLabel(roads[i].$1, roads[i].$2.name),
           episodes: [
-            for (final e in roads[i].episodes)
+            for (final e in roads[i].$2.episodes)
               PlayerEpisodeOption.fromSource(e),
           ],
         ),

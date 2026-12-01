@@ -15,6 +15,9 @@ typedef OfflineProgress = ({
 });
 
 class OfflineMedia {
+  static const _connections = 6;
+  static const _rangeBytes = 4 * 1024 * 1024;
+
   OfflineMedia(
     this.onProgress, {
     Future<Set<int>> Function(List<String>, Uri, Map<String, String>)?
@@ -26,7 +29,7 @@ class OfflineMedia {
   _verifiedAds;
   final _client = HttpClient()
     ..connectionTimeout = const Duration(seconds: 12)
-    ..maxConnectionsPerHost = 3
+    ..maxConnectionsPerHost = _connections
     ..autoUncompress = false;
   final _files = <String, int>{};
   final _resources = <_Resource>[];
@@ -40,6 +43,7 @@ class OfflineMedia {
   var _bytes = 0;
   var _completed = 0;
   var _removedAds = 0;
+  final _movieTick = Stopwatch()..start();
 
   void cancel() {
     _cancelled = true;
@@ -56,14 +60,23 @@ class OfflineMedia {
     _headers = headers;
     _origin = url;
     try {
-      final response = await _retry(() => _get(url));
+      final playlistHint = hls || url.path.toLowerCase().endsWith('.m3u8');
+      var response = await _retry(() => _openMedia(url, playlistHint));
       final mediaType = response.headers.contentType?.mimeType ?? '';
       final playlist =
-          hls ||
-          url.path.toLowerCase().endsWith('.m3u8') ||
-          mediaType.contains('mpegurl');
+          mediaType.contains('mpegurl') ||
+          (mediaType != 'video/mp4' &&
+              (playlistHint ||
+                  _finalUri(
+                    url,
+                    response,
+                  ).path.toLowerCase().endsWith('.m3u8')));
       final entry = playlist ? 'index.m3u8' : 'video.mp4';
       if (playlist) {
+        if (response.statusCode != 200) {
+          await response.listen(null).cancel();
+          response = await _retry(() => _get(url));
+        }
         await _planPlaylist(url, entry, response: response);
         _progress();
         var cursor = 0;
@@ -84,7 +97,7 @@ class OfflineMedia {
         }
 
         await Future.wait(
-          List.generate(min(3, _resources.length), (_) => worker()),
+          List.generate(min(_connections, _resources.length), (_) => worker()),
         );
         _check();
         for (final plan in _plans.entries) {
@@ -103,6 +116,20 @@ class OfflineMedia {
       );
     } finally {
       _client.close(force: true);
+    }
+  }
+
+  Future<HttpClientResponse> _openMedia(Uri url, bool playlist) async {
+    if (playlist) return _get(url, refreshable: true);
+    try {
+      return await _get(
+        url,
+        range: 'bytes=0-${_rangeBytes - 1}',
+        refreshable: true,
+      );
+    } on OfflineMediaException catch (error) {
+      if (!const {400, 403, 416, 501}.contains(error.statusCode)) rethrow;
+      return _get(url, refreshable: true);
     }
   }
 
@@ -143,6 +170,7 @@ class OfflineMedia {
     Uri uri, {
     String? range,
     String? validator,
+    bool refreshable = false,
   }) async {
     _check();
     if ((uri.scheme != 'https' && uri.scheme != 'http') ||
@@ -177,12 +205,19 @@ class OfflineMedia {
       throw OfflineMediaException(
         '媒体服务器返回 HTTP ${response.statusCode}',
         retryable: response.statusCode == 429 || response.statusCode >= 500,
+        statusCode: response.statusCode,
+        refreshSource:
+            refreshable &&
+            const {401, 403, 404, 410}.contains(response.statusCode),
       );
     }
     final type = response.headers.contentType?.mimeType;
-    if (type == 'text/html' || type == 'application/json') {
+    if (type != null && (type.contains('html') || type.contains('json'))) {
       await response.listen(null).cancel();
-      throw const OfflineMediaException('这个地址返回了网页，未取得可下载的视频');
+      throw OfflineMediaException(
+        '源站返回了网页或接口错误，可尝试刷新视频地址',
+        refreshSource: refreshable,
+      );
     }
     return response;
   }
@@ -638,9 +673,168 @@ class OfflineMedia {
         (total == null || length == total);
   }
 
+  void _movieProgress(int bytes, int? total, {bool force = false}) {
+    if (!force && _movieTick.elapsedMilliseconds < 150) return;
+    _movieTick.reset();
+    onProgress((bytes: bytes, totalBytes: total, completed: 0, total: null));
+  }
+
+  Future<int> _saveRanges(
+    Uri url,
+    HttpClientResponse first,
+    File part, {
+    required int workers,
+  }) async {
+    final head = _range(first);
+    final prefixEnd = int.tryParse(head?[2] ?? '');
+    final size = int.tryParse(head?[3] ?? '');
+    if (prefixEnd == null ||
+        size == null ||
+        !_matchesRange(first, 0, prefixEnd)) {
+      await first.listen(null).cancel();
+      throw const _RangeUnavailable();
+    }
+
+    final source = _finalUri(url, first);
+    final etag = first.headers.value(HttpHeaders.etagHeader);
+    final modified = first.headers.value(HttpHeaders.lastModifiedHeader);
+    final validator = etag?.startsWith('"') == true ? etag : modified;
+    final span = prefixEnd >= 65535
+        ? min(_rangeBytes, prefixEnd + 1)
+        : _rangeBytes;
+    var cursor = prefixEnd + 1;
+    var received = 0;
+    var stopped = false;
+    await part.writeAsBytes(const []);
+    _movieProgress(0, size, force: true);
+
+    Future<void> writeRange(
+      int start,
+      int end, [
+      HttpClientResponse? initial,
+    ]) async {
+      var next = start;
+      var pending = initial;
+      while (next <= end && !stopped) {
+        await _retry(() async {
+          final HttpClientResponse response;
+          try {
+            response =
+                pending ??
+                await _get(
+                  source,
+                  range: 'bytes=$next-$end',
+                  validator: validator,
+                  refreshable: true,
+                );
+          } on OfflineMediaException catch (error) {
+            if (const {400, 416, 429, 501}.contains(error.statusCode)) {
+              throw const _RangeUnavailable();
+            }
+            rethrow;
+          }
+          pending = null;
+          final actualEnd = int.tryParse(_range(response)?[2] ?? '');
+          final tag = response.headers.value(HttpHeaders.etagHeader);
+          final date = response.headers.value(HttpHeaders.lastModifiedHeader);
+          if (actualEnd == null ||
+              actualEnd < next ||
+              actualEnd > end ||
+              !_matchesRange(response, next, actualEnd, total: size) ||
+              (etag != null && tag != null && tag != etag) ||
+              (modified != null && date != null && date != modified) ||
+              (validator == null && _finalUri(source, response) != source)) {
+            await response.listen(null).cancel();
+            throw const _RangeUnavailable();
+          }
+          var reported = 0;
+          try {
+            await _write(
+              response,
+              part,
+              offset: next,
+              flush: false,
+              expected: actualEnd - next + 1,
+              onBytes: (bytes) {
+                received += bytes - reported;
+                reported = bytes;
+                _movieProgress(received, size);
+              },
+            );
+          } catch (_) {
+            received -= reported;
+            _movieProgress(received, size, force: true);
+            rethrow;
+          }
+          next = actualEnd + 1;
+        });
+      }
+    }
+
+    Future<void> worker({bool prefix = false}) async {
+      try {
+        if (prefix) await writeRange(0, prefixEnd, first);
+        while (!stopped && cursor < size) {
+          final start = cursor;
+          final end = min(size, start + span);
+          cursor = end;
+          await writeRange(start, end - 1);
+        }
+      } catch (_) {
+        stopped = true;
+        rethrow;
+      }
+    }
+
+    await Future.wait([
+      worker(prefix: true),
+      for (var i = 1; i < workers && prefixEnd + 1 + (i - 1) * span < size; i++)
+        worker(),
+    ]);
+    _check();
+    if (received != size || await part.length() != size) {
+      throw const OfflineMediaException('分段视频长度不完整');
+    }
+    final file = await part.open(mode: FileMode.append);
+    try {
+      await file.flush();
+    } finally {
+      await file.close();
+    }
+    _movieProgress(size, size, force: true);
+    return size;
+  }
+
   Future<void> _saveMovie(Uri url, HttpClientResponse initial) async {
     final part = _file('video.mp4.part');
     HttpClientResponse? pending = initial;
+    if (initial.statusCode == 206) {
+      try {
+        final size = await _saveRanges(
+          url,
+          initial,
+          part,
+          workers: _connections,
+        );
+        await _finishMovie(part, size, knownLength: true);
+        return;
+      } on _RangeUnavailable {
+        if (await part.exists()) await part.delete();
+        pending = await _retry(() => _get(url, refreshable: true));
+        if (pending.statusCode == 206) {
+          try {
+            final size = await _saveRanges(url, pending, part, workers: 1);
+            await _finishMovie(part, size, knownLength: true);
+            return;
+          } on _RangeUnavailable {
+            throw const OfflineMediaException(
+              '源站只提供片段，无法取得可校验的完整视频',
+              refreshSource: true,
+            );
+          }
+        }
+      }
+    }
     int? total;
     String? validator;
     await _retry(() async {
@@ -653,6 +847,7 @@ class OfflineMedia {
             url,
             range: canResume ? 'bytes=$saved-' : null,
             validator: canResume ? validator : null,
+            refreshable: true,
           );
       pending = null;
       var offset = 0;
@@ -679,58 +874,81 @@ class OfflineMedia {
             ? etag
             : response.headers.value(HttpHeaders.lastModifiedHeader);
       }
-      void progress(int written) => onProgress((
-        bytes: offset + written,
-        totalBytes: total,
-        completed: 0,
-        total: null,
-      ));
+      void progress(int written) =>
+          _movieProgress(offset + written, total, force: true);
       progress(0);
       final count = await _write(
         response,
         part,
-        append: offset != 0,
+        offset: offset == 0 ? null : offset,
         expected: total == null ? -1 : total! - offset,
         onBytes: progress,
       );
       final size = offset + count;
-      await _validateMp4(part, size, total != null);
-      await part.rename(_file('video.mp4').path);
-      _files['video.mp4'] = size;
+      await _finishMovie(part, size, knownLength: total != null);
     });
+  }
+
+  Future<void> _finishMovie(
+    File part,
+    int size, {
+    required bool knownLength,
+  }) async {
+    await _validateMp4(part, size, knownLength);
+    _check();
+    await part.rename(_file('video.mp4').path);
+    _files['video.mp4'] = size;
   }
 
   Future<int> _write(
     HttpClientResponse body,
     File file, {
-    bool append = false,
+    int? offset,
+    bool flush = true,
     required int expected,
     void Function(int)? onBytes,
   }) async {
     var count = 0;
     final watch = Stopwatch()..start();
     final output = await file.open(
-      mode: append ? FileMode.append : FileMode.write,
+      mode: offset == null ? FileMode.write : FileMode.append,
     );
+    final buffer = BytesBuilder(copy: false);
     try {
+      if (offset != null) await output.setPosition(offset);
       await for (final bytes in body.timeout(const Duration(seconds: 20))) {
         _check();
         count += bytes.length;
         if (expected >= 0 && count > expected) {
           throw const OfflineMediaException('服务器返回了错误的文件大小', retryable: true);
         }
-        await output.writeFrom(bytes);
+        buffer.add(bytes);
+        if (buffer.length < 256 * 1024) continue;
+        await output.writeFrom(buffer.takeBytes());
         if (watch.elapsedMilliseconds >= 180) {
           onBytes?.call(count);
           watch.reset();
         }
       }
+      if (buffer.isNotEmpty) await output.writeFrom(buffer.takeBytes());
       if (count == 0 || (expected >= 0 && count != expected)) {
         throw const OfflineMediaException('文件未传输完整', retryable: true);
       }
-      await output.flush();
+      if (flush) await output.flush();
       onBytes?.call(count);
       return count;
+    } on HttpException {
+      if (!_cancelled && buffer.isNotEmpty)
+        await output.writeFrom(buffer.takeBytes());
+      rethrow;
+    } on SocketException {
+      if (!_cancelled && buffer.isNotEmpty)
+        await output.writeFrom(buffer.takeBytes());
+      rethrow;
+    } on TimeoutException {
+      if (!_cancelled && buffer.isNotEmpty)
+        await output.writeFrom(buffer.takeBytes());
+      rethrow;
     } finally {
       await output.close();
     }
@@ -783,10 +1001,21 @@ class _Resource {
   final bool key;
 }
 
+class _RangeUnavailable implements Exception {
+  const _RangeUnavailable();
+}
+
 class OfflineMediaException implements Exception {
-  const OfflineMediaException(this.message, {this.retryable = false});
+  const OfflineMediaException(
+    this.message, {
+    this.retryable = false,
+    this.statusCode,
+    this.refreshSource = false,
+  });
   final String message;
   final bool retryable;
+  final int? statusCode;
+  final bool refreshSource;
   @override
   String toString() => message;
 }

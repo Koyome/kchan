@@ -46,13 +46,19 @@ WebViewPlatform detectWebViewPlatform() {
 WebViewResolver createWebViewResolver({
   WebViewControllerFactory? androidControllerFactory,
   IosWebViewResolver? iosResolver,
+  bool preferHls = true,
+  bool forwardRequestHeaders = false,
 }) {
   switch (detectWebViewPlatform()) {
     case WebViewPlatform.android:
       if (androidControllerFactory == null) {
         return UnsupportedWebViewResolver('Android WebView 控制器尚未初始化');
       }
-      return AndroidWebViewResolver(controllerFactory: androidControllerFactory);
+      return AndroidWebViewResolver(
+        controllerFactory: androidControllerFactory,
+        preferHls: preferHls,
+        forwardRequestHeaders: forwardRequestHeaders,
+      );
     case WebViewPlatform.ios:
       return iosResolver ??
           const UnsupportedWebViewResolver('当前任务未启用 WKWebView');

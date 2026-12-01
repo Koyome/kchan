@@ -24,6 +24,14 @@ import 'video_sources.dart' show SourceEpisode;
 Map<int, String> matchEpisodeTitles(
   Iterable<Episode> episodes,
   Iterable<int> sourceNumbers,
+) => {
+  for (final match in matchEpisodes(episodes, sourceNumbers).entries)
+    if (match.value.displayName.isNotEmpty) match.key: match.value.displayName,
+};
+
+Map<int, Episode> matchEpisodes(
+  Iterable<Episode> episodes,
+  Iterable<int> sourceNumbers,
 ) {
   final bySort = <num, Episode?>{};
   final byEpisode = <int, Episode?>{};
@@ -64,17 +72,16 @@ Map<int, String> matchEpisodeTitles(
       bySort[n] != null && !byEpisode.containsKey(n));
   final hasEpisodeOnly = numbers.any((n) =>
       byEpisode[n] != null && !bySort.containsKey(n));
-  final titles = <int, String>{};
+  final matches = <int, Episode>{};
   for (final number in numbers) {
     final sort = bySort[number];
     final episode = byEpisode[number];
     final match = sort == episode || (hasSortOnly && !hasEpisodeOnly)
         ? sort
         : (hasEpisodeOnly && !hasSortOnly ? episode : null);
-    final title = match?.displayName ?? '';
-    if (title.isNotEmpty) titles[number] = title;
+    if (match != null) matches[number] = match;
   }
-  return titles;
+  return matches;
 }
 
 /// 一个源（构建并集格子的输入）

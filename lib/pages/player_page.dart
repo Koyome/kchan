@@ -20,9 +20,10 @@ import '../api/android_webview_resolver.dart' show AndroidWebViewResolver;
 import '../api/edge_cdp_resolver.dart' show EdgeCdpResolver;
 import '../api/bangumi_api.dart';
 import '../api/diag_log.dart' show kLog;
-import '../api/episode_union.dart' show matchEpisodeTitles;
+import '../api/episode_union.dart' show matchEpisodes, matchEpisodeTitles;
 import '../api/kazumi_rules.dart';
 import '../api/media_cache.dart';
+import '../api/offline_downloads.dart';
 import '../api/playback_probe.dart';
 import '../api/player_backend.dart';
 import '../api/play_resolver.dart';
@@ -40,6 +41,7 @@ import '../models.dart';
 import '../store/local_store.dart';
 import '../theme.dart';
 import '../widgets/danmaku_layer.dart';
+import '../widgets/offline_episode_picker.dart';
 import '../widgets/ios_solar_icon.dart';
 import '../widgets/solar_icon.dart';
 
@@ -50,6 +52,7 @@ class PlayerPage extends StatefulWidget {
   final String? pageUrl; // 源站播放页
   final String? playUrl; // 已有直链（历史续播）
   final bool offline;
+  final List<DanmakuItem> offlineDanmaku;
   final String episodeTitle;
   final double episodeSort;
   final int episodeId;
@@ -89,6 +92,7 @@ class PlayerPage extends StatefulWidget {
     this.pageUrl,
     this.playUrl,
     this.offline = false,
+    this.offlineDanmaku = const [],
     required this.episodeTitle,
     required this.episodeSort,
     this.episodeId = 0,
@@ -185,7 +189,18 @@ class PlayerEpisodeOption {
 class PlayerLine {
   final String name;
   final List<PlayerEpisodeOption> episodes;
-  const PlayerLine({required this.name, this.episodes = const []});
+  final String? offlineLabel;
+  const PlayerLine({
+    required this.name,
+    this.episodes = const [],
+    this.offlineLabel,
+  });
+
+  static String downloadLabel(int index, String name) {
+    final number = '线路 ${index + 1}';
+    final trimmed = name.trim();
+    return trimmed.isEmpty || trimmed == number ? number : '$number · $trimmed';
+  }
 }
 
 /// 播放阶段
@@ -513,6 +528,7 @@ class _PlayerPageState extends State<PlayerPage> {
     // `late` 未初始化的状态，会抛 LateInitializationError。
     // （实测踩过：弹幕整体加载失败，但播放不受影响 —— 因为调用处有兜底。）
     _danmakuApi = _makeDanmakuApi();
+    _danmakus = widget.offlineDanmaku;
     _danmakuStyle = DanmakuStyle(
       enabled: Store.settings.danmakuEnabled,
       opacity: Store.settings.danmakuOpacity,
@@ -1251,17 +1267,17 @@ class _PlayerPageState extends State<PlayerPage> {
       // 记录解析结果（供重播复用）
       try {
         _resolveCache[ck] = (
-          url: _normalizeMediaUrl(stream.url),
+          url: normalizeMediaUrl(stream.url),
           type: stream.type,
           headers: stream.headers,
           via: stream.via,
           at: DateTime.now().millisecondsSinceEpoch,
         );
       } catch (_) {}
-      // 【v1.9.4】还原「多编码一层」的地址（见 _normalizeMediaUrl 注释）：
+      // 【v1.9.4】还原「多编码一层」的地址（见 normalizeMediaUrl 注释）：
       // 双重编码的地址两个播放引擎都打不开，且预检会因为服务端 404 而误判。
       // 这里统一还原一次，后面预检与起播都用还原后的地址。
-      final playUrl = _normalizeMediaUrl(stream.url);
+      final playUrl = normalizeMediaUrl(stream.url);
       kLog('[播放] ${rule.name} 解析成功 $playUrl '
           '(headers: ${stream.headers.keys.join(',')})');
       // 【v1.7.0 压测结论】部分源解析出的 m3u8 会被 CDN 直接拒绝（实测 DM84 的
@@ -1351,59 +1367,6 @@ class _PlayerPageState extends State<PlayerPage> {
     return false;
   }
 
-  /// 还原「被多编码了一层」的媒体地址。
-  ///
-  /// ## 为什么需要（实测）
-  ///
-  /// Code Geass R2 走 moonci 线路时解析出的地址是：
-  /// ```
-  /// https://play.xfvod.pro:8088/F/F-%25E5%258F%258D%25E5%258F%259B.../%255BSHANA%255D...mp4?sign=...
-  /// ```
-  /// 即中文文件名被**编码了两次**（`%E5` → `%25E5`）。
-  /// 播放器把 `%25` 解成 `%` 之后拿到的是字面量 `%E5...` 而不是原字节，
-  /// 服务端找不到文件 → 两个引擎都报 `Failed to open`，
-  /// 用户看到的就是「随机某部番点了播不出来」。
-  ///
-  /// 判定条件（同时满足才还原，避免误伤正常地址）：
-  ///   1. 路径里出现 `%25` 且后面紧跟两位十六进制（说明是 `%XX` 被再编码）；
-  ///   2. 还原后不含裸空格等非法字符（`Uri.parse` 能解析）。
-  ///
-  /// 只还原**路径部分**，查询串（`?sign=...&t=...`）保持原样 ——
-  /// 签名是对原始串算的，动了会失效。
-  /// 注意查询串里合法的 `%25`（表示真的百分号）因此不受影响。
-  static String _normalizeMediaUrl(String url) {
-    if (!url.startsWith('http')) return url;
-    final q = url.indexOf('?');
-    final path = q < 0 ? url : url.substring(0, q);
-    final query = q < 0 ? '' : url.substring(q);
-
-    // %25 后面跟两位 hex（大小写都认）
-    final doubleEnc = RegExp(r'%25[0-9A-Fa-f]{2}');
-
-    // 【v2.1.12 · 真机实测修】原来**只处理路径**，但资源站的签名参数在
-    // **查询串**里，例如：
-    //     ...mp4?sign=gpiACY...%253D%253A1792602000
-    // 这里的 %253D 是 = 被编码两次。签名因此对不上，CDN 直接
-    // 结果是 ERR_FAILED / 403 —— 表现就是「只有声音或干脆没画面、
-    // 界面一直停在解析中」。查询串也必须一起还原。
-    if (!doubleEnc.hasMatch(path) && !doubleEnc.hasMatch(query)) return url;
-
-    final fixedPath = path.replaceAllMapped(doubleEnc, (m) => '%${m.group(0)!.substring(3)}');
-    final fixedQuery =
-        query.replaceAllMapped(doubleEnc, (m) => '%${m.group(0)!.substring(3)}');
-    final fixed = fixedPath + fixedQuery;
-    // 校验：还原后必须是合法 URI，且路径里不能再有裸空格
-    if (fixedPath.contains(' ')) return url;
-    try {
-      Uri.parse(fixed);
-    } catch (_) {
-      return url;
-    }
-    kLog('[播放] 地址存在双重编码，已还原：'
-        '${fixed.length > 90 ? '${fixed.substring(0, 90)}…' : fixed}');
-    return fixed;
-  }
-
   /// 起播前预检：流地址是否真的可用。
   ///
   /// 【v1.9.3 · 新增 Content-Type 校验】
@@ -1422,7 +1385,7 @@ class _PlayerPageState extends State<PlayerPage> {
   /// - `5xx` → 重试一次（源站抖动），仍 5xx 放行交给播放器兜底
   /// - 超时/网络异常 → 放行（探测环境与播放环境可能不一致，不误杀）
   Future<bool> _preflightPlayable(ResolvedStream stream) async {
-    final url = _normalizeMediaUrl(stream.url);
+    final url = normalizeMediaUrl(stream.url);
     if (!url.startsWith('http')) return true;
     for (var attempt = 0; attempt < 2; attempt++) {
       final client = HttpClient();
@@ -1590,10 +1553,10 @@ class _PlayerPageState extends State<PlayerPage> {
       _epTitle = epTitle;
       if (_episodeAware) {
         _epId = targetEpisodeId ?? (_epSort == epSort ? _epId : 0);
-        if (alternative != null) {
-          _switchedLines = alternative.lines;
-          _lineIndex = alternative.lineIndex;
-        }
+      }
+      if (alternative != null) {
+        _switchedLines = alternative.lines;
+        _lineIndex = alternative.lineIndex;
       }
       _epSort = epSort;
       _webviewFullscreen = false;
@@ -1726,7 +1689,7 @@ class _PlayerPageState extends State<PlayerPage> {
     // 这里统一补上 UA（规则自带 UA 优先），与预检保持一致。
     if (!_isIos) _currentInfo = info;
     info = PlayInfo(
-      url: _normalizeMediaUrl(info.url),
+      url: normalizeMediaUrl(info.url),
       type: info.type,
       headers: {
         ...info.headers,
@@ -3040,7 +3003,7 @@ class _PlayerPageState extends State<PlayerPage> {
         webviewTimeout: Duration(seconds: _webviewTimeoutSec(rule)),
       );
       if (stream.isEmpty || !_isCurrent(generation)) return;
-      final playUrl = _normalizeMediaUrl(stream.url);
+      final playUrl = normalizeMediaUrl(stream.url);
 
       // 【v2.2.0】预载只做可播预检；广告已在代理层剔除，不再单独扫描。
       final ok = await _preflightPlayable(stream);
@@ -3759,7 +3722,7 @@ class _PlayerPageState extends State<PlayerPage> {
   ///
   /// 行为对齐 Kazumi：切线路后**尽量停在同一个集号**上；如果该线路没有这一集，
   /// 就退到它的第一集（并给出提示，避免用户以为播放器坏了）。
-  Future<void> _switchLine(int index) async {
+  Future<void> _switchLine(int index, {PlayerEpisodeOption? episode}) async {
     if (index < 0 || index >= _lines.length) return;
     if (index == _lineIndex) return;
     final lines = _lines;
@@ -3777,14 +3740,9 @@ class _PlayerPageState extends State<PlayerPage> {
       ..sort((a, b) => a.sort.compareTo(b.sort));
     final tgtSorted = List<PlayerEpisodeOption>.of(target.episodes)
       ..sort((a, b) => a.sort.compareTo(b.sort));
-    PlayerEpisodeOption? pick;
-    for (final e in tgtSorted) {
-      if (e.sort == _epSort) {
-        pick = e;
-        break;
-      }
-    }
-    var mappedBy = '同集号';
+    PlayerEpisodeOption? pick =
+        episode ?? tgtSorted.where((e) => e.sort == _epSort).firstOrNull;
+    var mappedBy = episode == null ? '同集号' : '手动选集';
     if (pick == null) {
       final idx = curSorted.indexWhere((e) => e.sort == _epSort);
       if (idx >= 0 && idx < tgtSorted.length) {
@@ -4261,6 +4219,14 @@ class _PlayerPageState extends State<PlayerPage> {
                   style: theme.textTheme.labelSmall
                       ?.copyWith(color: cs.onSurfaceVariant)),
               const Spacer(),
+              if (_canDownloadEpisodes)
+                IconButton(
+                  tooltip: '下载当前线路',
+                  onPressed: () => _showLineDownloads(
+                    context, _rule, _lines, _lineIndex, eps,
+                  ),
+                  icon: const Icon(Icons.download_outlined),
+                ),
               InkWell(
                 borderRadius: BorderRadius.circular(9),
                 onTap: _showEpisodeSheet,
@@ -5034,12 +5000,61 @@ class _PlayerPageState extends State<PlayerPage> {
   ///   ├ 「播放线路」下拉按钮 —— 点开列出所有线路，每条显示「N 集」
   ///   ├ 「全部剧集 · N 集」工具条
   ///   └ 剧集列表（逐行，当前集高亮）
+  bool get _canDownloadEpisodes =>
+      useMobilePresentation && !widget.offline && _rule != null;
+
+  void _showLineDownloads(
+    BuildContext context,
+    KazumiRule? rule,
+    List<PlayerLine> lines,
+    int index,
+    List<PlayerEpisodeOption> episodes,
+  ) {
+    if (rule == null) return;
+    final line = index >= 0 && index < lines.length ? lines[index] : null;
+    final available = line?.episodes ?? episodes;
+    final titles = _episodeTitles(available);
+    final matches = matchEpisodes(_bangumiEpisodes,
+      available.where((ep) => ep.canMatchBangumi).map((ep) => ep.sort));
+    final requests = [
+      for (final episode in available)
+        if (episode.pageUrl.isNotEmpty)
+          OfflineRequest(
+            subject: widget.subject,
+            rule: rule,
+            line: line == null ? '默认线路' :
+                (line.offlineLabel ?? PlayerLine.downloadLabel(index, line.name)),
+            page: episode.pageUrl,
+            title: episode.caption(titles).isEmpty
+                ? episode.title : episode.caption(titles),
+            sort: episode.sort.toDouble(),
+            danmakuSort: (matches[episode.sort]?.ep ?? 0) > 0
+                ? matches[episode.sort]!.ep.toDouble() : null,
+          ),
+    ];
+    final info = _currentInfo;
+    final page = _pageUrl;
+    final prepared = <String, ResolvedStream>{
+      if (_stage == _Stage.playing && info != null && page != null &&
+          rule.name == _rule?.name && index == _lineIndex &&
+          requests.any((request) => request.page == page && request.sort == _epSort))
+        page: ResolvedStream(url: info.url, type: info.type, headers: info.headers),
+    };
+    unawaited(showOfflineEpisodePicker(context, requests, prepared: prepared));
+  }
+
   void _showEpisodeSheet() {
     final eps = _currentEpisodes;
     if (eps.isEmpty && _lines.isEmpty) {
       _showHint('没有可切换的剧集');
       return;
     }
+    final sourceRule = _rule;
+    final lines = _lines;
+    final selectedLine = _lineIndex;
+    final currentSort = _epSort;
+    final sources = _alternatives;
+    final allowDownload = _canDownloadEpisodes;
     showModalBottomSheet(
       context: context,
       backgroundColor: Theme.of(context).colorScheme.surface,
@@ -5051,17 +5066,39 @@ class _PlayerPageState extends State<PlayerPage> {
         future: widget.bangumiEpisodes,
         builder: (ctx, _) => _EpisodePanel(
           title: widget.subject.displayName,
-          sourceName: _rule?.name ?? '',
-          lines: _lines,
-          lineIndex: _lineIndex,
-          alternatives: _alternatives,
+          sourceName: sourceRule?.name ?? '',
+          lines: lines,
+          lineIndex: selectedLine,
+          alternatives: sources,
           episodes: List<PlayerEpisodeOption>.of(eps)
             ..sort((a, b) => a.sort.compareTo(b.sort)),
-          titles: _episodeTitles(eps),
-          currentSort: _epSort,
-          onPickEpisode: (ep) {
+          titles: _episodeTitles,
+          currentSort: currentSort,
+          onDownload: !allowDownload ? null : (context, index, alternative, episodes) {
+            _showLineDownloads(context, alternative?.rule ?? sourceRule,
+                alternative?.lines ?? lines, index, episodes);
+          },
+          onPickEpisode: (ep, index, alternative) {
             Navigator.pop(ctx);
-            if (ep.sort != _epSort) _switchEpisode(ep);
+            final pickedRule = alternative?.rule ?? sourceRule;
+            if (pickedRule == null) return;
+            if (alternative != null || pickedRule.name != _rule?.name) {
+              _switchTo(pickedRule, ep.pageUrl, ep.title, ep.sort.toDouble(),
+                alternative: PlayerAlternative(
+                  rule: pickedRule,
+                  sourceName: pickedRule.name,
+                  lines: alternative?.lines ?? lines,
+                  lineIndex: index,
+                  pageUrl: ep.pageUrl,
+                  episodeTitle: ep.title,
+                  episodeSort: ep.sort.toDouble(),
+                ),
+              );
+            } else if (index != _lineIndex) {
+              _switchLine(index, episode: ep);
+            } else if (ep.pageUrl != _pageUrl || ep.sort != _epSort) {
+              _switchEpisode(ep);
+            }
           },
           onPickLine: (i) {
             Navigator.pop(ctx);
@@ -5395,10 +5432,11 @@ class _EpisodePanel extends StatefulWidget {
   final List<PlayerLine> lines;
   final int lineIndex;
   final List<PlayerEpisodeOption> episodes;
-  final Map<int, String> titles;
+  final Map<int, String> Function(List<PlayerEpisodeOption>) titles;
   final double currentSort;
   final List<PlayerAlternative> alternatives;
-  final void Function(PlayerEpisodeOption) onPickEpisode;
+  final void Function(PlayerEpisodeOption, int, PlayerAlternative?) onPickEpisode;
+  final void Function(BuildContext, int, PlayerAlternative?, List<PlayerEpisodeOption>)? onDownload;
   final void Function(int) onPickLine;
   final void Function(PlayerAlternative) onPickAlternative;
 
@@ -5411,6 +5449,7 @@ class _EpisodePanel extends StatefulWidget {
     required this.currentSort,
     required this.onPickEpisode,
     required this.onPickLine,
+    this.onDownload,
     this.sourceName = '',
     this.alternatives = const [],
     this.onPickAlternative = _noopAlt,
@@ -5423,21 +5462,23 @@ class _EpisodePanel extends StatefulWidget {
 }
 
 class _EpisodePanelState extends State<_EpisodePanel> {
-  String _lineName(int i) {
-    if (i < 0 || i >= widget.lines.length) return '播放线路1';
-    final n = widget.lines[i].name.trim();
-    return n.isEmpty ? '播放线路${i + 1}' : n;
-  }
+  PlayerAlternative? _source;
+  int? _line;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
-    final cur = widget.lineIndex >= 0 && widget.lineIndex < widget.lines.length
-        ? widget.lineIndex
-        : 0;
-    final eps = widget.episodes;
-    final titles = widget.titles;
+    final lines = _source?.lines ?? widget.lines;
+    final sourceName = _source?.sourceName ?? widget.sourceName;
+    final cur = (_line ?? widget.lineIndex).clamp(0, lines.isEmpty ? 0 : lines.length - 1);
+    final eps = lines.isNotEmpty
+        ? lines[cur].episodes
+        : _source == null ? widget.episodes : [
+            PlayerEpisodeOption(sort: _source!.episodeSort.round(),
+              title: _source!.episodeTitle, pageUrl: _source!.pageUrl),
+          ];
+    final titles = widget.titles(eps);
     final hasTitles = eps.any((episode) => episode.caption(titles).isNotEmpty);
 
     return Column(
@@ -5459,7 +5500,7 @@ class _EpisodePanelState extends State<_EpisodePanel> {
                         ?.copyWith(fontWeight: FontWeight.w700, height: 1.3),
                   ),
                 ),
-                if (widget.sourceName.isNotEmpty) ...[
+                if (sourceName.isNotEmpty) ...[
                   const SizedBox(width: 8),
                   Container(
                     padding:
@@ -5468,13 +5509,19 @@ class _EpisodePanelState extends State<_EpisodePanel> {
                       color: K.accent.withValues(alpha: .12),
                       borderRadius: BorderRadius.circular(5),
                     ),
-                    child: Text(widget.sourceName,
+                    child: Text(sourceName,
                         style: TextStyle(
                             fontSize: 10.5,
                             color: K.accent,
                             fontWeight: FontWeight.w600)),
                   ),
                 ],
+                if (widget.onDownload != null && eps.any((ep) => ep.pageUrl.isNotEmpty))
+                  IconButton(
+                    tooltip: '下载当前线路',
+                    onPressed: () => widget.onDownload!(context, cur, _source, eps),
+                    icon: const Icon(Icons.download_outlined),
+                  ),
               ],
             ),
           ),
@@ -5498,10 +5545,18 @@ class _EpisodePanelState extends State<_EpisodePanel> {
                 separatorBuilder: (_, __) => const SizedBox(width: 8),
                 itemBuilder: (_, i) {
                   final a = widget.alternatives[i];
-                  final on = a.sourceName == widget.sourceName;
+                  final on = a.sourceName == sourceName;
                   return GestureDetector(
                     onTap: () {
-                      if (!on) widget.onPickAlternative(a);
+                      if (on) return;
+                      if (widget.onDownload == null) {
+                        widget.onPickAlternative(a);
+                      } else {
+                        setState(() {
+                          _source = a.sourceName == widget.sourceName ? null : a;
+                          _line = _source?.lineIndex ?? widget.lineIndex;
+                        });
+                      }
                     },
                     child: Container(
                       padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -5531,7 +5586,7 @@ class _EpisodePanelState extends State<_EpisodePanel> {
           ],
 
           // ══════ 播放线路 ══════
-          if (widget.lines.length > 1)
+          if (lines.length > 1)
             Padding(
               padding: const EdgeInsets.only(bottom: 8),
               child: Column(
@@ -5550,14 +5605,20 @@ class _EpisodePanelState extends State<_EpisodePanel> {
                     child: ListView.separated(
                       scrollDirection: Axis.horizontal,
                       padding: const EdgeInsets.symmetric(horizontal: 16),
-                      itemCount: widget.lines.length,
+                      itemCount: lines.length,
                       separatorBuilder: (_, __) => const SizedBox(width: 8),
                       itemBuilder: (_, i) {
                         final on = i == cur;
-                        final cnt = widget.lines[i].episodes.length;
+                        final cnt = lines[i].episodes.length;
+                        final name = lines[i].name.trim();
                         return GestureDetector(
                           onTap: () {
-                            if (!on) widget.onPickLine(i);
+                            if (on) return;
+                            if (widget.onDownload == null) {
+                              widget.onPickLine(i);
+                            } else {
+                              setState(() => _line = i);
+                            }
                           },
                           child: Container(
                             padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -5578,7 +5639,7 @@ class _EpisodePanelState extends State<_EpisodePanel> {
                                   const SizedBox(width: 3),
                                 ],
                                 Text(
-                                  _lineName(i),
+                                  name.isEmpty ? '播放线路${i + 1}' : name,
                                   style: TextStyle(
                                     fontSize: 12.5,
                                     fontWeight:
@@ -5624,8 +5685,9 @@ class _EpisodePanelState extends State<_EpisodePanel> {
                   return _EpisodeTile(
                     episode: ep,
                     caption: ep.caption(titles),
-                    selected: ep.sort == widget.currentSort.round(),
-                    onTap: () => widget.onPickEpisode(ep),
+                    selected: _source == null && cur == widget.lineIndex &&
+                        ep.sort == widget.currentSort.round(),
+                    onTap: () => widget.onPickEpisode(ep, cur, _source),
                   );
                 },
               ),

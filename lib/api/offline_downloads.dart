@@ -8,7 +8,10 @@ import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../models.dart';
+import '../store/local_store.dart';
 import 'ad_probe.dart';
+import 'danmaku_api.dart';
+import 'danmaku_source.dart';
 import 'kazumi_rules.dart';
 import 'offline_media.dart';
 import 'play_resolver.dart';
@@ -21,6 +24,7 @@ class OfflineRequest {
     required this.page,
     required this.title,
     required this.sort,
+    this.danmakuSort,
   });
 
   final Subject subject;
@@ -29,6 +33,7 @@ class OfflineRequest {
   final String page;
   final String title;
   final double sort;
+  final double? danmakuSort;
 
   String get id => sha256
       .convert(
@@ -48,6 +53,7 @@ class OfflineRequest {
     'page': page,
     'title': title,
     'sort': sort,
+    if (danmakuSort != null) 'danmakuSort': danmakuSort,
   };
 
   factory OfflineRequest.fromJson(Map<String, dynamic> json) => OfflineRequest(
@@ -57,6 +63,7 @@ class OfflineRequest {
     page: json['page'] as String,
     title: json['title'] as String,
     sort: (json['sort'] as num).toDouble(),
+    danmakuSort: (json['danmakuSort'] as num?)?.toDouble(),
   );
 }
 
@@ -76,6 +83,10 @@ class OfflineItem {
   );
   String? error;
   int removedAds = 0;
+  bool danmakuSaved = false;
+  bool downloadingDanmaku = false;
+  bool danmakuUnavailable = false;
+  ResolvedStream? _prepared;
 
   int get bytes => progress.bytes;
   bool get active =>
@@ -90,10 +101,12 @@ class OfflineItem {
   }
 
   Directory get _content => Directory('${_directory.path}/content');
+  File get _danmaku => File('${_directory.path}/danmaku.json');
 }
 
 class OfflineCancel {
   bool cancelled = false;
+  bool refreshSource = false;
   VoidCallback? onCancel;
 
   void cancel() {
@@ -108,17 +121,22 @@ typedef OfflineResolve =
 class OfflineDownloads extends ChangeNotifier {
   OfflineDownloads({
     Future<Directory> Function()? storage,
+    Future<List<DanmakuItem>> Function(OfflineRequest)? fetchDanmaku,
     Future<Set<int>> Function(List<String>, Uri, Map<String, String>)?
     verifiedAds,
   }) : _storage = storage ?? getApplicationSupportDirectory,
+       _fetchDanmaku = fetchDanmaku,
        _verifiedAds = verifiedAds;
 
   static final instance = OfflineDownloads(
+    fetchDanmaku: _matchDanmaku,
     verifiedAds: (lines, base, headers) async =>
         (await AdProbe.verifiedLines(lines, base, headers)).removed,
   );
 
   final Future<Directory> Function() _storage;
+  final Future<List<DanmakuItem>> Function(OfflineRequest)? _fetchDanmaku;
+  final _danmakuTasks = <OfflineItem, Future<void>>{};
   final Future<Set<int>> Function(List<String>, Uri, Map<String, String>)?
   _verifiedAds;
   final _items = <String, OfflineItem>{};
@@ -161,6 +179,7 @@ class OfflineDownloads extends ChangeNotifier {
         );
         if (request.id != _leaf(entity)) continue;
         final item = OfflineItem(request, entity);
+        item.danmakuSaved = await item._danmaku.exists();
         if (await item._content.exists()) {
           await _restoreReady(item);
         }
@@ -173,13 +192,27 @@ class OfflineDownloads extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<int> enqueue(Iterable<OfflineRequest> requests) async {
+  Future<int> enqueue(
+    Iterable<OfflineRequest> requests, {
+    Map<String, ResolvedStream> prepared = const {},
+  }) async {
     await load();
     var added = 0;
     for (final request in requests) {
-      if (_items.containsKey(request.id)) continue;
+      final existing = _items[request.id];
+      if (existing != null) {
+        if (!_deleting.contains(existing) &&
+            (existing.state == OfflineState.paused ||
+                existing.state == OfflineState.failed)) {
+          existing._prepared = prepared[request.page];
+          retry(existing);
+          added++;
+        }
+        continue;
+      }
       final folder = Directory('${_root.path}/${request.id}');
       final item = OfflineItem(request, folder);
+      item._prepared = prepared[request.page];
       _items[request.id] = item;
       try {
         await folder.create();
@@ -226,11 +259,100 @@ class OfflineDownloads extends ChangeNotifier {
     try {
       pause(item);
       if (identical(item, _current)) await _worker;
+      await _danmakuTasks[item];
       await _erase(item._directory);
       _items.remove(item.request.id);
     } finally {
       _deleting.remove(item);
       notifyListeners();
+    }
+  }
+
+  static Future<List<DanmakuItem>> _matchDanmaku(OfflineRequest request) async {
+    final api = DanmakuApi(
+      appId: Store.settings.danmakuAppId,
+      appSecret: Store.settings.danmakuAppSecret,
+      danmuApiBaseUrl: Store.settings.danmakuApiBaseUrl,
+    );
+    try {
+      return await api
+          .fetchAll(
+            request.subject.displayName,
+            request.danmakuSort ?? request.sort,
+          )
+          .timeout(const Duration(seconds: 30));
+    } finally {
+      api.dispose();
+    }
+  }
+
+  Future<void> downloadDanmaku(OfflineItem item) async {
+    if (_fetchDanmaku == null ||
+        item.danmakuSaved ||
+        _deleting.contains(item) ||
+        _items[item.request.id] != item)
+      return;
+    await _danmakuTasks.putIfAbsent(
+      item,
+      () => Future<void>(() => _saveDanmaku(item)),
+    );
+  }
+
+  Future<void> _saveDanmaku(OfflineItem item) async {
+    item.downloadingDanmaku = true;
+    item.danmakuUnavailable = false;
+    notifyListeners();
+    try {
+      final items = await _fetchDanmaku!(item.request);
+      if (_deleting.contains(item)) return;
+      if (items.isEmpty) {
+        item.danmakuUnavailable = true;
+        return;
+      }
+      final draft = File('${item._danmaku.path}.part');
+      await draft.writeAsString(
+        jsonEncode([
+          for (final comment in items)
+            [
+              comment.timeMs,
+              comment.text,
+              comment.mode.name,
+              comment.color,
+              comment.source,
+            ],
+        ]),
+        flush: true,
+      );
+      await draft.rename(item._danmaku.path);
+      item.danmakuSaved = true;
+    } catch (_) {
+      item.danmakuUnavailable = true;
+    } finally {
+      _danmakuTasks.remove(item);
+      item.downloadingDanmaku = false;
+      notifyListeners();
+    }
+  }
+
+  Future<List<DanmakuItem>> danmakuFor(OfflineItem item) async {
+    if (!item.danmakuSaved) return const [];
+    try {
+      final rows = jsonDecode(await item._danmaku.readAsString()) as List;
+      return [
+        for (final row in rows)
+          DanmakuItem(
+            timeMs: row[0] as int,
+            text: row[1] as String,
+            mode: DanmakuMode.values.byName(row[2] as String),
+            color: row[3] as int,
+            source: row[4] as String,
+          ),
+      ];
+    } catch (_) {
+      item.danmakuSaved = false;
+      item.danmakuUnavailable = true;
+      notifyListeners();
+      return const [];
     }
   }
 
@@ -259,29 +381,57 @@ class OfflineDownloads extends ChangeNotifier {
     next.state = OfflineState.resolving;
     notifyListeners();
     try {
-      final stream = await resolver(next.request, stop);
-      if (stop.cancelled) return;
-      if (stream.isEmpty) {
-        throw const OfflineMediaException('所选线路暂时无法解析，请重试或选择其他线路');
-      }
-      await _erase(draft);
-      await draft.create();
-      if (stop.cancelled) return;
-      final media = OfflineMedia((progress) {
-        if (!stop.cancelled) {
-          next.progress = progress;
+      var prepared = next._prepared;
+      next._prepared = null;
+      final mp4Source = isDirectVideoSource(next.request.rule.name);
+      unawaited(downloadDanmaku(next));
+      late final ({String entry, Map<String, int> files, int removedAds}) pack;
+      for (var attempt = 0; ; attempt++) {
+        try {
+          next.state = OfflineState.resolving;
           notifyListeners();
+          final stream = prepared ?? await resolver(next.request, stop);
+          if (stop.cancelled) return;
+          if (stream.isEmpty) {
+            throw const OfflineMediaException(
+              '所选线路暂时无法解析，请重试或选择其他线路',
+              refreshSource: true,
+            );
+          }
+          await _erase(draft);
+          await draft.create();
+          if (stop.cancelled) return;
+          final media = OfflineMedia((progress) {
+            if (!stop.cancelled) {
+              next.progress = progress;
+              notifyListeners();
+            }
+          }, verifiedAds: _verifiedAds);
+          stop.onCancel = media.cancel;
+          next.state = OfflineState.downloading;
+          next.progress = (
+            bytes: 0,
+            totalBytes: null,
+            completed: 0,
+            total: null,
+          );
+          notifyListeners();
+          pack = await media.save(
+            Uri.parse(normalizeMediaUrl(stream.url)),
+            stream.headers,
+            draft,
+            hls: stream.type.toLowerCase().contains('mpegurl'),
+          );
+          break;
+        } on OfflineMediaException catch (error) {
+          if (stop.cancelled ||
+              attempt > 0 ||
+              (prepared == null && !error.refreshSource && !mp4Source))
+            rethrow;
+          stop.refreshSource = prepared == null;
+          prepared = null;
         }
-      }, verifiedAds: _verifiedAds);
-      stop.onCancel = media.cancel;
-      next.state = OfflineState.downloading;
-      notifyListeners();
-      final pack = await media.save(
-        Uri.parse(stream.url),
-        stream.headers,
-        draft,
-        hls: stream.type.toLowerCase().contains('mpegurl'),
-      );
+      }
       if (stop.cancelled) return;
       await File('${draft.path}/complete.json').writeAsString(
         jsonEncode({

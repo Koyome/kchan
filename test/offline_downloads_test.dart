@@ -1,9 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kchan/api/danmaku_source.dart';
 import 'package:kchan/api/kazumi_rules.dart';
 import 'package:kchan/api/offline_downloads.dart';
 import 'package:kchan/api/offline_media.dart';
@@ -282,6 +285,155 @@ container.mp4
     },
   );
 
+  test(
+    'downloads a CDN-capped MP4 concurrently with correct byte ordering',
+    () async {
+      const cap = 128 * 1024;
+      final bytes = _movie(cap * 9);
+      var active = 0;
+      var peak = 0;
+      final ranges = <(int, int)>[];
+      serve = (request) async {
+        final raw = request.headers.value(HttpHeaders.rangeHeader)!;
+        final interval = raw.substring(6).split('-').map(int.parse).toList();
+        final start = interval[0];
+        final end = min(bytes.length - 1, min(start + cap - 1, interval[1]));
+        ranges.add((start, end));
+        active++;
+        peak = max(peak, active);
+        await Future<void>.delayed(const Duration(milliseconds: 35));
+        final response = request.response;
+        response.statusCode = 206;
+        response.headers.contentType = ContentType('video', 'mp4');
+        response.headers.set(HttpHeaders.etagHeader, '"vod"');
+        response.headers.set(
+          HttpHeaders.contentRangeHeader,
+          'bytes $start-$end/${bytes.length}',
+        );
+        await _send(request, bytes.sublist(start, end + 1));
+        active--;
+      };
+      final progress = <OfflineProgress>[];
+      final pack = await OfflineMedia(
+        progress.add,
+      ).save(base.resolve('signed'), const {}, storage, hls: false);
+      expect(peak, greaterThan(1));
+      expect(ranges.length, 10);
+      expect(pack.files[pack.entry], bytes.length);
+      expect(progress.last.bytes, bytes.length);
+      expect(progress.last.totalBytes, bytes.length);
+      final file = File('${storage.path}/video.mp4');
+      expect(await sha256.bind(file.openRead()).first, sha256.convert(bytes));
+    },
+  );
+
+  test(
+    'restarts with a full response when the CDN ignores later ranges',
+    () async {
+      final bytes = _movie(256 * 1024);
+      var ordinary = 0;
+      serve = (request) async {
+        final range = request.headers.value(HttpHeaders.rangeHeader);
+        if (range?.startsWith('bytes=0-') == true) {
+          request.response.statusCode = 206;
+          request.response.headers.set(
+            HttpHeaders.contentRangeHeader,
+            'bytes 0-65535/${bytes.length}',
+          );
+          await _send(request, bytes.sublist(0, 65536));
+        } else {
+          if (range == null) ordinary++;
+          await _send(request, bytes);
+        }
+      };
+      await OfflineMedia(
+        (_) {},
+      ).save(base.resolve('video.mp4'), const {}, storage, hls: false);
+      expect(ordinary, 1);
+      final file = File('${storage.path}/video.mp4');
+      expect(await sha256.bind(file.openRead()).first, sha256.convert(bytes));
+    },
+  );
+
+  test(
+    'refreshes a rejected media URL and restores its independently saved danmaku',
+    () async {
+      final comments = Completer<List<DanmakuItem>>();
+      final offline = OfflineDownloads(
+        storage: () async => storage,
+        fetchDanmaku: (request) {
+          expect(request.danmakuSort, 1);
+          return comments.future;
+        },
+      );
+      final request = OfflineRequest(
+        subject: Subject.fromJson({'id': 1, 'name': '测试'}),
+        rule: KazumiRule.fromJson({'name': 'moonci'}),
+        line: '线路 2',
+        page: '/episode',
+        title: '第一集',
+        sort: 13,
+        danmakuSort: 1,
+      );
+      final calls = <bool>[];
+      serve = (r) async {
+        if (r.uri.path == '/expired.mp4') {
+          r.response.statusCode = 401;
+          await r.response.close();
+        } else {
+          expect(r.uri.pathSegments.single, '番.mp4');
+          expect(r.uri.queryParameters['value'], '=');
+          await _send(r, _movie());
+        }
+      };
+      offline.setResolver((req, stop) async {
+        expect(req.page, '/episode');
+        calls.add(stop.refreshSource);
+        return ResolvedStream(
+          url: base
+              .resolve(
+                stop.refreshSource
+                    ? '%25E7%2595%25AA.mp4?value=%253D'
+                    : 'expired.mp4',
+              )
+              .toString(),
+        );
+      });
+      expect(await offline.enqueue([request]), 1);
+      final item = offline.items.single;
+      await _until(() => item.state == OfflineState.ready);
+      expect(calls, [false, true]);
+      expect(item.danmakuSaved, isFalse);
+      comments.complete(const [
+        DanmakuItem(
+          timeMs: 1234,
+          text: '看到了',
+          mode: DanmakuMode.top,
+          color: 0x3366ff,
+          source: 'fixture',
+        ),
+      ]);
+      await _until(() => item.danmakuSaved);
+
+      final restored = OfflineDownloads(storage: () async => storage);
+      await restored.load();
+      final saved = restored.items.single;
+      expect(saved.state, OfflineState.ready);
+      expect(saved.danmakuSaved, isTrue);
+      final danmaku = (await restored.danmakuFor(saved)).single;
+      expect(
+        (
+          danmaku.timeMs,
+          danmaku.text,
+          danmaku.mode,
+          danmaku.color,
+          danmaku.source,
+        ),
+        (1234, '看到了', DanmakuMode.top, 0x3366ff, 'fixture'),
+      );
+    },
+  );
+
   test('truncated MP4 is rejected even with a clean HTTP response', () async {
     final bytes = _movie();
     serve = (r) async => _send(r, bytes.sublist(0, bytes.length - 3));
@@ -383,10 +535,10 @@ Future<void> _send(HttpRequest request, List<int> bytes) async {
   await request.response.close();
 }
 
-List<int> _movie() => [
+List<int> _movie([int mediaLength = 32]) => [
   ..._atom('ftyp', ascii.encode('mp42')),
   ..._atom('moov', List.filled(12, 0)),
-  ..._atom('mdat', List.generate(32, (i) => i)),
+  ..._atom('mdat', List.generate(mediaLength, (i) => i % 251)),
 ];
 
 List<int> _atom(String type, List<int> bytes) => [

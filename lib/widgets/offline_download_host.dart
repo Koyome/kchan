@@ -42,6 +42,8 @@ class _OfflineDownloadHostState extends State<OfflineDownloadHost> {
     final ios = detectWebViewPlatform() == WebViewPlatform.ios;
     final resolver = createWebViewResolver(
       iosResolver: ios ? IosWebViewResolver() : null,
+      preferHls: !isDirectVideoSource(request.rule.name),
+      forwardRequestHeaders: true,
       androidControllerFactory: () {
         if (!mounted || stop.cancelled) {
           throw StateError('Offline resolution stopped');
@@ -64,7 +66,12 @@ class _OfflineDownloadHostState extends State<OfflineDownloadHost> {
         iosPlayback: ios,
         httpClient: client,
         isCancelled: () => stop.cancelled || !mounted,
-      ).resolveEpisode(episodeUrl: request.page, rule: request.rule);
+      ).resolveEpisode(
+        episodeUrl: request.page,
+        rule: request.rule,
+        download: true,
+        refreshDownload: stop.refreshSource,
+      );
     } finally {
       stop.onCancel = null;
       client.close();

@@ -115,6 +115,10 @@ class AndroidWebViewResolver implements WebViewResolver {
     }
 
   final bool preferHls;
+  final bool forwardRequestHeaders;
+  static const _userAgent =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+      '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
   /// 由播放页注入的控制器工厂
   final WebViewControllerFactory controllerFactory;
@@ -124,6 +128,7 @@ class AndroidWebViewResolver implements WebViewResolver {
   AndroidWebViewResolver({
     required this.controllerFactory,
     this.preferHls = true,
+    this.forwardRequestHeaders = false,
   });
 
   @override
@@ -161,20 +166,28 @@ class AndroidWebViewResolver implements WebViewResolver {
 
     ResolvedStream? pickBest() {
       if (found.isEmpty) return null;
+      final headers = forwardRequestHeaders
+          ? {'Referer': url, 'User-Agent': _userAgent}
+          : const <String, String>{};
       if (preferHls) {
         for (final u in found) {
           if (hlsUrls.contains(u) || u.toLowerCase().contains('.m3u8')) {
             return ResolvedStream(
               url: u,
               type: 'application/x-mpegURL',
+              headers: headers,
               via: 'WebView 截获 HLS',
             );
           }
         }
       }
-      final u = found.first;
+      final u = preferHls ? found.first : found.firstWhere(
+        (u) => !hlsUrls.contains(u) && !u.toLowerCase().contains('.m3u8'),
+        orElse: () => found.first,
+      );
       return ResolvedStream(
         url: u,
+        headers: headers,
         type: hlsUrls.contains(u) || u.toLowerCase().contains('.m3u8')
             ? 'application/x-mpegURL'
             : 'video/mp4',
@@ -308,10 +321,7 @@ class AndroidWebViewResolver implements WebViewResolver {
       // 同一批源能解析出来 —— 这就是两端表现不一致的根源。
       // 所以改用与桌面一致的 Chrome UA，让站点返回**与电脑上相同的**播放页。
       // （Kazumi 的解析规则同样是按桌面页面结构写的。）
-      await ctrl.setUserAgent(
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-        '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-      );
+      await ctrl.setUserAgent(_userAgent);
 
       // 【混合内容 · 关键】
       //
