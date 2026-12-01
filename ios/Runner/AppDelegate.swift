@@ -34,6 +34,7 @@ import WebKit
     if #available(iOS 26.0, *),
        let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "KchanGlassNavigation") {
       registrar.register(GlassTabFactory(messenger: messenger), withId: "me.koyome.kchan/ios_tabs")
+      registrar.register(GlassButtonFactory(messenger: messenger), withId: "me.koyome.kchan/ios_glass_button")
       glassAvailable = true
     } else {
       glassAvailable = false
@@ -349,6 +350,48 @@ private func networkURL(_ raw: String?, relativeTo base: URL? = nil) -> URL? {
     return nil
   }
   return url
+}
+
+@available(iOS 26.0, *)
+private final class GlassButtonFactory: NSObject, FlutterPlatformViewFactory {
+  private let messenger: FlutterBinaryMessenger
+
+  init(messenger: FlutterBinaryMessenger) { self.messenger = messenger }
+
+  func createArgsCodec() -> FlutterMessageCodec & NSObjectProtocol {
+    FlutterStandardMessageCodec.sharedInstance()
+  }
+
+  func create(withFrame frame: CGRect, viewIdentifier id: Int64,
+              arguments args: Any?) -> FlutterPlatformView {
+    GlassButton(frame: frame, id: id, messenger: messenger, args: args)
+  }
+}
+
+@available(iOS 26.0, *)
+private final class GlassButton: NSObject, FlutterPlatformView {
+  private let button: UIButton
+
+  init(frame: CGRect, id: Int64, messenger: FlutterBinaryMessenger, args: Any?) {
+    let values = args as? [String: Any] ?? [:]
+    let channel = FlutterMethodChannel(name: "me.koyome.kchan/ios_glass_button/\(id)",
+                                       binaryMessenger: messenger)
+    var style = UIButton.Configuration.glass()
+    style.cornerStyle = .capsule
+    style.baseForegroundColor = .label
+    style.image = UIImage(systemName: values["symbol"] as? String ?? "arrow.down")
+    style.preferredSymbolConfigurationForImage = .init(pointSize: 17, weight: .semibold)
+    style.contentInsets = .init(top: 0, leading: 0, bottom: 0, trailing: 0)
+    button = UIButton(configuration: style, primaryAction: UIAction { _ in
+      channel.invokeMethod("press", arguments: nil)
+    })
+    super.init()
+    button.frame = frame
+    button.overrideUserInterfaceStyle = values["dark"] as? Bool == true ? .dark : .light
+    button.accessibilityLabel = values["label"] as? String
+  }
+
+  func view() -> UIView { button }
 }
 
 private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMessageHandler {

@@ -265,8 +265,9 @@ void main() {
       if (call.method == 'cancel') return null;
       final arguments = call.arguments as Map;
       final script = arguments['startScript'] as String;
-      expect(script, contains("install('any'"));
-      expect(script, contains("install('timeout'"));
+      expect(script, contains('AbortSignal.any'));
+      expect(script, contains('AbortSignal.timeout'));
+      expect(script, contains('/functions/v1/issue-web-playback'));
       expect(script, contains("result.headers.get('Content-Type')"));
       return {
         'url': media,

@@ -12,6 +12,7 @@ import 'android_webview_resolver.dart'
         muteMediaScript,
         playerVarsScript;
 import 'play_resolver.dart';
+import 'xfdm_web_playback.dart';
 
 /// A player-page-scoped client for the native WKWebView. Closing the client
 /// also prevents PlayResolver from loading further candidates after a switch.
@@ -70,7 +71,7 @@ class IosWebViewResolver implements WebViewResolver {
             'referer': referer,
             'timeoutMs': timeout.inMilliseconds,
             'startScript': [
-              _xfdmCompatibility,
+              xfdmWebPlaybackScript,
               _mediaResponses,
               _muteBeforePlay,
               legacy ? legacyIframeScript : kazumiSniffScript,
@@ -125,40 +126,6 @@ class IosWebViewResolver implements WebViewResolver {
       // Expected in Flutter tests without an iOS engine.
     }
   }
-
-  // Install on the playback document itself, including when it is in an iframe.
-  static const _xfdmCompatibility = r'''
-(() => {
-  if (location.hostname !== 'next.xifanacg.com' || typeof AbortSignal === 'undefined') return;
-  function install(name, implementation) {
-    if (typeof AbortSignal[name] !== 'function') {
-      Object.defineProperty(AbortSignal, name, {
-        value: implementation, configurable: true, writable: true
-      });
-    }
-  }
-  install('timeout', (milliseconds) => {
-    const controller = new AbortController();
-    setTimeout(() => controller.abort(new DOMException('Request timed out', 'TimeoutError')), milliseconds);
-    return controller.signal;
-  });
-  install('any', (signals) => {
-    const input = Array.from(signals);
-    const controller = new AbortController();
-    const aborted = input.find((signal) => signal.aborted);
-    if (aborted) {
-      controller.abort(aborted.reason);
-    } else {
-      function abort(event) {
-        input.forEach((signal) => signal.removeEventListener('abort', abort));
-        controller.abort(event.currentTarget.reason);
-      }
-      input.forEach((signal) => signal.addEventListener('abort', abort, {once: true}));
-    }
-    return controller.signal;
-  });
-})();
-''';
 
   // Learn the format from successful media responses, including routes whose
   // final CDN URL has no file extension. Inspect headers without reading bodies.

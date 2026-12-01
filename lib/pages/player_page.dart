@@ -43,6 +43,7 @@ import '../theme.dart';
 import '../widgets/danmaku_layer.dart';
 import '../widgets/offline_episode_picker.dart';
 import '../widgets/ios_solar_icon.dart';
+import '../widgets/ios_glass_icon_button.dart';
 import '../widgets/solar_icon.dart';
 
 class PlayerPage extends StatefulWidget {
@@ -4220,8 +4221,9 @@ class _PlayerPageState extends State<PlayerPage> {
                       ?.copyWith(color: cs.onSurfaceVariant)),
               const Spacer(),
               if (_canDownloadEpisodes)
-                IconButton(
+                IosGlassIconButton(
                   tooltip: '下载当前线路',
+                  symbol: 'arrow.down.to.line',
                   onPressed: () => _showLineDownloads(
                     context, _rule, _lines, _lineIndex, eps,
                   ),
@@ -5517,8 +5519,9 @@ class _EpisodePanelState extends State<_EpisodePanel> {
                   ),
                 ],
                 if (widget.onDownload != null && eps.any((ep) => ep.pageUrl.isNotEmpty))
-                  IconButton(
+                  IosGlassIconButton(
                     tooltip: '下载当前线路',
+                    symbol: 'arrow.down.to.line',
                     onPressed: () => widget.onDownload!(context, cur, _source, eps),
                     icon: const Icon(Icons.download_outlined),
                   ),

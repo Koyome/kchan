@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../api/offline_downloads.dart';
 import '../api/offline_media.dart';
+import '../widgets/ios_glass_icon_button.dart';
 import 'player_page.dart';
 
 class OfflineDownloadPage extends StatelessWidget {
@@ -181,9 +182,10 @@ class _OfflineRow extends StatelessWidget {
               ),
             ),
             if (ready)
-              IconButton(
+              IosGlassIconButton(
                 onPressed: play,
                 tooltip: '播放',
+                symbol: 'play.fill',
                 icon: const Icon(Icons.play_arrow_rounded),
               )
             else if (canPause)
@@ -199,10 +201,11 @@ class _OfflineRow extends StatelessWidget {
                 icon: const Icon(Icons.refresh_rounded),
               ),
             if (ready && !item.danmakuSaved && !item.downloadingDanmaku)
-              IconButton(
+              IosGlassIconButton(
                 onPressed: () =>
                     OfflineDownloads.instance.downloadDanmaku(item),
                 tooltip: '补下弹幕',
+                symbol: 'text.bubble',
                 icon: const Icon(Icons.chat_bubble_outline_rounded),
               ),
             IconButton(

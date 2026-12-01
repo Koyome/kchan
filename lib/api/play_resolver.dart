@@ -30,6 +30,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:http/http.dart' as http;
 
 import 'kazumi_rules.dart';
+import 'xfdm_web_playback.dart';
 
 /// JS 反爬闸门钩子（由 Flutter 侧 js_gate.dart 注入）。
 ///
@@ -343,16 +344,7 @@ String normalizeMediaUrl(String url) {
   return Uri.tryParse(fixed) == null ? url : fixed;
 }
 
-bool _isXfdmPlayPage(String url) {
-  final uri = Uri.tryParse(url);
-  return uri != null &&
-      uri.scheme == 'https' &&
-      uri.host == 'next.xifanacg.com' &&
-      uri.userInfo.isEmpty &&
-      uri.pathSegments.length == 4 &&
-      uri.pathSegments.first == 'anime' &&
-      uri.pathSegments[2] == 'play';
-}
+
 
 // ───────────────────────── 策略 1：纯 HTTP ─────────────────────────
 
@@ -1052,12 +1044,14 @@ class PlayResolver {
     // 两个候选并发会互相抢导航，还可能各自触发一次播放 ——
     // 表现就是「解析不稳定」+「两路声音叠加」。
     // 速度交给原生嗅探（请求层拦截），不靠并发抢时间。
-    final watch = iosPlayback ? (Stopwatch()..start()) : null;
+    final shortBudget = iosPlayback ||
+        (!kIsWeb && Platform.isAndroid && candidates.any(isXfdmPlayPage));
+    final watch = shortBudget ? (Stopwatch()..start()) : null;
     for (final (index, target) in candidates.indexed) {
       if (_cancelled || !webview.available) break;
       var budget = watch == null ? timeout : timeout - watch.elapsed;
       if (budget <= Duration.zero) break;
-      if (iosPlayback && index < candidates.length - 1) {
+      if (shortBudget && index < candidates.length - 1) {
         // Leave time to try the original page if the embedded player needs it.
         budget = budget * 2 ~/ 3;
       }
@@ -1143,7 +1137,8 @@ class PlayResolver {
         held = false;
       }
     }
-    if (!held && (iosPlayback || (!kIsWeb && Platform.isWindows))) return null;
+    if (!held && (iosPlayback || isXfdmPlayPage(episodeUrl) ||
+        (!kIsWeb && Platform.isWindows))) return null;
     ResolvedStream? hit;
     try {
       hit = await _raceWebviewCandidates(
@@ -1247,7 +1242,8 @@ class PlayResolver {
     final referer = applyHostFixup(
         rule.referer.isNotEmpty ? rule.referer : rule.baseURL);
     final legacy = rule.useLegacyParser || rule.api == '1';
-    final fastPage = iosPlayback || (download && isDirectVideoSource(rule.name));
+    final fastPage = iosPlayback || (isDirectVideoSource(rule.name) &&
+        (download || (!kIsWeb && Platform.isAndroid)));
     kLog('[Resolver] 解析 ${rule.name} 的 $episodeUrl (legacy=$legacy)');
 
     // ── ⓪ legacy 源先试纯 HTTP：iframe 地址 query 里常藏明文直链（AGE 实测）──
@@ -1273,7 +1269,7 @@ class PlayResolver {
     // 还会把 WebView 的超时预算吃光。这类源直接进 WebView。
     final apiChapterSpa =
         rule.usesApiChapter && !rule.chapterApiConfig.request.isEmpty;
-    if (apiChapterSpa || (fastPage && _isXfdmPlayPage(episodeUrl))) {
+    if (apiChapterSpa || (fastPage && isXfdmPlayPage(episodeUrl))) {
       kLog('[Resolver] 分集走 API 的 SPA 源：跳过纯 HTTP 探测');
 
       final hit = await _webviewOnly(rule, episodeUrl, referer,
@@ -1336,7 +1332,7 @@ class PlayResolver {
     // ── ② 播放器 iframe（并行结果已在 iframeFound 里） ──
     String? iframeUrl = jxHint?.manualPageUrl ?? iframeFound;
     if (iframeUrl != null && iframeUrl.isNotEmpty &&
-        !(fastPage && _isXfdmPlayPage(iframeUrl)) &&
+        !(fastPage && isXfdmPlayPage(iframeUrl)) &&
         !(loadPageOnce && iframeUrl == episodeUrl) && !refreshDownload) {
       kLog('[Resolver] 播放器 iframe（并行命中）: $iframeUrl');
       // 【2026-11-15】先试「iframe 页里有明文 m3u8」这条路（jx 的 /m3u8/ 就是），

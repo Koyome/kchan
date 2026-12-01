@@ -29,12 +29,14 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 // Android 专属 WebView 配置（混合内容模式 / 免手势起播）。
 // 通用层 webview_flutter 不暴露这两个开关，只能下钻到平台实现。
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 
 import 'play_resolver.dart';
+import 'xfdm_web_playback.dart';
 import 'diag_log.dart';
 
 /// 是否为媒体流地址
@@ -156,6 +158,10 @@ class AndroidWebViewResolver implements WebViewResolver {
     final found = <String>[];
     final hlsUrls = <String>{};
     final log = <String>[];
+    final xfdm = isXfdmPlayPage(url);
+    var requestUserAgent = _userAgent;
+    int? documentScriptView;
+    const documentScript = MethodChannel('me.koyome.kchan/webview_document_start');
 
     late final WebViewController ctrl;
 
@@ -167,7 +173,7 @@ class AndroidWebViewResolver implements WebViewResolver {
     ResolvedStream? pickBest() {
       if (found.isEmpty) return null;
       final headers = forwardRequestHeaders
-          ? {'Referer': url, 'User-Agent': _userAgent}
+          ? {'Referer': url, 'User-Agent': requestUserAgent}
           : const <String, String>{};
       if (preferHls) {
         for (final u in found) {
@@ -321,7 +327,11 @@ class AndroidWebViewResolver implements WebViewResolver {
       // 同一批源能解析出来 —— 这就是两端表现不一致的根源。
       // 所以改用与桌面一致的 Chrome UA，让站点返回**与电脑上相同的**播放页。
       // （Kazumi 的解析规则同样是按桌面页面结构写的。）
-      await ctrl.setUserAgent(_userAgent);
+      if (xfdm) {
+        requestUserAgent = await ctrl.getUserAgent() ?? _userAgent;
+      } else {
+        await ctrl.setUserAgent(_userAgent);
+      }
 
       // 【混合内容 · 关键】
       //
@@ -359,6 +369,30 @@ class AndroidWebViewResolver implements WebViewResolver {
         onMessageReceived: (msg) {
           final raw = msg.message.trim();
           if (raw.isEmpty) return;
+          if (xfdm && raw.startsWith('{')) {
+            try {
+              final hit = jsonDecode(raw) as Map<String, dynamic>;
+              if (hit['xfdmStatus'] is int) {
+                note('稀饭播放接口 HTTP ${hit['xfdmStatus']}');
+                return;
+              }
+              final page = Uri.tryParse(hit['page'] as String? ?? '');
+              final expected = Uri.parse(url);
+              final media = Uri.tryParse(hit['url'] as String? ?? '');
+              if (page?.origin != expected.origin || page?.path != expected.path ||
+                  media == null || !['http', 'https'].contains(media.scheme) ||
+                  media.host.isEmpty || media.userInfo.isNotEmpty ||
+                  looksLikeAdUrl(media.toString()) || completer.isCompleted) return;
+              completer.complete(ResolvedStream(
+                url: media.toString(),
+                type: hit['type'] == 'application/x-mpegURL'
+                    ? 'application/x-mpegURL' : 'video/mp4',
+                headers: {'Referer': page!.toString(), 'User-Agent': requestUserAgent},
+                via: '稀饭浏览器播放响应',
+              ));
+            } catch (_) {}
+            return;
+          }
           onJsReport(raw, base: url);
         },
       );
@@ -390,10 +424,16 @@ class AndroidWebViewResolver implements WebViewResolver {
           note('开始加载 $u');
           // 【v2.1.12】尽早静音：站点常在 DOM 一就绪就开始播放
           ctrl.runJavaScript(muteMediaScript).catchError((_) {});
+          if (xfdm && documentScriptView == null) {
+            ctrl.runJavaScript(xfdmWebPlaybackScript).catchError((_) {});
+          }
         },
         onPageFinished: (u) async {
           if (finished || completer.isCompleted) return;
           note('加载完成 $u');
+          if (xfdm && documentScriptView == null) {
+            await ctrl.runJavaScript(xfdmWebPlaybackScript).catchError((_) {});
+          }
           // 页面换了就重新挂钩子（脚本里用 __kchanHooked 幂等）
           try {
             await ctrl.runJavaScript(legacy ? legacyIframeScript : kazumiSniffScript);
@@ -439,6 +479,21 @@ class AndroidWebViewResolver implements WebViewResolver {
         },
       ));
 
+      if (completer.isCompleted) return const ResolvedStream(url: '');
+      if (xfdm && ctrl.platform is AndroidWebViewController) {
+        final id = (ctrl.platform as AndroidWebViewController).webViewIdentifier;
+        try {
+          if (await documentScript.invokeMethod<bool>('install', {
+            'viewId': id, 'script': '$xfdmWebPlaybackScript\n$muteMediaScript',
+          }) == true) {
+            documentScriptView = id;
+          }
+        } on PlatformException {
+          // Fall back to the page navigation callbacks.
+        } on MissingPluginException {
+          // Older installations can still use normal DOM inspection.
+        }
+      }
       if (completer.isCompleted) return const ResolvedStream(url: '');
       await ctrl.loadRequest(Uri.parse(url));
       note('已发起加载 (legacy=$legacy)');
@@ -517,6 +572,11 @@ class AndroidWebViewResolver implements WebViewResolver {
       for (final timer in timers) {
         timer.cancel();
       }
+      try {
+        if (documentScriptView != null) {
+          await documentScript.invokeMethod<void>('remove', {'viewId': documentScriptView});
+        }
+      } catch (_) {}
       try {
         await ctrl.removeJavaScriptChannel('KChanM3U8');
         await ctrl.removeJavaScriptChannel('KChanMedia');
