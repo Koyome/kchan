@@ -31,6 +31,34 @@ class IosWebViewResolver implements WebViewResolver {
     bool legacy = false,
     Duration timeout = const Duration(seconds: 25),
   }) async {
+    final watch = Stopwatch()..start();
+    Future<ResolvedStream> attempt(Duration budget) =>
+        _resolveOnce(url, referer, legacy, budget);
+    try {
+      try {
+        return await attempt(timeout);
+      } on PlatformException catch (error) {
+        final remaining = timeout - watch.elapsed;
+        if (_closed ||
+            remaining < const Duration(seconds: 2) ||
+            (error.code != 'navigation_failed' && error.code != 'terminated')) {
+          rethrow;
+        }
+        return await attempt(remaining);
+      }
+    } on TimeoutException {
+      throw const ResolveException('WKWebView 解析超时');
+    } on PlatformException catch (error) {
+      throw ResolveException(error.message ?? 'WKWebView 解析失败');
+    }
+  }
+
+  Future<ResolvedStream> _resolveOnce(
+    String url,
+    String referer,
+    bool legacy,
+    Duration timeout,
+  ) async {
     if (_closed) throw const ResolveException('WKWebView 解析已取消');
     final request = ++_nextRequest;
     _request = request;
@@ -42,6 +70,8 @@ class IosWebViewResolver implements WebViewResolver {
             'referer': referer,
             'timeoutMs': timeout.inMilliseconds,
             'startScript': [
+              _xfdmCompatibility,
+              _mediaResponses,
               _muteBeforePlay,
               legacy ? legacyIframeScript : kazumiSniffScript,
               iframeHookScript,
@@ -52,6 +82,7 @@ class IosWebViewResolver implements WebViewResolver {
           .timeout(timeout + const Duration(seconds: 2));
       final media = result?['url'];
       final hls = result?['hls'] == true;
+      final mp4 = result?['type'] == 'video/mp4';
       final page = result?['referer'];
       final ua = result?['userAgent'];
       final uri = media is String ? Uri.tryParse(media) : null;
@@ -60,7 +91,7 @@ class IosWebViewResolver implements WebViewResolver {
           !['https', 'http'].contains(uri.scheme) ||
           uri.host.isEmpty ||
           uri.userInfo.isNotEmpty ||
-          (!hls && !isMediaUrl(uri.toString()))) {
+          (!hls && !mp4 && !isMediaUrl(uri.toString()))) {
         throw const ResolveException('WKWebView 未取得可播放地址');
       }
 
@@ -73,10 +104,6 @@ class IosWebViewResolver implements WebViewResolver {
         },
         via: 'WKWebView',
       );
-    } on TimeoutException {
-      throw const ResolveException('WKWebView 解析超时');
-    } on PlatformException catch (e) {
-      throw ResolveException(e.message ?? 'WKWebView 解析失败');
     } finally {
       if (_request == request) _request = null;
       await _cancelRequest(request);
@@ -99,6 +126,78 @@ class IosWebViewResolver implements WebViewResolver {
     }
   }
 
+  // Install on the playback document itself, including when it is in an iframe.
+  static const _xfdmCompatibility = r'''
+(() => {
+  if (location.hostname !== 'next.xifanacg.com' || typeof AbortSignal === 'undefined') return;
+  function install(name, implementation) {
+    if (typeof AbortSignal[name] !== 'function') {
+      Object.defineProperty(AbortSignal, name, {
+        value: implementation, configurable: true, writable: true
+      });
+    }
+  }
+  install('timeout', (milliseconds) => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new DOMException('Request timed out', 'TimeoutError')), milliseconds);
+    return controller.signal;
+  });
+  install('any', (signals) => {
+    const input = Array.from(signals);
+    const controller = new AbortController();
+    const aborted = input.find((signal) => signal.aborted);
+    if (aborted) {
+      controller.abort(aborted.reason);
+    } else {
+      function abort(event) {
+        input.forEach((signal) => signal.removeEventListener('abort', abort));
+        controller.abort(event.currentTarget.reason);
+      }
+      input.forEach((signal) => signal.addEventListener('abort', abort, {once: true}));
+    }
+    return controller.signal;
+  });
+})();
+''';
+
+  // Learn the format from successful media responses, including routes whose
+  // final CDN URL has no file extension. Inspect headers without reading bodies.
+  static const _mediaResponses = r'''
+(() => {
+  function report(url, contentType) {
+    if (!url || !contentType) return;
+    const type = contentType.split(';', 1)[0].trim().toLowerCase();
+    if (type.endsWith('/mpegurl') || type.endsWith('/x-mpegurl') ||
+        type === 'application/vnd.apple.mpegurl' || type === 'video/mp4') {
+      KChanMedia.postMessage({url: url, type: type});
+    }
+  }
+  const fetch = window.fetch;
+  if (typeof fetch === 'function') {
+    window.fetch = function (...args) {
+      const response = fetch.apply(this, args);
+      response.then((result) => {
+        try {
+          if (result.ok) report(result.url, result.headers.get('Content-Type'));
+        } catch (_) {}
+      }, () => {});
+      return response;
+    };
+  }
+  const send = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.send = function (...args) {
+    this.addEventListener('load', () => {
+      try {
+        if (this.status >= 200 && this.status < 300) {
+          report(this.responseURL, this.getResponseHeader('Content-Type'));
+        }
+      } catch (_) {}
+    }, {once: true});
+    return send.apply(this, args);
+  };
+})();
+''';
+
   // Inject in each frame before page scripts. Some players start native
   // playback immediately, before the ordinary DOM scan can find the element.
   static const _muteBeforePlay = r'''
@@ -114,7 +213,9 @@ class IosWebViewResolver implements WebViewResolver {
 
   static const _scanScript =
       '''
+if (location.hostname !== 'next.xifanacg.com') {
 $autoPlayScript
+}
 (function () {
   var read = function() { return $playerVarsScript };
   var vars = read();

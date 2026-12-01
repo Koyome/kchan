@@ -9,8 +9,14 @@
 //
 //   flutter test test/resolver_parse_test.dart
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:kchan/api/ios_webview_resolver.dart';
+import 'package:kchan/api/kazumi_rules.dart';
 import 'package:kchan/api/play_resolver.dart';
+import 'package:kchan/api/resolve_gate.dart';
 
 void main() {
   group('AppleCMS / MacPlayer 形态', () {
@@ -57,20 +63,20 @@ void main() {
       final hits = scanMedia(text);
       // ignore: avoid_print
       print('scanMedia => $hits');
-      expect(hits.any((u) => u.contains('index.m3u8')), isTrue,
-          reason: '必须能扫出 m3u8');
-      expect(hits.any((u) => u.contains('.mp4')), isTrue,
-          reason: '必须能扫出 mp4');
-      expect(hits.any((u) => u.contains('.css')), isFalse,
-          reason: '样式表不是媒体地址');
+      expect(
+        hits.any((u) => u.contains('index.m3u8')),
+        isTrue,
+        reason: '必须能扫出 m3u8',
+      );
+      expect(hits.any((u) => u.contains('.mp4')), isTrue, reason: '必须能扫出 mp4');
+      expect(hits.any((u) => u.contains('.css')), isFalse, reason: '样式表不是媒体地址');
     });
   });
 
   group('广告过滤', () {
     test('adkwai 广告 mp4 必须被判为广告', () {
       const ad = 'https://v1.adkwai.com/video/adVideoLp/2024/01.mp4';
-      expect(looksLikeAdUrl(ad), isTrue,
-          reason: '实测这类地址能播但播的是广告，必须拦掉');
+      expect(looksLikeAdUrl(ad), isTrue, reason: '实测这类地址能播但播的是广告，必须拦掉');
     });
 
     test('正常 CDN 的 m3u8 不能误判为广告', () {
@@ -92,10 +98,238 @@ void main() {
     });
 
     test('已是纯地址时不应再解包', () {
-      const direct =
-          'https://cdn.example.com/v/index.m3u8';
+      const direct = 'https://cdn.example.com/v/index.m3u8';
       expect(decodeVideoSource(direct), direct);
       expect(hasNestedVideoSource(direct), isFalse);
     });
   });
+
+  group('iOS 播放页解析', () {
+    const moonPage = 'https://www.moonci.com/play/39-1-1.html';
+    const nextPage = 'https://next.xifanacg.com/anime/3322/play/48082';
+    const moon = KazumiRule(
+      api: '9',
+      name: 'moonci',
+      baseURL: 'https://www.moonci.com/',
+    );
+    const next = KazumiRule(
+      api: '8',
+      name: 'xfdmnext',
+      baseURL: 'https://next.xifanacg.com/',
+    );
+    const stream = ResolvedStream(
+      url: 'https://cdn.example.test/live/index.m3u8',
+    );
+    const capsule = '<script>var player_aaaa={"url":"$nextPage"};</script>';
+
+    setUp(ResolveGate.instance.resetForTest);
+    tearDown(ResolveGate.instance.resetForTest);
+
+    test('MoonCI 只取一次静态播放页，稀饭子页直接启动 WebView', () async {
+      final requests = <Uri>[];
+      final client = MockClient((request) async {
+        requests.add(request.url);
+        return http.Response(capsule, 200);
+      });
+      addTearDown(client.close);
+      final webview = _RecordedWebView((_) => stream);
+      final result = await PlayResolver(
+        webview: webview,
+        iosPlayback: true,
+        httpClient: client,
+      ).resolveEpisode(episodeUrl: moonPage, rule: moon);
+
+      expect(requests, [Uri.parse(moonPage)]);
+      expect(webview.calls.single.url, nextPage);
+      expect(webview.calls.single.referer, moonPage);
+      expect(result.url, stream.url);
+    });
+
+    test('静态直链用同一份 HTML 解析，直接交给播放器', () async {
+      var requests = 0;
+      final client = MockClient((_) async {
+        requests++;
+        return http.Response(
+          '<script>var player_aaaa={"url":"${stream.url}"};</script>',
+          200,
+        );
+      });
+      addTearDown(client.close);
+      final webview = _RecordedWebView(
+        (_) => throw StateError('unexpected WebView'),
+      );
+      final result = await PlayResolver(
+        webview: webview,
+        iosPlayback: true,
+        httpClient: client,
+      ).resolveEpisode(episodeUrl: moonPage, rule: moon);
+
+      expect(requests, 1);
+      expect(webview.calls, isEmpty);
+      expect(result.url, stream.url);
+    });
+
+    test('嵌入页失败后在同一个超时预算内回到原始播放页', () async {
+      final client = MockClient((_) async => http.Response(capsule, 200));
+      addTearDown(client.close);
+      final webview = _RecordedWebView((url) {
+        if (url == nextPage) {
+          throw const ResolveException('fixture navigation error');
+        }
+        return stream;
+      });
+      const budget = Duration(seconds: 12);
+      final result =
+          await PlayResolver(
+            webview: webview,
+            iosPlayback: true,
+            httpClient: client,
+          ).resolveEpisode(
+            episodeUrl: moonPage,
+            rule: moon,
+            webviewTimeout: budget,
+          );
+
+      expect(webview.calls.map((call) => call.url), [nextPage, moonPage]);
+      expect(
+        webview.calls.first.timeout,
+        lessThanOrEqualTo(const Duration(seconds: 8)),
+      );
+      expect(webview.calls.last.timeout, lessThanOrEqualTo(budget));
+      expect(result.url, stream.url);
+    });
+
+    test('稀饭播放页直接解析，后台任务遇到在用的原生 WebView 则让路', () async {
+      var requests = 0;
+      final client = MockClient((_) async {
+        requests++;
+        return http.Response('', 200);
+      });
+      addTearDown(client.close);
+      final webview = _RecordedWebView((_) => stream);
+      final resolver = PlayResolver(
+        webview: webview,
+        iosPlayback: true,
+        httpClient: client,
+      );
+
+      await ResolveGate.instance.acquire();
+      try {
+        final pending = await resolver.resolveEpisode(
+          episodeUrl: nextPage,
+          rule: next,
+          background: true,
+        );
+        expect(pending.isEmpty, isTrue);
+        expect(webview.calls, isEmpty);
+      } finally {
+        ResolveGate.instance.release();
+      }
+      final result = await resolver.resolveEpisode(
+        episodeUrl: nextPage,
+        rule: next,
+      );
+      expect(webview.calls.single.url, nextPage);
+      expect(requests, 0);
+      expect(result.url, stream.url);
+    });
+
+    test('静态请求被拒后直接回到原始播放页的 WebView', () async {
+      var requests = 0;
+      final client = MockClient((_) async {
+        requests++;
+        return http.Response('', 403);
+      });
+      addTearDown(client.close);
+      final webview = _RecordedWebView((_) => stream);
+      final result = await PlayResolver(
+        webview: webview,
+        iosPlayback: true,
+        httpClient: client,
+      ).resolveEpisode(episodeUrl: moonPage, rule: moon);
+
+      expect(requests, 1);
+      expect(webview.calls.single.url, moonPage);
+      expect(result.url, stream.url);
+    });
+  });
+
+  testWidgets('WKWebView 可将无后缀 MP4 连同当前页面请求头交给播放器', (tester) async {
+    const channel = MethodChannel('me.koyome.kchan/ios_resolver');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    const media = 'https://cdn.example.test/media?id=7';
+    const page = 'https://next.xifanacg.com/anime/3322/play/48082';
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call.method);
+      if (call.method == 'cancel') return null;
+      final arguments = call.arguments as Map;
+      final script = arguments['startScript'] as String;
+      expect(script, contains("install('any'"));
+      expect(script, contains("install('timeout'"));
+      expect(script, contains("result.headers.get('Content-Type')"));
+      return {
+        'url': media,
+        'type': 'video/mp4',
+        'referer': page,
+        'userAgent': 'iOS fixture',
+      };
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    final resolved = await IosWebViewResolver().resolve(page);
+    expect(resolved.url, media);
+    expect(resolved.type, 'video/mp4');
+    expect(resolved.headers, {'Referer': page, 'User-Agent': 'iOS fixture'});
+    expect(calls, ['resolve', 'cancel']);
+  });
+
+  testWidgets('WKWebView 临时导航失败只在剩余时间内重试一次', (tester) async {
+    const channel = MethodChannel('me.koyome.kchan/ios_resolver');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final budgets = <int>[];
+    final cancelled = <int>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'cancel') {
+        cancelled.add(call.arguments as int);
+        return null;
+      }
+      final args = call.arguments as Map;
+      budgets.add(args['timeoutMs'] as int);
+      throw PlatformException(code: 'navigation_failed');
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    await expectLater(
+      IosWebViewResolver().resolve(
+        'https://next.xifanacg.com/anime/3322/play/48082',
+        timeout: const Duration(seconds: 5),
+      ),
+      throwsA(isA<ResolveException>()),
+    );
+    expect(budgets, hasLength(2));
+    expect(budgets.last, lessThanOrEqualTo(budgets.first));
+    expect(cancelled.toSet(), hasLength(2));
+  });
+}
+
+class _RecordedWebView implements WebViewResolver {
+  _RecordedWebView(this.respond);
+
+  final ResolvedStream Function(String) respond;
+  final calls = <({String url, String referer, Duration timeout})>[];
+
+  @override
+  bool get available => true;
+
+  @override
+  Future<ResolvedStream> resolve(
+    String url, {
+    String referer = '',
+    bool legacy = false,
+    Duration timeout = const Duration(seconds: 25),
+  }) async {
+    calls.add((url: url, referer: referer, timeout: timeout));
+    return respond(url);
+  }
 }

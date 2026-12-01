@@ -332,6 +332,17 @@ String decodeVideoSource(String iframeUrl) {
 /// 判断某 URL 的 query 参数里是否藏有直链（decodeVideoSource 是否会有产出）
 bool hasNestedVideoSource(String url) => decodeVideoSource(url) != url;
 
+bool _isXfdmPlayPage(String url) {
+  final uri = Uri.tryParse(url);
+  return uri != null &&
+      uri.scheme == 'https' &&
+      uri.host == 'next.xifanacg.com' &&
+      uri.userInfo.isEmpty &&
+      uri.pathSegments.length == 4 &&
+      uri.pathSegments.first == 'anime' &&
+      uri.pathSegments[2] == 'play';
+}
+
 // ───────────────────────── 策略 1：纯 HTTP ─────────────────────────
 
 /// 纯 HTTP 解析：适合把直链写死在页面里的源。
@@ -346,7 +357,40 @@ bool hasNestedVideoSource(String url) => decodeVideoSource(url) != url;
 /// `url` 就是**明文 m3u8**。这类源（实测：9ciyuan / FQDM / MXdm / akun…）
 /// 完全不需要 WebView —— 直接正则抓 JSON 即可，最快最稳。
 class DirectHttpResolver {
-  final http.Client _c = http.Client();
+  DirectHttpResolver([http.Client? client]) : _c = client ?? http.Client();
+
+  final http.Client _c;
+
+  Future<String> _loadIosPlayerPage(
+    String url,
+    String referer, {
+    required Duration timeout,
+    String cookie = '',
+  }) async {
+    final abort = Completer<void>();
+    final sessionCookie =
+        cookie.isEmpty ? gateCookieFor?.call(url) ?? '' : cookie;
+    final request = http.AbortableRequest(
+      'GET',
+      Uri.parse(url),
+      abortTrigger: abort.future,
+    )..headers.addAll({
+        'User-Agent': _uaDesktop,
+        'Accept-Language': 'zh-CN,zh;q=0.9',
+        if (referer.isNotEmpty) 'Referer': referer,
+        if (sessionCookie.isNotEmpty) 'Cookie': sessionCookie,
+      });
+    try {
+      final response = await _c
+          .send(request)
+          .then(http.Response.fromStream)
+          .timeout(timeout);
+      if (response.statusCode != 200) return '';
+      return utf8.decode(response.bodyBytes, allowMalformed: true);
+    } finally {
+      abort.complete();
+    }
+  }
 
   /// 从 HTML 里抓 `player_aaaa` / `player_xxx` 之类的播放器配置 JSON。
   /// 返回其中的直链（可能为 null）。
@@ -451,9 +495,13 @@ class DirectHttpResolver {
   /// 抓取「二级播放页」并尝试扫出直链（只下钻一层，防死循环）。
   ///
   /// 返回 null 表示该页面也没有明文直链（典型：jx 云播 iframe，需 WebView）。
-  Future<ResolvedStream?> _scanNestedPlayer(String pageUrl, String referer) async {
+  Future<ResolvedStream?> _scanNestedPlayer(
+    String pageUrl,
+    String referer, {
+    Future<String>? pageHtml,
+  }) async {
     try {
-      final html = await gateAwareGet(pageUrl, (headers) async {
+      final html = await (pageHtml ?? gateAwareGet(pageUrl, (headers) async {
         final res = await _c
             .get(Uri.parse(pageUrl), headers: headers)
             .timeout(const Duration(seconds: 12));
@@ -462,7 +510,7 @@ class DirectHttpResolver {
         'User-Agent': _uaDesktop,
         'Accept-Language': 'zh-CN,zh;q=0.9',
         if (referer.isNotEmpty) 'Referer': referer,
-      });
+      }));
 
       // 二级页自己也可能带 player_aaaa 配置（如 lmm85：from=vxdev，url 为 token）
       final cfg = extractPlayerConfig(html);
@@ -560,15 +608,16 @@ class DirectHttpResolver {
     String referer, {
     String cookie = '',
     bool noWwwRetried = false,
+    Future<String>? pageHtml,
   }) async {
     try {
-      final html = await gateAwareGet(pageUrl, (headers) {
+      final html = await (pageHtml ?? gateAwareGet(pageUrl, (headers) {
         return _fetchWithUaFallback(pageUrl, headers);
       }, {
         'User-Agent': _uaDesktop,
         'Accept-Language': 'zh-CN,zh;q=0.9',
         if (referer.isNotEmpty) 'Referer': referer,
-      });
+      }));
 
       // ① 【最优先】苹果CMS 的 player_aaaa JSON —— 覆盖面最广、最可靠
       final cfg = extractPlayerConfig(html);
@@ -595,8 +644,10 @@ class DirectHttpResolver {
           // 旧逻辑把它当 video/mp4 直接交给播放器 → 必初始化失败。
           // 正确做法：抓一次这个二级页扫直链；扫不到就把它作为
           // jx 链入口（manualPageUrl），交给 WebView 或兜底页。
-          final nested = await _scanNestedPlayer(u, referer);
-          if (nested != null) return nested;
+          if (pageHtml == null) {
+            final nested = await _scanNestedPlayer(u, referer);
+            if (nested != null) return nested;
+          }
           return ResolvedStream(
             url: '',
             headers: _headersFor(u, referer),
@@ -657,7 +708,7 @@ class DirectHttpResolver {
       kLog('[Resolver] 纯HTTP解析失败: $e');
       // 【v2.1.18】有的源把 www 子域打挂了（实测 sorani 的 www 恒 502）：
       // 失败且主机带 www 时，去掉 www 重试一次。
-      if (!noWwwRetried) {
+      if (pageHtml == null && !noWwwRetried) {
         final u = Uri.tryParse(pageUrl);
         if (u != null && u.host.startsWith('www.')) {
           final alt = u.replace(host: u.host.substring(4)).toString();
@@ -670,16 +721,21 @@ class DirectHttpResolver {
   }
 
   /// 从播放页里找出 iframe 播放器地址（下一步交给 WebView）
-  Future<String?> findPlayerIframe(String pageUrl, String referer, {String cookie = ''}) async {
+  Future<String?> findPlayerIframe(
+    String pageUrl,
+    String referer, {
+    String cookie = '',
+    Future<String>? pageHtml,
+  }) async {
     try {
-      final html = await gateAwareGet(pageUrl, (headers) {
+      final html = await (pageHtml ?? gateAwareGet(pageUrl, (headers) {
         return _fetchWithUaFallback(pageUrl, headers);
       }, {
         'User-Agent': _uaDesktop,
         if (referer.isNotEmpty) 'Referer': referer,
         // 【v1.8.0】规则里带了站点 Cookie（人机验证通过后）就随播放页请求发送
         if (cookie.isNotEmpty) 'Cookie': cookie,
-      });
+      }));
 
       // ① 页面里真的写了 <iframe src=...>（部分源是静态的）
       //
@@ -954,26 +1010,28 @@ class PlayResolver {
     }
   }
 
-  final DirectHttpResolver _http = DirectHttpResolver();
+  final DirectHttpResolver _http;
   final WebViewResolver webview;
 
-  PlayResolver({required this.webview, this.isCancelled});
+  PlayResolver({
+    required this.webview,
+    this.isCancelled,
+    this.iosPlayback = false,
+    http.Client? httpClient,
+  }) : _http = DirectHttpResolver(httpClient);
 
   final bool Function()? isCancelled;
+  final bool iosPlayback;
   bool get _cancelled => isCancelled?.call() ?? false;
 
-  /// 【v2.1.12】多个候选页面并发跑 WebView，谁先给出真地址用谁。
-  ///
-  /// 说明：
-  ///  · 总等待 = **单个** `timeout`（不是 N 个超时相加）；
-  ///  · 广告地址不算命中（继续等其它候选）；
-  ///  · 全部失败/超时返回 null，由调用方回退到「手动播放页」。
+  /// 按顺序解析候选页。iOS 共用一个超时预算，保留尝试原始播放页的时间。
   Future<ResolvedStream?> _raceWebviewCandidates(
     List<String> candidates, {
     required String referer,
     required bool legacy,
     required Duration timeout,
     required void Function(String adUrl) onAd,
+    String? episodePage,
   }) async {
     if (candidates.isEmpty) return null;
 
@@ -983,15 +1041,24 @@ class PlayResolver {
     // 两个候选并发会互相抢导航，还可能各自触发一次播放 ——
     // 表现就是「解析不稳定」+「两路声音叠加」。
     // 速度交给原生嗅探（请求层拦截），不靠并发抢时间。
-    for (final target in candidates) {
+    final watch = iosPlayback ? (Stopwatch()..start()) : null;
+    for (final (index, target) in candidates.indexed) {
       if (_cancelled || !webview.available) break;
+      var budget = watch == null ? timeout : timeout - watch.elapsed;
+      if (budget <= Duration.zero) break;
+      if (iosPlayback && index < candidates.length - 1) {
+        // Leave time to try the original page if the embedded player needs it.
+        budget = budget * 2 ~/ 3;
+      }
       kLog('[Resolver] 解析候选: $target');
       try {
         final s = await webview.resolve(
           target,
-          referer: referer,
+          referer: iosPlayback && episodePage != null && target != episodePage
+              ? episodePage
+              : referer,
           legacy: legacy,
-          timeout: timeout,
+          timeout: budget,
         );
         if (!s.isEmpty) {
           if (looksLikeAdUrl(s.url)) {
@@ -1065,7 +1132,7 @@ class PlayResolver {
         held = false;
       }
     }
-    if (!held && !kIsWeb && Platform.isWindows) return null;
+    if (!held && (iosPlayback || (!kIsWeb && Platform.isWindows))) return null;
     ResolvedStream? hit;
     try {
       hit = await _raceWebviewCandidates(
@@ -1188,7 +1255,7 @@ class PlayResolver {
     // 还会把 WebView 的超时预算吃光。这类源直接进 WebView。
     final apiChapterSpa =
         rule.usesApiChapter && !rule.chapterApiConfig.request.isEmpty;
-    if (apiChapterSpa) {
+    if (apiChapterSpa || (iosPlayback && _isXfdmPlayPage(episodeUrl))) {
       kLog('[Resolver] 分集走 API 的 SPA 源：跳过纯 HTTP 探测');
 
       final hit = await _webviewOnly(rule, episodeUrl, referer,
@@ -1210,16 +1277,21 @@ class PlayResolver {
     // 谁先有用谁的结果：直链命中直接返回，否则用 iframe 进 WebView。
     ResolvedStream? httpHit;
     String? iframeFound;
+    final fastIos = iosPlayback && rule.useWebview && !legacy;
+    final pageHtml = fastIos
+        ? _http._loadIosPlayerPage(episodeUrl, referer,
+            timeout: const Duration(seconds: 5), cookie: rule.cookie)
+        : null;
     await Future.wait([
       _http
-          .tryResolve(episodeUrl, referer, cookie: rule.cookie)
+          .tryResolve(episodeUrl, referer, cookie: rule.cookie, pageHtml: pageHtml)
           .then((v) => httpHit = v)
           .catchError((e) {
         kLog('[Resolver] 纯HTTP异常: $e');
         return null;
       }),
       _http
-          .findPlayerIframe(episodeUrl, referer, cookie: rule.cookie)
+          .findPlayerIframe(episodeUrl, referer, cookie: rule.cookie, pageHtml: pageHtml)
           .then((v) => iframeFound = v)
           .catchError((_) => null),
     ]);
@@ -1245,11 +1317,22 @@ class PlayResolver {
 
     // ── ② 播放器 iframe（并行结果已在 iframeFound 里） ──
     String? iframeUrl = jxHint?.manualPageUrl ?? iframeFound;
-    if (iframeUrl != null && iframeUrl.isNotEmpty) {
+    if (iframeUrl != null && iframeUrl.isNotEmpty &&
+        !(iosPlayback && _isXfdmPlayPage(iframeUrl)) &&
+        !(fastIos && iframeUrl == episodeUrl)) {
       kLog('[Resolver] 播放器 iframe（并行命中）: $iframeUrl');
       // 【2026-11-15】先试「iframe 页里有明文 m3u8」这条路（jx 的 /m3u8/ 就是），
       // 命中直接起播，省掉整段 WebView 解析。
-      final direct = await _http.m3u8FromIframePage(iframeUrl, referer);
+      if (fastIos) {
+        final hit = await _http._scanNestedPlayer(
+          iframeUrl,
+          iframeUrl,
+          pageHtml: _http._loadIosPlayerPage(iframeUrl, episodeUrl,
+              timeout: const Duration(seconds: 2)),
+        );
+        if (hit != null && !looksLikeAdUrl(hit.url)) return hit;
+      }
+      final direct = fastIos ? null : await _http.m3u8FromIframePage(iframeUrl, referer);
       if (direct != null &&
           direct.toLowerCase().contains('.m3u8')) {
         if (looksLikeAdUrl(direct)) {
@@ -1385,12 +1468,13 @@ class PlayResolver {
         }
       }
       try {
-        if (held || kIsWeb || !Platform.isWindows) {
+        if (held || (!iosPlayback && (kIsWeb || !Platform.isWindows))) {
           hit = await _raceWebviewCandidates(
             candidates.where((c) => c.isNotEmpty && tried.add(c)).toList(),
             referer: referer,
             legacy: legacy,
             timeout: webviewTimeout,
+            episodePage: episodeUrl,
             onAd: (u) {
               kLog('[Resolver] WebView 命中是广告地址，弃用: $u');
               adHits.add(u);

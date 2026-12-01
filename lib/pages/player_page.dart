@@ -1205,7 +1205,8 @@ class _PlayerPageState extends State<PlayerPage> {
     if (webview is EdgeCdpResolver) _edgeResolver = webview;
     final resolver = PlayResolver(
       webview: webview,
-      isCancelled: _episodeAware ? () => !_isCurrent(gen) : null,
+      iosPlayback: _isIos,
+      isCancelled: _episodeAware || _isIos ? () => !_isCurrent(gen) : null,
     );
     _resolver = resolver;
 
@@ -2200,7 +2201,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 6)
       ..idleTimeout = const Duration(seconds: 5);
-    try {
+    Future<void> follow() async {
       for (var hop = 0; hop < 4; hop++) {
         final req = await client.getUrl(Uri.parse(current));
         req.followRedirects = false;
@@ -2218,7 +2219,15 @@ class _PlayerPageState extends State<PlayerPage> {
           current = _encodeUrl(Uri.parse(current).resolve(loc.trim()).toString());
           continue;
         }
-        return current;
+        return;
+      }
+    }
+    try {
+      if (_isIos) {
+        // Let the player continue from the last resolved URL if the probe stalls.
+        await follow().timeout(const Duration(seconds: 2));
+      } else {
+        await follow();
       }
     } catch (e) {
       kLog('[播放] 跟随跳转失败（沿用原地址）: $e');
@@ -3006,9 +3015,10 @@ class _PlayerPageState extends State<PlayerPage> {
     final generation = _switchGen;
     final sw = Stopwatch()..start();
     try {
-      final resolver = _episodeAware
+      final resolver = _episodeAware || _isIos
           ? PlayResolver(
               webview: const UnsupportedWebViewResolver('后台预解析'),
+              iosPlayback: _isIos,
               isCancelled: () => !_isCurrent(generation),
             )
           : _resolver;

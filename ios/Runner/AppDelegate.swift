@@ -433,7 +433,8 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
                decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
     let mediaType = response.response.mimeType?.lowercased() ?? ""
     let hls = mediaType.contains("mpegurl")
-    if let url = response.response.url, hls || mediaType == "video/mp4" {
+    if let http = response.response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+       let url = http.url, hls || mediaType == "video/mp4" {
       decisionHandler(.cancel)
       report(url, referer: webView.url, hls: hls)
     } else {
@@ -450,6 +451,13 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
   }
 
   func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+    let page = message.frameInfo.request.url ?? webView.url
+    if message.name == "KChanMedia", let media = message.body as? [String: String],
+       let type = media["type"], let url = networkURL(media["url"], relativeTo: page),
+       type.contains("mpegurl") || type == "video/mp4" {
+      report(url, referer: page, hls: type.contains("mpegurl"))
+      return
+    }
     guard let text = message.body as? String else { return }
     if message.name == "KChanScan", text.hasPrefix("UA:") {
       if message.frameInfo.isMainFrame, userAgent.isEmpty {
@@ -457,7 +465,6 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
       }
       return
     }
-    let page = message.frameInfo.request.url ?? webView.url
     for value in text.split(whereSeparator: \.isNewline) {
       guard let url = networkURL(value.trimmingCharacters(in: .whitespaces), relativeTo: page)
       else { continue }
@@ -477,10 +484,14 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
   @discardableResult private func report(_ url: URL, referer: URL?, hls: Bool) -> Bool {
     guard networkURL(url.absoluteString) != nil else { return false }
     let path = url.path.lowercased()
+    if !hls && (path.hasSuffix(".m4s") || url.lastPathComponent.lowercased() == "init.mp4") {
+      return false
+    }
     guard !["/ads/", "/advert/", "/banner/", "/sponsor/"].contains(where: { path.contains($0) })
     else { return false }
     finish(["url": url.absoluteString, "referer": referer?.absoluteString ?? "",
-            "hls": hls, "userAgent": userAgent])
+            "hls": hls, "type": hls ? "application/x-mpegURL" : "video/mp4",
+            "userAgent": userAgent])
     return true
   }
 }
