@@ -328,33 +328,40 @@ container.mp4
     },
   );
 
-  test(
-    'restarts with a full response when the CDN ignores later ranges',
-    () async {
-      final bytes = _movie(256 * 1024);
-      var ordinary = 0;
-      serve = (request) async {
-        final range = request.headers.value(HttpHeaders.rangeHeader);
-        if (range?.startsWith('bytes=0-') == true) {
-          request.response.statusCode = 206;
-          request.response.headers.set(
-            HttpHeaders.contentRangeHeader,
-            'bytes 0-65535/${bytes.length}',
-          );
-          await _send(request, bytes.sublist(0, 65536));
-        } else {
-          if (range == null) ordinary++;
-          await _send(request, bytes);
-        }
-      };
-      await OfflineMedia(
-        (_) {},
-      ).save(base.resolve('video.mp4'), const {}, storage, hls: false);
-      expect(ordinary, 1);
-      final file = File('${storage.path}/video.mp4');
-      expect(await sha256.bind(file.openRead()).first, sha256.convert(bytes));
-    },
-  );
+  for (final rangeStatus in [HttpStatus.ok, HttpStatus.forbidden]) {
+    test(
+      'restarts with a full response after HTTP $rangeStatus on later ranges',
+      () async {
+        final bytes = _movie(256 * 1024);
+        var ordinary = 0;
+        serve = (request) async {
+          final range = request.headers.value(HttpHeaders.rangeHeader);
+          if (range?.startsWith('bytes=0-') == true) {
+            request.response.statusCode = HttpStatus.partialContent;
+            request.response.headers.set(
+              HttpHeaders.contentRangeHeader,
+              'bytes 0-65535/${bytes.length}',
+            );
+            await _send(request, bytes.sublist(0, 65536));
+          } else if (range == null) {
+            ordinary++;
+            await _send(request, bytes);
+          } else if (rangeStatus == HttpStatus.ok) {
+            await _send(request, bytes);
+          } else {
+            request.response.statusCode = rangeStatus;
+            await request.response.close();
+          }
+        };
+        await OfflineMedia(
+          (_) {},
+        ).save(base.resolve('video.mp4'), const {}, storage, hls: false);
+        expect(ordinary, 1);
+        final file = File('${storage.path}/video.mp4');
+        expect(await sha256.bind(file.openRead()).first, sha256.convert(bytes));
+      },
+    );
+  }
 
   test(
     'refreshes a rejected media URL and restores its independently saved danmaku',

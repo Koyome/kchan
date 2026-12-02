@@ -728,7 +728,10 @@ class OfflineMedia {
                   refreshable: true,
                 );
           } on OfflineMediaException catch (error) {
-            if (const {400, 416, 501}.contains(error.statusCode)) {
+            final rejectedParallelRange =
+                workers > 1 && error.statusCode == HttpStatus.forbidden;
+            if (rejectedParallelRange ||
+                const {400, 416, 501}.contains(error.statusCode)) {
               throw const _RangeUnavailable();
             }
             rethrow;
@@ -820,6 +823,7 @@ class OfflineMedia {
         return;
       } on _RangeUnavailable {
         if (await part.exists()) await part.delete();
+        _movieProgress(0, null, force: true);
         pending = await _retry(() => _get(url, refreshable: true));
         if (pending.statusCode == 206) {
           try {
