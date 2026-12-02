@@ -24,10 +24,10 @@ void main() {
   late Uri base;
   late int loads;
 
-  Map<String, Object> result(String path) => {
+  Map<String, Object> result(String path, {String playerReferer = referer}) => {
     'url': base.resolve(path).toString(),
     'type': 'video/mp4',
-    'referer': referer,
+    'referer': playerReferer,
     'userAgent': 'Kchan WKWebView fixture',
   };
 
@@ -128,5 +128,31 @@ void main() {
       ),
     );
     expect(loads, 1);
+  });
+
+  test('keeps the selected episode and never probes an ad as media', () async {
+    const sitePlayer = 'https://www.7sefun.top/';
+    final requests = <String>[];
+    cdn.listen((request) async {
+      requests.add(request.uri.path);
+      expect(request.headers.value('referer'), sitePlayer);
+      request.response.headers.contentType = ContentType('video', 'mp4');
+      await request.response.close();
+    });
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'cancel') return null;
+      expect(call.arguments['url'], page);
+      expect(call.arguments['scanScript'], isEmpty);
+      expect(call.arguments['adUrlMarkers'], contains('adkwai'));
+      return result(
+        ++loads == 1 ? '/adVideoLp/sample' : '/episode',
+        playerReferer: sitePlayer,
+      );
+    });
+
+    final stream = await IosWebViewResolver().resolve(page, referer: referer);
+    expect(requests, ['/episode']);
+    expect(stream.url, base.resolve('/episode').toString());
+    expect(stream.headers['Referer'], sitePlayer);
   });
 }

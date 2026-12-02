@@ -168,7 +168,8 @@ import WebKit
       return
     }
     resolver?.finish(FlutterError(code: "cancelled", message: "解析已取消", details: nil))
-    let session = PlaybackWebView(id: id, script: script, scan: scan) { [weak self] value in
+    let session = PlaybackWebView(id: id, script: script, scan: scan,
+                                  adUrlMarkers: args["adUrlMarkers"] as? [String] ?? []) { [weak self] value in
       if self?.resolver?.id == id { self?.resolver = nil }
       result(value)
     }
@@ -410,10 +411,25 @@ private final class GlassButton: NSObject, FlutterPlatformView {
     button.translatesAutoresizingMaskIntoConstraints = false
     let feedback = UIImpactFeedbackGenerator(style: .light)
     button.addAction(UIAction { _ in feedback.prepare() }, for: .touchDown)
-    button.addAction(UIAction { _ in
-      feedback.impactOccurred()
-      channel.invokeMethod("press", arguments: nil)
-    }, for: .touchUpInside)
+    let menuItems = (values["menu"] as? [[String: Any]] ?? []).compactMap { item -> UIAction? in
+      guard let id = item["id"] as? Int, let title = item["title"] as? String else { return nil }
+      let image = (item["symbol"] as? String).flatMap { UIImage(systemName: $0) }
+      return UIAction(title: title, image: image,
+                      state: item["selected"] as? Bool == true ? .on : .off) { _ in
+        feedback.impactOccurred()
+        channel.invokeMethod("selectMenu", arguments: id)
+      }
+    }
+    if menuItems.isEmpty {
+      button.addAction(UIAction { _ in
+        feedback.impactOccurred()
+        channel.invokeMethod("press", arguments: nil)
+      }, for: .touchUpInside)
+    } else {
+      button.menu = UIMenu(children: menuItems)
+      button.showsMenuAsPrimaryAction = true
+      button.preferredMenuElementOrder = .fixed
+    }
     background.contentView.addSubview(button)
     NSLayoutConstraint.activate([
       background.leadingAnchor.constraint(equalTo: container.leadingAnchor),
@@ -432,20 +448,23 @@ private final class GlassButton: NSObject, FlutterPlatformView {
 
 private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
   private static let channels = ["KChanM3U8", "KChanMedia", "KChanScan"]
-  private static let sefunReferer = URL(string: "https://dp.no3acg.com/")
+  private static let sefunHosts = ["www.7sefun.top", "7sefun.top"]
   let id: Int
   private let scan: String
+  private let adUrlMarkers: [String]
   private let webView: WKWebView
   private var startsOnXfdm = false
   private var startsOnSefun = false
+  private var sefunNavigationOrigin: URL?
   private var userAgent = ""
   private var reply: FlutterResult?
   private var timer: Timer?
   private var deadline: DispatchWorkItem?
 
-  init(id: Int, script: String, scan: String, reply: @escaping FlutterResult) {
+  init(id: Int, script: String, scan: String, adUrlMarkers: [String], reply: @escaping FlutterResult) {
     self.id = id
     self.scan = scan
+    self.adUrlMarkers = adUrlMarkers
     self.reply = reply
     let configuration = WKWebViewConfiguration()
     configuration.allowsInlineMediaPlayback = true
@@ -470,15 +489,17 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
 
   func start(_ url: URL, referer: URL?, in parent: UIView, timeout: Int) {
     startsOnXfdm = Self.isXfdmEpisode(url)
-    startsOnSefun = ["www.7sefun.top", "7sefun.top"].contains(url.host ?? "") &&
+    startsOnSefun = Self.sefunHosts.contains(url.host?.lowercased() ?? "") &&
       url.path.range(of: #"^/vodplay/\d+-\d+-\d+\.html$"#, options: .regularExpression) != nil
     parent.insertSubview(webView, at: 0)
     var request = URLRequest(url: url)
     if startsOnSefun { request.cachePolicy = .reloadIgnoringLocalCacheData }
     if let referer { request.setValue(referer.absoluteString, forHTTPHeaderField: "Referer") }
     webView.load(request)
-    timer = Timer.scheduledTimer(withTimeInterval: 1.25, repeats: true) { [weak self] _ in
-      self?.probe()
+    if !scan.isEmpty {
+      timer = Timer.scheduledTimer(withTimeInterval: 1.25, repeats: true) { [weak self] _ in
+        self?.probe()
+      }
     }
     let deadline = DispatchWorkItem { [weak self] in
       self?.finish(FlutterError(code: "timeout", message: "WKWebView 解析超时", details: nil))
@@ -501,7 +522,9 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
     reply(value)
   }
 
-  private func probe() { webView.evaluateJavaScript(scan, completionHandler: nil) }
+  private func probe() {
+    if !scan.isEmpty { webView.evaluateJavaScript(scan, completionHandler: nil) }
+  }
 
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { probe() }
 
@@ -528,6 +551,15 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
       url.path.range(of: #"^/anime/\d+/play/\d+/?$"#, options: .regularExpression) != nil
   }
 
+  private static func sefunPlayerOrigin(_ page: URL?) -> URL? {
+    guard let page, page.scheme == "https", page.port == nil || page.port == 443,
+          let host = page.host?.lowercased() else { return nil }
+    guard host == "dp.no3acg.com" ||
+          (sefunHosts.contains(host) && page.path.hasPrefix("/addons/dp/player/"))
+    else { return nil }
+    return URL(string: "https://\(host)/")
+  }
+
   private func sourceThrottled(_ retryAfter: Int?) {
     let details = retryAfter.map { ["retryAfter": $0] }
     finish(FlutterError(code: "source_throttled", message: "稀饭播放源站正在限流",
@@ -547,10 +579,13 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
                decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
     let mediaType = response.response.mimeType?.lowercased() ?? ""
     let hls = mediaType.contains("mpegurl")
+    let playerOrigin = startsOnSefun ? Self.sefunPlayerOrigin(response.response.url) : nil
+    if let playerOrigin { sefunNavigationOrigin = playerOrigin }
     if let http = response.response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-       let url = http.url, hls || mediaType == "video/mp4" {
+       !startsOnSefun || sefunNavigationOrigin != nil,
+       let url = http.url, hls || mediaType == "video/mp4", acceptsMedia(url, hls: hls) {
       decisionHandler(.cancel)
-      report(url, referer: startsOnSefun ? Self.sefunReferer : webView.url, hls: hls)
+      report(url, referer: startsOnSefun ? sefunNavigationOrigin : webView.url, hls: hls)
     } else if response.isForMainFrame, let http = response.response as? HTTPURLResponse,
               let url = http.url, Self.isXfdmEpisode(url), http.statusCode >= 400 {
       decisionHandler(.cancel)
@@ -569,7 +604,7 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
                           details: nil))
     } else if startsOnSefun, let http = response.response as? HTTPURLResponse,
               http.statusCode >= 400,
-              (response.isForMainFrame || http.url?.host == Self.sefunReferer?.host) {
+              (response.isForMainFrame || playerOrigin != nil) {
       decisionHandler(.cancel)
       finish(FlutterError(code: http.statusCode >= 500 ? "navigation_failed" : "source_http_error",
                           message: "七色番播放页返回 HTTP \(http.statusCode)", details: nil))
@@ -592,19 +627,23 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
   }
 
   func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-    let page = message.frameInfo.request.url ?? webView.url
-    let sefunFrame = message.frameInfo.securityOrigin.host == Self.sefunReferer?.host
+    let frame = message.frameInfo
+    let frameURL = frame.request.url
+    let page = frameURL ?? webView.url
+    let origin = frame.securityOrigin
+    let sefunReferer = startsOnSefun && origin.host.lowercased() == frameURL?.host?.lowercased()
+      ? Self.sefunPlayerOrigin(frameURL) : nil
     if message.name == "KChanMedia", let media = message.body as? [String: Any] {
       let xfdm = media["xfdmPlayback"] as? Bool == true || media["xfdmStatus"] != nil
       var referer = page
       if startsOnSefun {
-        guard sefunFrame else { return }
+        guard let sefunReferer else { return }
         if media["sefun"] as? Bool == true && media["unavailable"] as? Bool == true {
           finish(FlutterError(code: "sefun_player_error", message: "七色番播放器暂未提供这一集的媒体地址",
                               details: nil))
           return
         }
-        referer = Self.sefunReferer
+        referer = sefunReferer
       }
       if xfdm {
         guard message.frameInfo.securityOrigin.host.lowercased() == "next.xifanacg.com",
@@ -631,7 +670,7 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
       }
       return
     }
-    if startsOnSefun && (!sefunFrame || message.name != "KChanM3U8") { return }
+    if startsOnSefun && (sefunReferer == nil || message.name != "KChanM3U8") { return }
     for value in text.split(whereSeparator: \.isNewline) {
       guard let url = networkURL(value.trimmingCharacters(in: .whitespaces), relativeTo: page)
       else { continue }
@@ -641,22 +680,26 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
       for candidate in candidates {
         let path = candidate.path.lowercased()
         if message.name == "KChanM3U8" || path.hasSuffix(".m3u8") || path.hasSuffix(".mp4") {
-          if report(candidate, referer: startsOnSefun ? Self.sefunReferer : page,
+          if report(candidate, referer: sefunReferer ?? page,
                     hls: message.name == "KChanM3U8" || path.hasSuffix(".m3u8")) { return }
         }
       }
     }
   }
 
-  @discardableResult private func report(_ url: URL, referer: URL?, hls: Bool,
-                                         expiresAtMs: Int? = nil) -> Bool {
+  private func acceptsMedia(_ url: URL, hls: Bool) -> Bool {
     guard networkURL(url.absoluteString) != nil else { return false }
     let path = url.path.lowercased()
-    if !hls && (path.hasSuffix(".m4s") || url.lastPathComponent.lowercased() == "init.mp4") {
-      return false
-    }
-    guard !["/ads/", "/advert/", "/banner/", "/sponsor/"].contains(where: { path.contains($0) })
+    guard hls || (!path.hasSuffix(".m4s") && url.lastPathComponent.lowercased() != "init.mp4")
     else { return false }
+    let address = url.absoluteString.lowercased()
+    return !adUrlMarkers.contains(where: address.contains) &&
+      !["/banner/", "/sponsor/"].contains(where: path.contains)
+  }
+
+  @discardableResult private func report(_ url: URL, referer: URL?, hls: Bool,
+                                         expiresAtMs: Int? = nil) -> Bool {
+    guard acceptsMedia(url, hls: hls) else { return false }
     var result: [String: Any] = [
       "url": url.absoluteString, "referer": referer?.absoluteString ?? "",
       "hls": hls, "type": hls ? "application/x-mpegURL" : "video/mp4",

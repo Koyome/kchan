@@ -279,17 +279,12 @@ bool _isNoise(String u) {
 ///   正片地址还没嗅探到，先来的 `v1.adkwai.com/.../adVideoLp/....mp4`
 ///   被当成命中直接返回并起播 → **用户看到的是广告**。
 /// 现在两条路径共用同一个判定。
-bool looksLikeAdUrl(String u) {
-  final l = u.toLowerCase();
-  return l.contains('adkwai') ||
-      l.contains('advideo') ||
-      l.contains('ad-video') ||
-      l.contains('/ad/') ||
-      l.contains('ggad') ||
-      l.contains('advert') ||
-      l.contains('admaster') ||
-      l.contains('/ads/');
-}
+const playbackAdUrlMarkers = [
+  'adkwai', 'advideo', 'ad-video', '/ad/', 'ggad', 'advert', 'admaster', '/ads/',
+];
+
+bool looksLikeAdUrl(String url) =>
+    playbackAdUrlMarkers.any(url.toLowerCase().contains);
 
 void _traceRejectedMedia(String via, String page, String media) {
   if (!PlaybackProbe.tracingAds) return;

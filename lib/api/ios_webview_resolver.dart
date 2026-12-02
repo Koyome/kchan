@@ -13,6 +13,7 @@ import 'android_webview_resolver.dart'
         legacyIframeScript,
         muteMediaScript,
         playerVarsScript;
+import 'diag_log.dart';
 import 'play_resolver.dart';
 import 'sefun_playback.dart';
 import 'xfdm_web_playback.dart';
@@ -21,6 +22,7 @@ import 'xfdm_web_playback.dart';
 /// also prevents PlayResolver from loading further candidates after a switch.
 class IosWebViewResolver implements WebViewResolver {
   static const _channel = MethodChannel('me.koyome.kchan/ios_resolver');
+  static const _sefunProbeWindow = Duration(seconds: 4);
   static int _nextRequest = 0;
   int? _request;
   HttpClient? _mediaProbe;
@@ -43,18 +45,24 @@ class IosWebViewResolver implements WebViewResolver {
     final sefun = isSefunEpisode(url);
     final watch = Stopwatch()..start();
     Future<ResolvedStream> attempt(Duration budget) async {
-      final stream = await _resolveOnce(url, referer, legacy, budget);
+      final loadBudget = sefun && budget > _sefunProbeWindow * 2
+          ? budget - _sefunProbeWindow
+          : budget;
+      final stream = await _resolveOnce(url, referer, legacy, loadBudget);
       if (!sefun) return stream;
       return _checkSefunMedia(stream, timeout - watch.elapsed);
     }
 
     try {
       try {
-        final initialBudget = sefun && timeout >= const Duration(seconds: 20)
-            ? timeout - const Duration(seconds: 7)
-            : timeout;
-        return await attempt(initialBudget);
+        return await attempt(timeout);
       } on PlatformException catch (error) {
+        if (sefun) {
+          kLog(
+            '[7sefun] 首次解析未命中 ${error.code} '
+            '(${watch.elapsedMilliseconds}ms)',
+          );
+        }
         final remaining = timeout - watch.elapsed;
         final retryable =
             const {
@@ -64,7 +72,6 @@ class IosWebViewResolver implements WebViewResolver {
             }.contains(error.code) ||
             (sefun &&
                 const {
-                  'timeout',
                   'sefun_player_error',
                   'sefun_media_error',
                 }.contains(error.code));
@@ -93,8 +100,9 @@ class IosWebViewResolver implements WebViewResolver {
     if (_closed || remaining <= Duration.zero) {
       throw const ResolveException('七色番解析已结束');
     }
-    const maxWait = Duration(seconds: 4);
-    final budget = remaining < maxWait ? remaining : maxWait;
+    final budget = remaining < _sefunProbeWindow
+        ? remaining
+        : _sefunProbeWindow;
     final client = HttpClient()..connectionTimeout = budget;
     _mediaProbe = client;
     try {
@@ -116,6 +124,12 @@ class IosWebViewResolver implements WebViewResolver {
     ResolvedStream stream,
   ) async {
     final original = Uri.parse(stream.url);
+    if (looksLikeAdUrl(stream.url)) {
+      throw PlatformException(
+        code: 'sefun_media_error',
+        message: '七色番暂未返回正片地址',
+      );
+    }
     final request = await client.getUrl(original);
     stream.headers.forEach((name, value) => request.headers.set(name, value));
     request.headers.set(HttpHeaders.rangeHeader, 'bytes=0-63');
@@ -130,6 +144,16 @@ class IosWebViewResolver implements WebViewResolver {
       );
     }
 
+    final selected = response.redirects.fold(
+      original,
+      (uri, redirect) => uri.resolveUri(redirect.location),
+    );
+    if (looksLikeAdUrl(selected.toString())) {
+      throw PlatformException(
+        code: 'sefun_media_error',
+        message: '七色番暂未返回正片地址',
+      );
+    }
     final mime = response.headers.contentType?.mimeType.toLowerCase() ?? '';
     var hls = mime.contains('mpegurl');
     var mp4 = mime == 'video/mp4';
@@ -149,15 +173,12 @@ class IosWebViewResolver implements WebViewResolver {
         message: '七色番未返回可播放的媒体',
       );
     }
-    final selected = response.redirects.fold(
-      original,
-      (uri, redirect) => uri.resolveUri(redirect.location),
-    );
     return ResolvedStream(
       url: selected.toString(),
       type: hls ? 'application/x-mpegURL' : 'video/mp4',
       headers: stream.headers,
       via: stream.via,
+      expiresAtMs: stream.expiresAtMs,
     );
   }
 
@@ -168,6 +189,7 @@ class IosWebViewResolver implements WebViewResolver {
     Duration timeout,
   ) async {
     if (_closed) throw const ResolveException('WKWebView 解析已取消');
+    final sefun = isSefunEpisode(url);
     final request = ++_nextRequest;
     _request = request;
     try {
@@ -177,8 +199,9 @@ class IosWebViewResolver implements WebViewResolver {
             'url': url,
             'referer': referer,
             'timeoutMs': timeout.inMilliseconds,
+            'adUrlMarkers': playbackAdUrlMarkers,
             'startScript': [
-              if (isSefunEpisode(url)) sefunMediaScript,
+              if (sefun) sefunMediaScript,
               xfdmWebPlaybackScript,
               _mediaResponses,
               _muteBeforePlay,
@@ -187,7 +210,9 @@ class IosWebViewResolver implements WebViewResolver {
               iframeHookScript,
               muteMediaScript,
             ].join('\n'),
-            'scanScript': _scanScript,
+            // The generic scan clicks episode links on 7sefun, replacing the
+            // requested episode before its embedded player can finish loading.
+            'scanScript': sefun ? '' : _scanScript,
           })
           .timeout(timeout + const Duration(seconds: 2));
       final media = result?['url'];

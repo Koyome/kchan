@@ -134,6 +134,23 @@ class PlayerAlternative {
     this.lineIndex = 0,
     this.lines = const [],
   });
+
+  List<PlayerLine> get availableLines {
+    if (lines.any((line) => line.episodes.isNotEmpty)) return lines;
+    return [
+      PlayerLine(
+        name: '播放线路1',
+        offlineLabel: '默认线路',
+        episodes: [
+          PlayerEpisodeOption(
+            sort: episodeSort.round(),
+            title: episodeTitle,
+            pageUrl: pageUrl,
+          ),
+        ],
+      ),
+    ];
+  }
 }
 
 /// 选集项（当前源的分集）
@@ -225,11 +242,14 @@ class _PlayerPageState extends State<PlayerPage> {
   List<PlayerLine> get _lines => _switchedLines ?? widget.lines;
 
   List<PlayerAlternative> get _alternatives {
-    if (!_episodeAware) return widget.alternatives;
+    if (!_episodeAware && !_isIos) return widget.alternatives;
     final matches = widget.alternativesForEpisode?.call(_epSort) ??
         widget.alternatives.where((item) => item.episodeSort == _epSort);
     return matches.where((item) => item.sourceName != _rule?.name).toList();
   }
+
+  bool get _canChooseEpisodes =>
+      _currentEpisodes.isNotEmpty || _lines.isNotEmpty || _alternatives.isNotEmpty;
 
   /// 兜底：需要在 WebView 里播放的页面
   String? _manualUrl;
@@ -1579,8 +1599,9 @@ class _PlayerPageState extends State<PlayerPage> {
         _epId = targetEpisodeId ?? (_epSort == epSort ? _epId : 0);
       }
       if (alternative != null) {
-        _switchedLines = alternative.lines;
-        _lineIndex = alternative.lineIndex;
+        final lines = alternative.availableLines;
+        _switchedLines = lines;
+        _lineIndex = alternative.lineIndex.clamp(0, lines.length - 1);
       }
       _epSort = epSort;
       _webviewFullscreen = false;
@@ -4037,6 +4058,16 @@ class _PlayerPageState extends State<PlayerPage> {
           Positioned(right: 10, bottom: 10, child: _miniWebView()),
         if (_showUi && !_locked && _stage == _Stage.playing) _topBar(),
         if (_showUi && !_locked && _stage == _Stage.playing) _bottomBar(),
+        if (_isIos && !_locked && _stage == _Stage.resolving && _canChooseEpisodes)
+          Positioned(
+            right: 12,
+            bottom: 12,
+            child: FilledButton.tonalIcon(
+              onPressed: _showEpisodeSheet,
+              icon: const Icon(Icons.view_list_rounded),
+              label: const Text('选集 / 切换线路'),
+            ),
+          ),
         if (_locked) _lockBadge(),
         if (_volumeDragging) _volumeHint(),
         if (_brightnessDragging || _brightnessHud) _brightnessHint(),
@@ -4682,13 +4713,14 @@ class _PlayerPageState extends State<PlayerPage> {
                             color: Colors.white60, fontSize: 12, height: 1.7)),
                     const SizedBox(height: 20),
                     // 主操作：换一条线路（最可能解决问题）
-                    if (_alternatives.isNotEmpty)
+                    if ((_isIos && _canChooseEpisodes) || _alternatives.isNotEmpty)
                       SizedBox(
                         width: double.infinity,
                         child: FilledButton.icon(
-                          onPressed: _showAlternatives,
+                          onPressed: _isIos ? _showEpisodeSheet : _showAlternatives,
                           icon: const Icon(Icons.swap_horiz, size: 18),
-                          label: Text('换线路（还有 ${_alternatives.length} 条）',
+                          label: Text(_isIos ? '选集 / 切换线路'
+                              : '换线路（还有 ${_alternatives.length} 条）',
                               style: const TextStyle(fontSize: 13.5)),
                           style: FilledButton.styleFrom(
                             backgroundColor: K.accent,
@@ -5082,7 +5114,8 @@ class _PlayerPageState extends State<PlayerPage> {
 
   void _showEpisodeSheet() {
     final eps = _currentEpisodes;
-    if (eps.isEmpty && _lines.isEmpty) {
+    final sources = _alternatives;
+    if (eps.isEmpty && _lines.isEmpty && sources.isEmpty) {
       _showHint('没有可切换的剧集');
       return;
     }
@@ -5090,7 +5123,6 @@ class _PlayerPageState extends State<PlayerPage> {
     final lines = _lines;
     final selectedLine = _lineIndex;
     final currentSort = _epSort;
-    final sources = _alternatives;
     final allowDownload = _canDownloadEpisodes;
     showModalBottomSheet(
       context: context,
@@ -5113,7 +5145,7 @@ class _PlayerPageState extends State<PlayerPage> {
           currentSort: currentSort,
           onDownload: !allowDownload ? null : (context, index, alternative, episodes) {
             _showLineDownloads(context, alternative?.rule ?? sourceRule,
-                alternative?.lines ?? lines, index, episodes);
+                alternative?.availableLines ?? lines, index, episodes);
           },
           onPickEpisode: (ep, index, alternative) {
             Navigator.pop(ctx);
@@ -5124,7 +5156,7 @@ class _PlayerPageState extends State<PlayerPage> {
                 alternative: PlayerAlternative(
                   rule: pickedRule,
                   sourceName: pickedRule.name,
-                  lines: alternative?.lines ?? lines,
+                  lines: alternative?.availableLines ?? lines,
                   lineIndex: index,
                   pageUrl: ep.pageUrl,
                   episodeTitle: ep.title,
@@ -5316,11 +5348,11 @@ class _PlayerPageState extends State<PlayerPage> {
                         icon: const Icon(Icons.skip_next, color: Colors.white, size: 22),
                         tooltip: '下一集 (N)',
                       ),
-                    if (_currentEpisodes.isNotEmpty || _lines.isNotEmpty)
+                    if (_canChooseEpisodes)
                       IconButton(
                         onPressed: _showEpisodeSheet,
                         icon: _playerIcon('playlist', Icons.view_list, 22),
-                        tooltip: _lines.length > 1 ? '选集 / 切线路' : '选集',
+                        tooltip: '选集 / 切换线路',
                       ),
                     PopupMenuButton<double>(
                       initialValue: v.speed,
@@ -5506,17 +5538,18 @@ class _EpisodePanelState extends State<_EpisodePanel> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
-    final lines = _source?.lines ?? widget.lines;
+    final lines = _source?.availableLines ?? widget.lines;
     final sourceName = _source?.sourceName ?? widget.sourceName;
     final cur = (_line ?? widget.lineIndex).clamp(0, lines.isEmpty ? 0 : lines.length - 1);
-    final eps = lines.isNotEmpty
-        ? lines[cur].episodes
-        : _source == null ? widget.episodes : [
-            PlayerEpisodeOption(sort: _source!.episodeSort.round(),
-              title: _source!.episodeTitle, pageUrl: _source!.pageUrl),
-          ];
+    final eps = lines.isNotEmpty ? lines[cur].episodes : widget.episodes;
     final titles = widget.titles(eps);
     final hasTitles = eps.any((episode) => episode.caption(titles).isNotEmpty);
+    final sources = <(String, PlayerAlternative?)>[
+      if (widget.sourceName.isNotEmpty) (widget.sourceName, null),
+      for (final alternative in widget.alternatives)
+        if (alternative.sourceName != widget.sourceName)
+          (alternative.sourceName, alternative),
+    ];
 
     return Column(
         mainAxisSize: MainAxisSize.min,
@@ -5565,7 +5598,7 @@ class _EpisodePanelState extends State<_EpisodePanel> {
           ),
 
           // ══════ 播放源（跨源切换） ══════
-          if (widget.alternatives.length > 1) ...[
+          if (sources.length > 1) ...[
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 0, 20, 4),
               child: Text('播放源',
@@ -5579,19 +5612,19 @@ class _EpisodePanelState extends State<_EpisodePanel> {
               child: ListView.separated(
                 scrollDirection: Axis.horizontal,
                 padding: const EdgeInsets.symmetric(horizontal: 16),
-                itemCount: widget.alternatives.length,
+                itemCount: sources.length,
                 separatorBuilder: (_, __) => const SizedBox(width: 8),
                 itemBuilder: (_, i) {
-                  final a = widget.alternatives[i];
-                  final on = a.sourceName == sourceName;
+                  final (name, alternative) = sources[i];
+                  final on = name == sourceName;
                   return GestureDetector(
                     onTap: () {
                       if (on) return;
-                      if (widget.onDownload == null) {
-                        widget.onPickAlternative(a);
+                      if (widget.onDownload == null && alternative != null) {
+                        widget.onPickAlternative(alternative);
                       } else {
                         setState(() {
-                          _source = a.sourceName == widget.sourceName ? null : a;
+                          _source = alternative;
                           _line = _source?.lineIndex ?? widget.lineIndex;
                         });
                       }
@@ -5608,7 +5641,7 @@ class _EpisodePanelState extends State<_EpisodePanel> {
                             color: on ? K.accent : cs.outlineVariant, width: .9),
                       ),
                       child: Text(
-                        a.sourceName,
+                        name,
                         style: TextStyle(
                           fontSize: 12,
                           fontWeight: on ? FontWeight.w700 : FontWeight.w500,

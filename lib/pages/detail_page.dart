@@ -61,7 +61,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
   bool _ratingRefreshing = false;
   bool get _refreshExactRating =>
       (useMobilePresentation && !useIosPresentation) || useWindowsPresentation;
-  bool get _episodeAwareSources => _refreshExactRating;
+  bool get _episodeAwareSources => _refreshExactRating || useIosPresentation;
 
   String? _error;
 
@@ -2042,7 +2042,11 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
         startLineIndex: lineIndex,
         alternatives: alts,
         alternativesForEpisode: _episodeAwareSources
-            ? (sort) => alternativesFor([agg, ...others], sort)
+            ? (sort) => alternativesFor(
+                [agg, ...others],
+                sort,
+                absolute: sort == initialSort ? ep?.ep : null,
+              )
             : null,
         lines: _playerLinesOf(agg),
         // 【v2.1.12】把源的分集也带过去：播放页竖屏选集条要用

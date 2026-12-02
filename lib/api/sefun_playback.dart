@@ -10,14 +10,21 @@ bool isSefunEpisode(String value) {
 // Read the media selected by the site's embedded player.
 const sefunMediaScript = r'''
 (() => {
-  if (location.origin !== 'https://dp.no3acg.com' || window.__kchanSefun) return;
+  const sitePlayer = ['https://www.7sefun.top', 'https://7sefun.top'].includes(location.origin) &&
+      location.pathname.startsWith('/addons/dp/player/');
+  if ((!sitePlayer && location.origin !== 'https://dp.no3acg.com') || window.__kchanSefun) return;
   window.__kchanSefun = true;
+  const sourceOf = (video) => video.currentSrc || video.getAttribute('src') ||
+      video.querySelector('source[src]')?.src;
   const report = (video) => {
-    if (!(video instanceof HTMLVideoElement) || !video.currentSrc) return;
-    const url = new URL(video.currentSrc, location.href);
+    if (!(video instanceof HTMLVideoElement)) return;
+    const source = sourceOf(video);
+    if (!source) return;
+    let url;
+    try { url = new URL(source, location.href); } catch (_) { return; }
     if (!/^https?:$/.test(url.protocol) || url.username || url.password) return;
     const type = Array.from(video.querySelectorAll('source')).find(
-      (source) => source.src === video.currentSrc)?.type || video.getAttribute('type') || '';
+      (source) => source.src === url.href)?.type || video.getAttribute('type') || '';
     const hls = /\.m3u8$/i.test(url.pathname) || /mpegurl/i.test(type);
     const media = {sefun: true, url: url.href, page: location.origin + '/',
       type: hls ? 'application/x-mpegURL' : 'video/mp4'};
@@ -37,8 +44,7 @@ const sefunMediaScript = r'''
   const timer = setInterval(() => {
     const videos = Array.from(document.querySelectorAll('video'));
     for (const video of videos) {
-      const source = video.currentSrc || video.getAttribute('src') ||
-          video.querySelector('source[src]')?.src;
+      const source = sourceOf(video);
       if (!source || started.get(video) === source) continue;
       started.set(video, source);
       video.defaultMuted = video.muted = video.playsInline = true;

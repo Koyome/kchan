@@ -5,6 +5,13 @@ import '../theme.dart';
 
 final iosGlassRoutes = IosGlassRouteObserver();
 
+typedef IosGlassMenuItem = ({
+  int id,
+  String title,
+  String symbol,
+  bool selected,
+});
+
 class IosGlassRouteObserver extends NavigatorObserver {
   final visible = ValueNotifier<Route<dynamic>?>(null);
   Route<dynamic>? _top;
@@ -49,6 +56,8 @@ class IosGlassIconButton extends StatefulWidget {
     required this.icon,
     required this.onPressed,
     this.caption,
+    this.menuItems = const [],
+    this.onMenuSelected,
   });
 
   final String symbol;
@@ -56,6 +65,8 @@ class IosGlassIconButton extends StatefulWidget {
   final Widget icon;
   final VoidCallback onPressed;
   final String? caption;
+  final List<IosGlassMenuItem> menuItems;
+  final ValueChanged<int>? onMenuSelected;
 
   @override
   State<IosGlassIconButton> createState() => _IosGlassIconButtonState();
@@ -121,12 +132,28 @@ class _IosGlassIconButtonState extends State<IosGlassIconButton> {
             child: ClipRRect(
               borderRadius: BorderRadius.circular(24),
               child: UiKitView(
-                key: ValueKey((widget.symbol, widget.tooltip, caption, dark)),
+                key: ValueKey((
+                  widget.symbol,
+                  widget.tooltip,
+                  caption,
+                  dark,
+                  Object.hashAll(widget.menuItems),
+                )),
                 viewType: _view,
                 creationParams: {
                   'symbol': widget.symbol,
                   'label': widget.tooltip,
                   if (caption != null) 'caption': caption,
+                  if (widget.menuItems.isNotEmpty)
+                    'menu': [
+                      for (final item in widget.menuItems)
+                        {
+                          'id': item.id,
+                          'title': item.title,
+                          'symbol': item.symbol,
+                          'selected': item.selected,
+                        },
+                    ],
                   'dark': dark,
                 },
                 creationParamsCodec: const StandardMessageCodec(),
@@ -135,10 +162,18 @@ class _IosGlassIconButtonState extends State<IosGlassIconButton> {
                   _channel?.setMethodCallHandler(null);
                   _channel = MethodChannel('$_view/$id')
                     ..setMethodCallHandler((call) async {
-                      if (mounted &&
-                          call.method == 'press' &&
-                          identical(iosGlassRoutes.visible.value, route)) {
+                      if (!mounted ||
+                          !identical(iosGlassRoutes.visible.value, route)) {
+                        return;
+                      }
+                      if (call.method == 'press') {
                         widget.onPressed();
+                      } else if (call.method == 'selectMenu' &&
+                          call.arguments is int) {
+                        final id = call.arguments as int;
+                        if (widget.menuItems.any((item) => item.id == id)) {
+                          widget.onMenuSelected?.call(id);
+                        }
                       }
                     });
                 },

@@ -781,6 +781,14 @@ class FavStatusBar extends StatelessWidget {
   });
 
   static const _order = [FavStatus.doing, FavStatus.wish, FavStatus.collect, FavStatus.onHold, FavStatus.dropped];
+  static const _symbols = {
+    FavStatus.doing: 'play.circle',
+    FavStatus.wish: 'clock',
+    FavStatus.collect: 'checkmark.circle',
+    FavStatus.onHold: 'pause.circle',
+    FavStatus.dropped: 'xmark.circle',
+    FavStatus.none: 'bookmark.slash',
+  };
 
   static List<PopupMenuEntry<FavStatus>> _options(FavStatus current) => [
     for (final status in _order)
@@ -819,6 +827,16 @@ class FavStatusBar extends StatelessWidget {
               caption: cur.label,
               icon: const Icon(Icons.bookmark_border_rounded),
               onPressed: () => _showMenu(context, cur),
+              menuItems: [
+                for (final status in [..._order, if (cur != FavStatus.none) FavStatus.none])
+                  (
+                    id: status.code,
+                    title: status == FavStatus.none ? '取消追番' : status.label,
+                    symbol: _symbols[status]!,
+                    selected: status == cur,
+                  ),
+              ],
+              onMenuSelected: (id) => Store.favorites.setStatus(subject, FavStatus.fromCode(id)),
             );
           }
           return PopupMenuButton<FavStatus>(
