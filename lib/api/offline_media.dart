@@ -204,7 +204,7 @@ class OfflineMedia {
       await response.listen(null).cancel();
       throw OfflineMediaException(
         '媒体服务器返回 HTTP ${response.statusCode}',
-        retryable: response.statusCode == 429 || response.statusCode >= 500,
+        retryable: response.statusCode >= 500,
         statusCode: response.statusCode,
         refreshSource:
             refreshable &&
@@ -728,7 +728,7 @@ class OfflineMedia {
                   refreshable: true,
                 );
           } on OfflineMediaException catch (error) {
-            if (const {400, 416, 429, 501}.contains(error.statusCode)) {
+            if (const {400, 416, 501}.contains(error.statusCode)) {
               throw const _RangeUnavailable();
             }
             rethrow;

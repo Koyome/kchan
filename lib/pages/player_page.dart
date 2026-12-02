@@ -37,6 +37,7 @@ import '../api/resolver_platform.dart';
 import '../api/video_sources.dart' show PlayInfo;
 import '../api/window_ctl.dart' as windowCtl;
 import '../api/ios_webview_resolver.dart';
+import '../api/xfdm_web_playback.dart';
 import '../models.dart';
 import '../store/local_store.dart';
 import '../theme.dart';
@@ -464,7 +465,8 @@ class _PlayerPageState extends State<PlayerPage> {
   bool get _episodeAware => _isAndroid || _isWindows;
   bool get _useMediaCache => _isMobile || _isWindows;
   bool _isCurrent(int generation) =>
-      mounted && !_disposed && (!_episodeAware || generation == _switchGen);
+      mounted && !_disposed &&
+      ((!_episodeAware && !_isIos) || generation == _switchGen);
   int get _initialPositionMs =>
       _episodeAware && _epSort != widget.episodeSort ? 0 : widget.startPositionMs;
   bool get _isIos => !kIsWeb && Platform.isIOS;
@@ -494,7 +496,7 @@ class _PlayerPageState extends State<PlayerPage> {
   /// 命中后跳过「跑页面 JS」这一步，同一集重播接近秒开。
   static final Map<
       String,
-      ({String url, String type, Map<String, String> headers, String via, int at})>
+      ({PlayInfo info, String via, int at})>
       _resolveCache = {};
   static const int _resolveTtlMs = 10 * 60 * 1000;
 
@@ -1070,6 +1072,7 @@ class _PlayerPageState extends State<PlayerPage> {
   /// 本次播放会话已尝试过的源（防重复；解析失败、播放失败都会累积，
   /// 供「自动跨源切换」按顺序找到下一个没试过的源）。
   final Set<String> _triedSources = {};
+  bool _sourceRateLimited = false;
 
   Future<void> _boot({
     String? overridePageUrl,
@@ -1077,7 +1080,7 @@ class _PlayerPageState extends State<PlayerPage> {
     bool freshAttempt = false,
     bool forceResolve = false,
   }) async {
-    if (_episodeAware && forceResolve) {
+    if ((_episodeAware || _isIos) && forceResolve) {
       _switchGen++;
       _autoRetried = false;
       _preflightRetried = false;
@@ -1090,6 +1093,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final generation = _switchGen;
     final pageUrl = overridePageUrl ?? _pageUrl;
     final rule = overrideRule ?? _rule;
+    _sourceRateLimited = false;
 
     if (freshAttempt) _triedSources.clear();
     if (rule != null) _triedSources.add(rule.name);
@@ -1141,7 +1145,10 @@ class _PlayerPageState extends State<PlayerPage> {
     // 用户却要多等 16 秒才能切到别的线路。
     final spaRule =
         rule.chapterMode == 'api' && !rule.chapterApiConfig.request.isEmpty;
-    if (!ok && mounted && !_autoRetried && !spaRule) {
+    final fastIosSource = _isIos &&
+        (isDirectVideoSource(rule.name) || isXfdmPlayPage(pageUrl));
+    if (!ok && mounted && !_autoRetried && !spaRule && !fastIosSource &&
+        !_sourceRateLimited) {
       _autoRetried = true;
       setState(() => _statusText = '解析失败，自动重试中…');
       await Future<void>.delayed(const Duration(milliseconds: 1500));
@@ -1168,7 +1175,7 @@ class _PlayerPageState extends State<PlayerPage> {
       return ok;
     } finally {
       sw.stop();
-      if (_episodeAware && !_isCurrent(generation)) {
+      if (!_isCurrent(generation)) {
         kLog('[播放] 已取消旧解析：${rule.name}');
       } else if (ok) {
         SourceHealth.reportSuccess(rule.name, sw.elapsedMilliseconds);
@@ -1184,23 +1191,22 @@ class _PlayerPageState extends State<PlayerPage> {
     // 【v2.1.12】先看解析缓存：同一集重播直接复用直链，跳过整个解析。
     final ck = '${rule.name}|$pageUrl';
     final cached = _resolveCache[ck];
-    if (cached != null &&
-        DateTime.now().millisecondsSinceEpoch - cached.at < _resolveTtlMs) {
-      kLog('[播放] 命中解析缓存（${rule.name}），直接起播: ${cached.url}');
-      var ok = false;
-      try {
-        ok = await _startPlayback(PlayInfo(
-          url: cached.url,
-          type: cached.type,
-          headers: cached.headers,
-        ), via: '解析缓存/${cached.via}');
-      } catch (error) {
-        if (!_episodeAware) rethrow;
-        kLog('[播放] 缓存直链起播失败：$error');
+    if (cached != null) {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final expiry = cached.info.expiresAtMs;
+      if (now - cached.at < _resolveTtlMs &&
+          (expiry == null || now + 1500 < expiry)) {
+        kLog('[播放] 命中解析缓存（${rule.name}），直接起播');
+        var ok = false;
+        try {
+          ok = await _startPlayback(cached.info, via: '解析缓存/${cached.via}');
+        } catch (error) {
+          if (!_episodeAware && !_isIos) rethrow;
+          kLog('[播放] 缓存直链起播失败：$error');
+        }
+        if (!_isCurrent(gen)) return false;
+        if (ok) return true;
       }
-      if (!_isCurrent(gen)) return false;
-      if (ok) return true;
-      // 缓存地址失效 → 丢掉重解析
       _resolveCache.remove(ck);
       kLog('[播放] 缓存地址不可用，重新解析');
     }
@@ -1243,6 +1249,12 @@ class _PlayerPageState extends State<PlayerPage> {
         // sorani 这类 API 型 SPA 首屏就要 15s，统一 12s 必然超时。
         webviewTimeout: Duration(seconds: _webviewTimeoutSec(rule)),
       );
+    } on XfdmPlaybackRateLimit catch (error) {
+      if (_isCurrent(gen)) {
+        _sourceRateLimited = true;
+        setState(() => _statusText = error.toString());
+      }
+      return false;
     } catch (e) {
       debugPrint('[Player] 解析异常: $e');
       return false;
@@ -1265,21 +1277,13 @@ class _PlayerPageState extends State<PlayerPage> {
     }
 
     if (!stream.isEmpty) {
-      // 记录解析结果（供重播复用）
-      try {
-        _resolveCache[ck] = (
-          url: normalizeMediaUrl(stream.url),
-          type: stream.type,
-          headers: stream.headers,
-          via: stream.via,
-          at: DateTime.now().millisecondsSinceEpoch,
-        );
-      } catch (_) {}
-      // 【v1.9.4】还原「多编码一层」的地址（见 normalizeMediaUrl 注释）：
-      // 双重编码的地址两个播放引擎都打不开，且预检会因为服务端 404 而误判。
-      // 这里统一还原一次，后面预检与起播都用还原后的地址。
-      final playUrl = normalizeMediaUrl(stream.url);
-      kLog('[播放] ${rule.name} 解析成功 $playUrl '
+      final info = PlayInfo(
+        url: stream.mediaUrl,
+        type: stream.type,
+        headers: stream.headers,
+        expiresAtMs: stream.expiresAtMs,
+      );
+      kLog('[播放] ${rule.name} 解析成功 ${Uri.tryParse(info.url)?.host} '
           '(headers: ${stream.headers.keys.join(',')})');
       // 【v1.7.0 压测结论】部分源解析出的 m3u8 会被 CDN 直接拒绝（实测 DM84 的
       // hhplayer 域名对一切外部请求回 403）——地址"看起来有效"但必然播不了。
@@ -1326,13 +1330,15 @@ class _PlayerPageState extends State<PlayerPage> {
         // 解析成功 → 用本地播放器播（比 WebView 更流畅，支持倍速/拖动）
         setState(() => _statusText = '加载播放器…');
         try {
-          final ok = await _startPlayback(PlayInfo(
-            url: playUrl,
-            type: stream.type,
-            headers: stream.headers,
-          ), via: stream.via);
-          // 【v2.1.9】起播成功后后台预解析同线路下一集：换集零等待
-          if (ok && _isCurrent(gen)) unawaited(_preloadNextEpisode(rule));
+          final ok = await _startPlayback(info, via: stream.via);
+          if (ok && _isCurrent(gen)) {
+            _resolveCache[ck] = (
+              info: info,
+              via: stream.via,
+              at: DateTime.now().millisecondsSinceEpoch,
+            );
+            unawaited(_preloadNextEpisode(rule));
+          }
           return ok;
         } catch (e) {
           // 两种解码后端都起播失败时，回到自动换源，不让异常中断整条链。
@@ -1463,7 +1469,7 @@ class _PlayerPageState extends State<PlayerPage> {
       }
       final reset = _resetForSwitch(next.rule, next.pageUrl, next.episodeTitle,
           next.episodeSort, alternative: next);
-      if (_episodeAware) generation = _switchGen;
+      if (_episodeAware || _isIos) generation = _switchGen;
       await reset;
       if (!_isCurrent(generation)) return;
       if (await _resolveAndPlay(next.rule, next.pageUrl)) return;
@@ -1472,19 +1478,24 @@ class _PlayerPageState extends State<PlayerPage> {
     if (!_isCurrent(generation)) return;
     // 【v2.1.12】所有线路都试过仍失败：只显示失败视图，**不再**把用户丢进网页。
     // 「在浏览器打开」保留为失败视图里的一个按钮，由用户自己决定。
-    final manual = (_pageUrl != null && _rule != null)
-        ? await _safeManualPage(_pageUrl!, _rule!)
-        : '';
+    final sourceWait = _sourceRateLimited
+        ? XfdmPlaybackRateLimit.active?.toString() : null;
+    final page = _pageUrl;
+    final rule = _rule;
+    final quickIosFailure = _isIos && page != null && rule != null &&
+        (isDirectVideoSource(rule.name) || isXfdmPlayPage(page));
+    final manual = _manualUrl ?? (sourceWait == null && !quickIosFailure &&
+        page != null && rule != null ? await _safeManualPage(page, rule) : '');
     if (!_isCurrent(generation)) return;
-    _manualUrl = manual.isNotEmpty ? manual : _pageUrl;
+    _manualUrl = manual.isNotEmpty ? manual : page;
     _playbackNotification?.clear();
     _iosSystemPlayback?.clear();
     unawaited(_stopResolverWebView());
     setState(() {
       _stage = _Stage.failed;
-      _error = _episodeAware ? '当前集暂时无法播放，请重试或切换线路。'
+      _error = sourceWait ?? (_episodeAware ? '当前集暂时无法播放，请重试或切换线路。'
           : '已自动尝试 ${_triedSources.length} 个播放源，均无法解析出可播地址。\n'
-          '这些线路可能都需要网页播放器（防盗链），可换一部番或稍后重试。';
+          '这些线路可能都需要网页播放器（防盗链），可换一部番或稍后重试。');
     });
   }
 
@@ -1495,7 +1506,8 @@ class _PlayerPageState extends State<PlayerPage> {
     _playbackNotification?.suspend();
     _iosSystemPlayback?.suspend();
     Future<void>? cleanup;
-    if (_episodeAware) {
+    final tracksSwitch = _episodeAware || _isIos;
+    if (tracksSwitch) {
       _switchGen++;
       final oldController = _controller;
       _controller = null;
@@ -1521,7 +1533,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _keepScreenOn = false;
       _setKeepScreenOn(false);
     }
-    if (!_episodeAware) {
+    if (!tracksSwitch) {
       await _controller?.dispose();
       _controller = null;
     }
@@ -1532,7 +1544,7 @@ class _PlayerPageState extends State<PlayerPage> {
     //   · WebView 里的页面自己会播音频、还会持续占内存（几十 MB/页面）；
     //   · 嗅探如果不关，上一个页面的请求回调会继续往 Dart 侧打。
     // 快速连续切换 3~5 次时，这些残留在旧实现里会叠起来 → 卡顿 → 被系统杀。
-    if (!_episodeAware) {
+    if (!tracksSwitch) {
       unawaited(_stopResolverWebView());
       unawaited(AndroidSniffer.close());
       _switchGen++;
@@ -1690,8 +1702,9 @@ class _PlayerPageState extends State<PlayerPage> {
     // 这里统一补上 UA（规则自带 UA 优先），与预检保持一致。
     if (!_isIos) _currentInfo = info;
     info = PlayInfo(
-      url: normalizeMediaUrl(info.url),
+      url: info.expiresAtMs == null ? normalizeMediaUrl(info.url) : info.url,
       type: info.type,
+      expiresAtMs: info.expiresAtMs,
       headers: {
         ...info.headers,
         if (!info.headers.keys
@@ -2946,6 +2959,10 @@ class _PlayerPageState extends State<PlayerPage> {
   /// 连续跳集时命中即开播，接近零等待；任何一步失败都静默回退常规解析。
   Future<void> _preloadNextEpisode(KazumiRule rule) async {
     if (_preloading || !mounted) return;
+    if (_isIos && (isDirectVideoSource(rule.name) ||
+        (_pageUrl != null && isXfdmPlayPage(_pageUrl!)))) {
+      return;
+    }
     final generation = _switchGen;
     final eps = List<PlayerEpisodeOption>.of(_currentEpisodes)
       ..sort((a, b) => a.sort.compareTo(b.sort));
@@ -3004,7 +3021,7 @@ class _PlayerPageState extends State<PlayerPage> {
         webviewTimeout: Duration(seconds: _webviewTimeoutSec(rule)),
       );
       if (stream.isEmpty || !_isCurrent(generation)) return;
-      final playUrl = normalizeMediaUrl(stream.url);
+      final playUrl = stream.mediaUrl;
 
       // 【v2.2.0】预载只做可播预检；广告已在代理层剔除，不再单独扫描。
       final ok = await _preflightPlayable(stream);
@@ -3013,20 +3030,20 @@ class _PlayerPageState extends State<PlayerPage> {
         return;
       }
       if (!_isCurrent(generation)) return;
+      final info = PlayInfo(
+        url: playUrl,
+        type: stream.type,
+        headers: stream.headers,
+        expiresAtMs: stream.expiresAtMs,
+      );
       _preloaded[_episodeAware ? '${rule.name}|${next.pageUrl}' : next.pageUrl] = (
-        info: PlayInfo(
-          url: playUrl,
-          type: stream.type,
-          headers: stream.headers,
-        ),
+        info: info,
         via: stream.via,
         at: DateTime.now(),
       );
       // 同步进解析缓存：换线路回来也能直接命中
       _resolveCache['${rule.name}|${next.pageUrl}'] = (
-        url: playUrl,
-        type: stream.type,
-        headers: stream.headers,
+        info: info,
         via: stream.via,
         at: DateTime.now().millisecondsSinceEpoch,
       );
@@ -4186,6 +4203,7 @@ class _PlayerPageState extends State<PlayerPage> {
   int _webviewTimeoutSec(KazumiRule rule) {
     final mobile = _isAndroid || (!kIsWeb && Platform.isIOS);
     if (!mobile) return 22;
+    if (_isIos && isDirectVideoSource(rule.name)) return 16;
     if (rule.name.toLowerCase().contains('sorani')) return 20;
     if (rule.name.toLowerCase().contains('7sefun')) return 15;
     if (rule.searchMode == 'api' && rule.chapterMode == 'api') return 16;
@@ -4229,28 +4247,13 @@ class _PlayerPageState extends State<PlayerPage> {
                   ),
                   icon: const Icon(Icons.download_outlined),
                 ),
-              InkWell(
-                borderRadius: BorderRadius.circular(9),
-                onTap: _showEpisodeSheet,
-                child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: cs.surfaceContainerHigh,
-                    borderRadius: BorderRadius.circular(9),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(lineLabel,
-                          style: theme.textTheme.labelMedium
-                              ?.copyWith(fontWeight: FontWeight.w600)),
-                      const SizedBox(width: 3),
-                      Icon(Icons.swap_horiz_rounded,
-                          size: 15, color: cs.onSurfaceVariant),
-                    ],
-                  ),
-                ),
+              if (_canDownloadEpisodes) const SizedBox(width: 6),
+              IosGlassIconButton(
+                caption: lineLabel,
+                tooltip: '切换线路 · $lineLabel',
+                symbol: 'arrow.left.arrow.right',
+                onPressed: _showEpisodeSheet,
+                icon: const Icon(Icons.swap_horiz_rounded, size: 18),
               ),
             ],
           ),
@@ -5040,7 +5043,12 @@ class _PlayerPageState extends State<PlayerPage> {
       if (_stage == _Stage.playing && info != null && page != null &&
           rule.name == _rule?.name && index == _lineIndex &&
           requests.any((request) => request.page == page && request.sort == _epSort))
-        page: ResolvedStream(url: info.url, type: info.type, headers: info.headers),
+        page: ResolvedStream(
+          url: info.url,
+          type: info.type,
+          headers: info.headers,
+          expiresAtMs: info.expiresAtMs,
+        ),
     };
     unawaited(showOfflineEpisodePicker(context, requests, prepared: prepared));
   }

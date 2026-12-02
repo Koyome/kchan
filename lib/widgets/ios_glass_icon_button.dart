@@ -10,12 +10,14 @@ class IosGlassIconButton extends StatefulWidget {
     required this.tooltip,
     required this.icon,
     required this.onPressed,
+    this.caption,
   });
 
   final String symbol;
   final String tooltip;
   final Widget icon;
   final VoidCallback onPressed;
+  final String? caption;
 
   @override
   State<IosGlassIconButton> createState() => _IosGlassIconButtonState();
@@ -47,11 +49,21 @@ class _IosGlassIconButtonState extends State<IosGlassIconButton> {
 
   @override
   Widget build(BuildContext context) {
-    final fallback = IconButton(
-      tooltip: widget.tooltip,
-      icon: widget.icon,
-      onPressed: widget.onPressed,
-    );
+    final caption = widget.caption;
+    final fallback = caption == null
+        ? IconButton(
+            tooltip: widget.tooltip,
+            icon: widget.icon,
+            onPressed: widget.onPressed,
+          )
+        : Tooltip(
+            message: widget.tooltip,
+            child: TextButton.icon(
+              onPressed: widget.onPressed,
+              icon: widget.icon,
+              label: Text(caption),
+            ),
+          );
     if (!useIosPresentation) return fallback;
 
     final dark = Theme.of(context).brightness == Brightness.dark;
@@ -59,25 +71,30 @@ class _IosGlassIconButtonState extends State<IosGlassIconButton> {
       future: _supportsGlass,
       builder: (_, snapshot) {
         if (snapshot.data != true) return fallback;
-        return SizedBox.square(
-          dimension: 48,
-          child: UiKitView(
-            key: ValueKey((widget.symbol, widget.tooltip, dark)),
-            viewType: _view,
-            creationParams: {
-              'symbol': widget.symbol,
-              'label': widget.tooltip,
-              'dark': dark,
-            },
-            creationParamsCodec: const StandardMessageCodec(),
-            onPlatformViewCreated: (id) {
-              if (!mounted) return;
-              _channel?.setMethodCallHandler(null);
-              _channel = MethodChannel('$_view/$id')
-                ..setMethodCallHandler((call) async {
-                  if (mounted && call.method == 'press') widget.onPressed();
-                });
-            },
+        return SizedBox(
+          width: caption == null ? 48 : 96,
+          height: 48,
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(24),
+            child: UiKitView(
+              key: ValueKey((widget.symbol, widget.tooltip, caption, dark)),
+              viewType: _view,
+              creationParams: {
+                'symbol': widget.symbol,
+                'label': widget.tooltip,
+                if (caption != null) 'caption': caption,
+                'dark': dark,
+              },
+              creationParamsCodec: const StandardMessageCodec(),
+              onPlatformViewCreated: (id) {
+                if (!mounted) return;
+                _channel?.setMethodCallHandler(null);
+                _channel = MethodChannel('$_view/$id')
+                  ..setMethodCallHandler((call) async {
+                    if (mounted && call.method == 'press') widget.onPressed();
+                  });
+              },
+            ),
           ),
         );
       },

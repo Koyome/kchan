@@ -195,9 +195,10 @@ class _OfflineRow extends StatelessWidget {
                 icon: const Icon(Icons.pause_rounded),
               )
             else if (canRetry)
-              IconButton(
+              IosGlassIconButton(
                 onPressed: () => OfflineDownloads.instance.retry(item),
                 tooltip: '重新下载',
+                symbol: 'arrow.clockwise',
                 icon: const Icon(Icons.refresh_rounded),
               ),
             if (ready && !item.danmakuSaved && !item.downloadingDanmaku)

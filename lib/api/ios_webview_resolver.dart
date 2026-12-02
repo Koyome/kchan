@@ -32,6 +32,10 @@ class IosWebViewResolver implements WebViewResolver {
     bool legacy = false,
     Duration timeout = const Duration(seconds: 25),
   }) async {
+    if (isXfdmPlayPage(url)) {
+      final limited = XfdmPlaybackRateLimit.active;
+      if (limited != null) throw limited;
+    }
     final watch = Stopwatch()..start();
     Future<ResolvedStream> attempt(Duration budget) =>
         _resolveOnce(url, referer, legacy, budget);
@@ -42,7 +46,11 @@ class IosWebViewResolver implements WebViewResolver {
         final remaining = timeout - watch.elapsed;
         if (_closed ||
             remaining < const Duration(seconds: 2) ||
-            (error.code != 'navigation_failed' && error.code != 'terminated')) {
+            !const {
+              'navigation_failed',
+              'terminated',
+              'expired',
+            }.contains(error.code)) {
           rethrow;
         }
         return await attempt(remaining);
@@ -50,6 +58,12 @@ class IosWebViewResolver implements WebViewResolver {
     } on TimeoutException {
       throw const ResolveException('WKWebView 解析超时');
     } on PlatformException catch (error) {
+      if (error.code == 'source_throttled') {
+        final details = error.details;
+        throw XfdmPlaybackRateLimit.fromResponse(
+          details is Map ? (details['retryAfter'] as num?)?.toInt() : null,
+        );
+      }
       throw ResolveException(error.message ?? 'WKWebView 解析失败');
     }
   }
@@ -74,7 +88,8 @@ class IosWebViewResolver implements WebViewResolver {
               xfdmWebPlaybackScript,
               _mediaResponses,
               _muteBeforePlay,
-              legacy ? legacyIframeScript : kazumiSniffScript,
+              'if (!window.__kchanXfdm) {\n'
+                  '${legacy ? legacyIframeScript : kazumiSniffScript}\n}',
               iframeHookScript,
               muteMediaScript,
             ].join('\n'),
@@ -86,6 +101,7 @@ class IosWebViewResolver implements WebViewResolver {
       final mp4 = result?['type'] == 'video/mp4';
       final page = result?['referer'];
       final ua = result?['userAgent'];
+      final expiry = (result?['expiresAtMs'] as num?)?.toInt();
       final uri = media is String ? Uri.tryParse(media) : null;
       if (_closed ||
           uri == null ||
@@ -94,6 +110,10 @@ class IosWebViewResolver implements WebViewResolver {
           uri.userInfo.isNotEmpty ||
           (!hls && !mp4 && !isMediaUrl(uri.toString()))) {
         throw const ResolveException('WKWebView 未取得可播放地址');
+      }
+      if (expiry != null &&
+          expiry <= DateTime.now().millisecondsSinceEpoch + 1500) {
+        throw PlatformException(code: 'expired', message: '播放地址已过期');
       }
 
       return ResolvedStream(
@@ -104,6 +124,7 @@ class IosWebViewResolver implements WebViewResolver {
           if (ua is String && ua.isNotEmpty) 'User-Agent': ua,
         },
         via: 'WKWebView',
+        expiresAtMs: expiry,
       );
     } finally {
       if (_request == request) _request = null;

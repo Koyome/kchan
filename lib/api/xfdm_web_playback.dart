@@ -1,7 +1,37 @@
 bool isXfdmPlayPage(String url) {
   final page = Uri.tryParse(url);
-  return page?.host == 'next.xifanacg.com' &&
-      RegExp(r'^/anime/\d+/play/\d+/?$').hasMatch(page!.path);
+  return page != null &&
+      (page.scheme == 'https' || page.scheme == 'http') &&
+      page.host == 'next.xifanacg.com' &&
+      page.userInfo.isEmpty &&
+      RegExp(r'^/anime/\d+/play/\d+/?$').hasMatch(page.path);
+}
+
+class XfdmPlaybackRateLimit implements Exception {
+  const XfdmPlaybackRateLimit(this.remaining);
+
+  static DateTime? _retryAt;
+  final Duration remaining;
+
+  static XfdmPlaybackRateLimit? get active {
+    final remaining = _retryAt?.difference(DateTime.now());
+    return remaining != null && remaining > Duration.zero
+        ? XfdmPlaybackRateLimit(remaining)
+        : null;
+  }
+
+  static XfdmPlaybackRateLimit fromResponse(int? seconds) {
+    final now = DateTime.now();
+    final until = now.add(
+      Duration(seconds: seconds != null && seconds > 0 ? seconds : 60),
+    );
+    if (_retryAt == null || until.isAfter(_retryAt!)) _retryAt = until;
+    return XfdmPlaybackRateLimit(_retryAt!.difference(now));
+  }
+
+  @override
+  String toString() =>
+      '稀饭播放源站正在限流，请在 ${(remaining.inMilliseconds / 1000).ceil()} 秒后重试';
 }
 
 /// Observes the normal playback response in the same browser document.
@@ -51,7 +81,21 @@ const xfdmWebPlaybackScript = r'''
         else if (window.KChanMedia) KChanMedia.postMessage(JSON.stringify(value));
       };
       if (!response.ok) {
-        post({xfdmStatus: response.status});
+        if (response.status !== 429) return;
+        const retry = response.headers.get('Retry-After');
+        let delay = Number(retry);
+        if (!(delay > 0)) delay = (Date.parse(retry || '') - Date.now()) / 1000;
+        const throttled = (seconds) => post({
+          xfdmStatus: 429,
+          page: location.href,
+          retryAfter: seconds > 0 && Number.isSafeInteger(Math.ceil(seconds))
+              ? Math.ceil(seconds) : null
+        });
+        if (delay > 0) throttled(delay);
+        else read.call(response.clone()).then((text) => {
+          try { delay = Number(JSON.parse(text).retry_after); } catch (_) {}
+          throttled(delay);
+        }, () => throttled(null));
         return;
       }
       read.call(response.clone()).then((text) => {
@@ -61,7 +105,11 @@ const xfdmWebPlaybackScript = r'''
         const type = data.resolved_action !== 'fallback' &&
             (data.resolved_action === 'hls' || data.master_playlist)
             ? 'application/x-mpegURL' : 'video/mp4';
-        post({url: data.url, type: type, page: location.href});
+        const expiry = Date.parse(data.expires_at);
+        post({
+          url: data.url, type: type, page: location.href, xfdmPlayback: true,
+          expiresAtMs: Number.isFinite(expiry) ? expiry : null
+        });
       }).catch(() => {});
     }).catch(() => {});
     return pending;

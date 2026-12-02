@@ -263,6 +263,7 @@ class PlayInfo {
   final String url;
   final String type; // video/mp4 | application/x-mpegURL
   final Map<String, String> headers;
+  final int? expiresAtMs;
 
   /// CDN 中途注入的**独立广告分片块**区间（毫秒）。
   /// 这些块是被两个 #EXT-X-DISCONTINUITY 夹住的独立内容（实测片段时长整齐划一），
@@ -273,6 +274,7 @@ class PlayInfo {
     required this.url,
     this.type = 'video/mp4',
     this.headers = const {},
+    this.expiresAtMs,
     this.adRanges = const [],
   });
 

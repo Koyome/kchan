@@ -27,6 +27,7 @@ import 'diag_log.dart';
 import 'playback_probe.dart';
 import 'resolve_gate.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
 
 import 'kazumi_rules.dart';
@@ -77,6 +78,7 @@ class ResolvedStream {
   final String url;
   final String type; // application/x-mpegURL | video/mp4
   final Map<String, String> headers;
+  final int? expiresAtMs;
 
   /// 来源说明（UI 上给用户看，便于判断是否走了兜底）
   final String via;
@@ -96,6 +98,7 @@ class ResolvedStream {
     required this.url,
     this.type = 'video/mp4',
     this.headers = const {},
+    this.expiresAtMs,
     this.via = '',
     this.manualPageUrl,
     this.adRanges = const [],
@@ -104,6 +107,8 @@ class ResolvedStream {
   bool get isHls =>
       type.toLowerCase().contains('mpegurl') ||
       url.toLowerCase().contains('.m3u8');
+
+  String get mediaUrl => expiresAtMs == null ? normalizeMediaUrl(url) : url;
 
   bool get isEmpty => url.isEmpty;
 }
@@ -120,6 +125,7 @@ Future<ResolvedStream> withAdRanges(ResolvedStream s, String referer) async {
     url: s.url,
     type: s.type,
     headers: s.headers,
+    expiresAtMs: s.expiresAtMs,
     via: s.via,
     manualPageUrl: s.manualPageUrl,
     adRanges: ranges,
@@ -723,6 +729,38 @@ class DirectHttpResolver {
     }
   }
 
+  /// 从播放页配置或同站播放器框架里定位稀饭的当前集。
+  static String? _findXfdmPlayer(String html, String pageUrl) {
+    if (html.isEmpty) return null;
+    final page = Uri.parse(pageUrl);
+    final configUrl = extractPlayerConfig(html)?['url'];
+    final embeds = html_parser.parse(html).querySelectorAll('iframe[src]');
+    for (final raw in [
+      if (configUrl is String) configUrl,
+      if (configUrl is String) decodePlayerUrl(configUrl),
+      for (final embed in embeds) embed.attributes['src']!,
+    ]) {
+      final reference = Uri.tryParse(raw.trim());
+      if (reference == null) continue;
+      final url = page.resolveUri(reference);
+      if (isXfdmPlayPage(url.toString())) return url.toString();
+      if (url.host == page.host &&
+          (url.path == '/player/' || url.path == '/player')) {
+        try {
+          final embedded = url.queryParameters['url'];
+          if (embedded == null) continue;
+          final target = url.resolve(embedded).toString();
+          if (isXfdmPlayPage(target)) return target;
+        } on FormatException {
+          continue;
+        } on ArgumentError {
+          continue;
+        }
+      }
+    }
+    return null;
+  }
+
   /// 从播放页里找出 iframe 播放器地址（下一步交给 WebView）
   Future<String?> findPlayerIframe(
     String pageUrl,
@@ -1049,6 +1087,10 @@ class PlayResolver {
     final watch = shortBudget ? (Stopwatch()..start()) : null;
     for (final (index, target) in candidates.indexed) {
       if (_cancelled || !webview.available) break;
+      if (iosPlayback && isXfdmPlayPage(target)) {
+        final limited = XfdmPlaybackRateLimit.active;
+        if (limited != null) throw limited;
+      }
       var budget = watch == null ? timeout : timeout - watch.elapsed;
       if (budget <= Duration.zero) break;
       if (shortBudget && index < candidates.length - 1) {
@@ -1073,6 +1115,8 @@ class PlayResolver {
           }
           return s;
         }
+      } on XfdmPlaybackRateLimit {
+        rethrow;
       } catch (e) {
         kLog('[Resolver] WebView 尝试失败 ($target): $e');
       }
@@ -1156,6 +1200,7 @@ class PlayResolver {
     return ResolvedStream(
       url: hit.url,
       type: hit.type,
+      expiresAtMs: hit.expiresAtMs,
       headers: {
         ...hit.headers,
         if (referer.isNotEmpty && !hit.headers.containsKey('Referer'))
@@ -1222,6 +1267,7 @@ class PlayResolver {
       url: s.url,
       type: s.type,
       headers: cleaned,
+      expiresAtMs: s.expiresAtMs,
       via: s.via,
       manualPageUrl: s.manualPageUrl,
       adRanges: s.adRanges,
@@ -1244,6 +1290,7 @@ class PlayResolver {
     final legacy = rule.useLegacyParser || rule.api == '1';
     final fastPage = iosPlayback || (isDirectVideoSource(rule.name) &&
         (download || (!kIsWeb && Platform.isAndroid)));
+    final fastIosSource = iosPlayback && isDirectVideoSource(rule.name);
     kLog('[Resolver] 解析 ${rule.name} 的 $episodeUrl (legacy=$legacy)');
 
     // ── ⓪ legacy 源先试纯 HTTP：iframe 地址 query 里常藏明文直链（AGE 实测）──
@@ -1294,21 +1341,29 @@ class PlayResolver {
     final loadPageOnce = fastPage && rule.useWebview && !legacy;
     final pageHtml = loadPageOnce
         ? _http._loadIosPlayerPage(episodeUrl, referer,
-            timeout: const Duration(seconds: 5), cookie: rule.cookie)
+            timeout: Duration(milliseconds: fastIosSource ? 3500 : 5000),
+            cookie: rule.cookie)
         : null;
-    await Future.wait([
-      _http
-          .tryResolve(episodeUrl, referer, cookie: rule.cookie, pageHtml: pageHtml)
-          .then((v) => httpHit = v)
-          .catchError((e) {
-        kLog('[Resolver] 纯HTTP异常: $e');
-        return null;
-      }),
-      _http
-          .findPlayerIframe(episodeUrl, referer, cookie: rule.cookie, pageHtml: pageHtml)
-          .then((v) => iframeFound = v)
-          .catchError((_) => null),
-    ]);
+    if (fastIosSource && pageHtml != null) {
+      final html = await pageHtml.catchError((_) => '');
+      if (_cancelled) return const ResolvedStream(url: '');
+      iframeFound = DirectHttpResolver._findXfdmPlayer(html, episodeUrl);
+    }
+    if (iframeFound == null) {
+      await Future.wait([
+        _http
+            .tryResolve(episodeUrl, referer, cookie: rule.cookie, pageHtml: pageHtml)
+            .then((v) => httpHit = v)
+            .catchError((e) {
+          kLog('[Resolver] 纯HTTP异常: $e');
+          return null;
+        }),
+        _http
+            .findPlayerIframe(episodeUrl, referer, cookie: rule.cookie, pageHtml: pageHtml)
+            .then((v) => iframeFound = v)
+            .catchError((_) => null),
+      ]);
+    }
     if (_cancelled) return const ResolvedStream(url: '');
     // 【v1.8.0 实测】站点会把**广告视频**直接写在播放页里（实测 sbdl.cc /
     // 7sefun 都命中 v1.adkwai.com 的 .mp4）。这类地址能播但播的是广告，
@@ -1504,6 +1559,7 @@ class PlayResolver {
         return ResolvedStream(
           url: hit.url,
           type: hit.type,
+          expiresAtMs: hit.expiresAtMs,
           headers: {
             ...hit.headers,
             // 解析器若已给出更精确的 Referer（如 jx 清单域名）就别覆盖

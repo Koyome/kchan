@@ -370,28 +370,60 @@ private final class GlassButtonFactory: NSObject, FlutterPlatformViewFactory {
 
 @available(iOS 26.0, *)
 private final class GlassButton: NSObject, FlutterPlatformView {
-  private let button: UIButton
+  private let container: UIView
 
   init(frame: CGRect, id: Int64, messenger: FlutterBinaryMessenger, args: Any?) {
     let values = args as? [String: Any] ?? [:]
     let channel = FlutterMethodChannel(name: "me.koyome.kchan/ios_glass_button/\(id)",
                                        binaryMessenger: messenger)
-    var style = UIButton.Configuration.glass()
-    style.cornerStyle = .capsule
-    style.baseForegroundColor = .label
-    style.image = UIImage(systemName: values["symbol"] as? String ?? "arrow.down")
-    style.preferredSymbolConfigurationForImage = .init(pointSize: 17, weight: .semibold)
-    style.contentInsets = .init(top: 0, leading: 0, bottom: 0, trailing: 0)
-    button = UIButton(configuration: style, primaryAction: UIAction { _ in
-      channel.invokeMethod("press", arguments: nil)
-    })
+    container = UIView(frame: frame)
     super.init()
-    button.frame = frame
-    button.overrideUserInterfaceStyle = values["dark"] as? Bool == true ? .dark : .light
+    container.isOpaque = false
+    container.backgroundColor = .clear
+    container.overrideUserInterfaceStyle = values["dark"] as? Bool == true ? .dark : .light
+
+    // Keep the glass stable while UIKit highlights the foreground control.
+    let background = UIVisualEffectView(effect: UIGlassEffect(style: .regular))
+    background.isOpaque = false
+    background.layer.cornerRadius = 24
+    background.layer.cornerCurve = .continuous
+    background.clipsToBounds = true
+    background.translatesAutoresizingMaskIntoConstraints = false
+    container.addSubview(background)
+
+    let button = UIButton(type: .custom)
+    button.isOpaque = false
+    button.backgroundColor = .clear
+    button.tintColor = .label
+    let image = UIImage(systemName: values["symbol"] as? String ?? "arrow.down")
+    button.setImage(image?.withRenderingMode(.alwaysTemplate), for: .normal)
+    button.setPreferredSymbolConfiguration(.init(pointSize: 17, weight: .semibold), forImageIn: .normal)
+    if let caption = values["caption"] as? String {
+      button.setTitle(" \(caption)", for: .normal)
+      button.titleLabel?.font = UIFontMetrics(forTextStyle: .caption1)
+        .scaledFont(for: .systemFont(ofSize: 13, weight: .semibold), maximumPointSize: 17)
+      button.setTitleColor(.label, for: .normal)
+      button.setTitleColor(.secondaryLabel, for: .highlighted)
+    }
     button.accessibilityLabel = values["label"] as? String
+    button.translatesAutoresizingMaskIntoConstraints = false
+    button.addAction(UIAction { _ in
+      channel.invokeMethod("press", arguments: nil)
+    }, for: .touchUpInside)
+    background.contentView.addSubview(button)
+    NSLayoutConstraint.activate([
+      background.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+      background.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+      background.topAnchor.constraint(equalTo: container.topAnchor),
+      background.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+      button.leadingAnchor.constraint(equalTo: background.contentView.leadingAnchor),
+      button.trailingAnchor.constraint(equalTo: background.contentView.trailingAnchor),
+      button.topAnchor.constraint(equalTo: background.contentView.topAnchor),
+      button.bottomAnchor.constraint(equalTo: background.contentView.bottomAnchor),
+    ])
   }
 
-  func view() -> UIView { button }
+  func view() -> UIView { container }
 }
 
 private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
@@ -399,6 +431,7 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
   let id: Int
   private let scan: String
   private let webView: WKWebView
+  private var startsOnXfdm = false
   private var userAgent = ""
   private var reply: FlutterResult?
   private var timer: Timer?
@@ -430,6 +463,7 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
   }
 
   func start(_ url: URL, referer: URL?, in parent: UIView, timeout: Int) {
+    startsOnXfdm = Self.isXfdmEpisode(url)
     parent.insertSubview(webView, at: 0)
     var request = URLRequest(url: url)
     if let referer { request.setValue(referer.absoluteString, forHTTPHeaderField: "Referer") }
@@ -468,8 +502,36 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
 
   func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
                withError error: Error) {
+    navigationFailed(error)
+  }
+
+  func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+    navigationFailed(error)
+  }
+
+  private func navigationFailed(_ error: Error) {
     guard (error as NSError).code != NSURLErrorCancelled else { return }
     finish(FlutterError(code: "navigation_failed", message: "播放页加载失败", details: nil))
+  }
+
+  private static func isXfdmEpisode(_ url: URL) -> Bool {
+    url.host?.lowercased() == "next.xifanacg.com" &&
+      url.path.range(of: #"^/anime/\d+/play/\d+/?$"#, options: .regularExpression) != nil
+  }
+
+  private func sourceThrottled(_ retryAfter: Int?) {
+    let details = retryAfter.map { ["retryAfter": $0] }
+    finish(FlutterError(code: "source_throttled", message: "稀饭播放源站正在限流",
+                        details: details))
+  }
+
+  private static func retryAfter(_ value: String?) -> Int? {
+    guard let value else { return nil }
+    if let seconds = Int(value) { return seconds }
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss z"
+    return formatter.date(from: value).map { max(1, Int(ceil($0.timeIntervalSinceNow))) }
   }
 
   func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
@@ -480,6 +542,22 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
        let url = http.url, hls || mediaType == "video/mp4" {
       decisionHandler(.cancel)
       report(url, referer: webView.url, hls: hls)
+    } else if response.isForMainFrame, let http = response.response as? HTTPURLResponse,
+              let url = http.url, Self.isXfdmEpisode(url), http.statusCode >= 400 {
+      decisionHandler(.cancel)
+      if http.statusCode == 429 {
+        sourceThrottled(Self.retryAfter(http.value(forHTTPHeaderField: "Retry-After")))
+      } else {
+        let code = http.statusCode >= 500 ? "navigation_failed" : "source_http_error"
+        finish(FlutterError(code: code, message: "播放页返回 HTTP \(http.statusCode)",
+                            details: nil))
+      }
+    } else if response.isForMainFrame, let http = response.response as? HTTPURLResponse,
+              http.statusCode >= 500,
+              ["moonci.com", "www.moonci.com"].contains(http.url?.host?.lowercased() ?? "") {
+      decisionHandler(.cancel)
+      finish(FlutterError(code: "source_http_error", message: "MoonCI 返回 HTTP \(http.statusCode)",
+                          details: nil))
     } else {
       decisionHandler(.allow)
     }
@@ -488,6 +566,11 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
   func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
     let url = action.request.url
+    if startsOnXfdm, action.targetFrame?.isMainFrame == true,
+       url?.host?.lowercased() == "tiktok.naooo.vip" {
+      decisionHandler(.cancel)
+      return
+    }
     let allowed = networkURL(url?.absoluteString) != nil ||
       ["about", "blob", "data"].contains(url?.scheme ?? "")
     decisionHandler(allowed ? .allow : .cancel)
@@ -495,10 +578,25 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
 
   func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
     let page = message.frameInfo.request.url ?? webView.url
-    if message.name == "KChanMedia", let media = message.body as? [String: String],
-       let type = media["type"], let url = networkURL(media["url"], relativeTo: page),
-       type.contains("mpegurl") || type == "video/mp4" {
-      report(url, referer: page, hls: type.contains("mpegurl"))
+    if message.name == "KChanMedia", let media = message.body as? [String: Any] {
+      let xfdm = media["xfdmPlayback"] as? Bool == true || media["xfdmStatus"] != nil
+      var referer = page
+      if xfdm {
+        guard message.frameInfo.securityOrigin.host.lowercased() == "next.xifanacg.com",
+              let playerPage = networkURL(media["page"] as? String),
+              Self.isXfdmEpisode(playerPage) else { return }
+        if media["xfdmStatus"] as? Int == 429 {
+          sourceThrottled(media["retryAfter"] as? Int)
+          return
+        }
+        referer = playerPage
+      }
+      if let type = media["type"] as? String,
+         let url = networkURL(media["url"] as? String, relativeTo: referer),
+         type.contains("mpegurl") || type == "video/mp4" {
+        report(url, referer: referer, hls: type.contains("mpegurl"),
+               expiresAtMs: xfdm ? media["expiresAtMs"] as? Int : nil)
+      }
       return
     }
     guard let text = message.body as? String else { return }
@@ -524,7 +622,8 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
     }
   }
 
-  @discardableResult private func report(_ url: URL, referer: URL?, hls: Bool) -> Bool {
+  @discardableResult private func report(_ url: URL, referer: URL?, hls: Bool,
+                                         expiresAtMs: Int? = nil) -> Bool {
     guard networkURL(url.absoluteString) != nil else { return false }
     let path = url.path.lowercased()
     if !hls && (path.hasSuffix(".m4s") || url.lastPathComponent.lowercased() == "init.mp4") {
@@ -532,9 +631,13 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
     }
     guard !["/ads/", "/advert/", "/banner/", "/sponsor/"].contains(where: { path.contains($0) })
     else { return false }
-    finish(["url": url.absoluteString, "referer": referer?.absoluteString ?? "",
-            "hls": hls, "type": hls ? "application/x-mpegURL" : "video/mp4",
-            "userAgent": userAgent])
+    var result: [String: Any] = [
+      "url": url.absoluteString, "referer": referer?.absoluteString ?? "",
+      "hls": hls, "type": hls ? "application/x-mpegURL" : "video/mp4",
+      "userAgent": userAgent
+    ]
+    if let expiresAtMs { result["expiresAtMs"] = expiresAtMs }
+    finish(result)
     return true
   }
 }

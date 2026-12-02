@@ -15,6 +15,7 @@ import 'danmaku_source.dart';
 import 'kazumi_rules.dart';
 import 'offline_media.dart';
 import 'play_resolver.dart';
+import 'xfdm_web_playback.dart';
 
 class OfflineRequest {
   const OfflineRequest({
@@ -383,6 +384,11 @@ class OfflineDownloads extends ChangeNotifier {
     try {
       var prepared = next._prepared;
       next._prepared = null;
+      final preparedExpiry = prepared?.expiresAtMs;
+      if (preparedExpiry != null &&
+          preparedExpiry <= DateTime.now().millisecondsSinceEpoch + 1500) {
+        prepared = null;
+      }
       final mp4Source = isDirectVideoSource(next.request.rule.name);
       unawaited(downloadDanmaku(next));
       late final ({String entry, Map<String, int> files, int removedAds}) pack;
@@ -417,7 +423,7 @@ class OfflineDownloads extends ChangeNotifier {
           );
           notifyListeners();
           pack = await media.save(
-            Uri.parse(normalizeMediaUrl(stream.url)),
+            Uri.parse(stream.mediaUrl),
             stream.headers,
             draft,
             hls: stream.type.toLowerCase().contains('mpegurl'),
@@ -426,8 +432,10 @@ class OfflineDownloads extends ChangeNotifier {
         } on OfflineMediaException catch (error) {
           if (stop.cancelled ||
               attempt > 0 ||
-              (prepared == null && !error.refreshSource && !mp4Source))
+              error.statusCode == 429 ||
+              (prepared == null && !error.refreshSource && !mp4Source)) {
             rethrow;
+          }
           stop.refreshSource = prepared == null;
           prepared = null;
         }
@@ -449,11 +457,12 @@ class OfflineDownloads extends ChangeNotifier {
     } catch (error) {
       if (!stop.cancelled) {
         next.state = OfflineState.failed;
-        next.error = error is OfflineMediaException
-            ? error.message
-            : error is FileSystemException
-            ? '无法写入本机，请检查可用存储空间'
-            : '暂时下载失败，请重试';
+        next.error = switch (error) {
+          OfflineMediaException() => error.message,
+          XfdmPlaybackRateLimit() => error.toString(),
+          FileSystemException() => '无法写入本机，请检查可用存储空间',
+          _ => '暂时下载失败，请重试',
+        };
       }
     } finally {
       try {
