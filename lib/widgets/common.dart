@@ -15,6 +15,7 @@ import '../api/ip_pin.dart';
 import '../api/diag_log.dart' show kLog;
 import '../store/local_store.dart';
 import '../theme.dart';
+import 'ios_glass_icon_button.dart';
 
 /// 封面图：**多候选自动降级** + 磁盘缓存 + 解码尺寸限制 + **并行预热**
 ///
@@ -770,10 +771,38 @@ class FavStatusBar extends StatelessWidget {
 
   /// 【v2.1.12】紧凑模式：只显示当前状态 + 点开菜单，不平铺五个按钮
   final bool compact;
+  final bool liquidGlass;
 
-  const FavStatusBar({super.key, required this.subject, this.compact = false});
+  const FavStatusBar({
+    super.key,
+    required this.subject,
+    this.compact = false,
+    this.liquidGlass = false,
+  });
 
   static const _order = [FavStatus.doing, FavStatus.wish, FavStatus.collect, FavStatus.onHold, FavStatus.dropped];
+
+  static List<PopupMenuEntry<FavStatus>> _options(FavStatus current) => [
+    for (final status in _order)
+      PopupMenuItem(value: status, child: Text(status.label)),
+    if (current != FavStatus.none)
+      const PopupMenuItem(value: FavStatus.none, child: Text('取消追番')),
+  ];
+
+  Future<void> _showMenu(BuildContext context, FavStatus current) async {
+    final anchor = context.findRenderObject();
+    final overlay = Navigator.of(context).overlay?.context.findRenderObject();
+    if (anchor is! RenderBox || overlay is! RenderBox) return;
+    final topLeft = anchor.localToGlobal(Offset.zero, ancestor: overlay);
+    final position = RelativeRect.fromSize(topLeft & anchor.size, overlay.size);
+    final selected = await showMenu<FavStatus>(
+      context: context,
+      initialValue: current,
+      position: position,
+      items: _options(current),
+    );
+    if (selected != null) Store.favorites.setStatus(subject, selected);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -783,17 +812,20 @@ class FavStatusBar extends StatelessWidget {
         final cur = Store.favorites.statusOf(subject.id);
 
         if (compact) {
+          if (liquidGlass && useIosPresentation) {
+            return IosGlassIconButton(
+              symbol: cur == FavStatus.none ? 'bookmark' : 'bookmark.fill',
+              tooltip: '追番状态 · ${cur.label}',
+              caption: cur.label,
+              icon: const Icon(Icons.bookmark_border_rounded),
+              onPressed: () => _showMenu(context, cur),
+            );
+          }
           return PopupMenuButton<FavStatus>(
             initialValue: cur,
             tooltip: '追番状态',
             onSelected: (v) => Store.favorites.setStatus(subject, v),
-            itemBuilder: (_) => [
-              for (final s in _order)
-                PopupMenuItem(value: s, child: Text(s.label)),
-              if (cur != FavStatus.none)
-                const PopupMenuItem(
-                    value: FavStatus.none, child: Text('取消追番')),
-            ],
+            itemBuilder: (_) => _options(cur),
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
               decoration: BoxDecoration(

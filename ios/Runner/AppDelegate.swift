@@ -432,10 +432,12 @@ private final class GlassButton: NSObject, FlutterPlatformView {
 
 private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
   private static let channels = ["KChanM3U8", "KChanMedia", "KChanScan"]
+  private static let sefunReferer = URL(string: "https://dp.no3acg.com/")
   let id: Int
   private let scan: String
   private let webView: WKWebView
   private var startsOnXfdm = false
+  private var startsOnSefun = false
   private var userAgent = ""
   private var reply: FlutterResult?
   private var timer: Timer?
@@ -468,8 +470,11 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
 
   func start(_ url: URL, referer: URL?, in parent: UIView, timeout: Int) {
     startsOnXfdm = Self.isXfdmEpisode(url)
+    startsOnSefun = ["www.7sefun.top", "7sefun.top"].contains(url.host ?? "") &&
+      url.path.range(of: #"^/vodplay/\d+-\d+-\d+\.html$"#, options: .regularExpression) != nil
     parent.insertSubview(webView, at: 0)
     var request = URLRequest(url: url)
+    if startsOnSefun { request.cachePolicy = .reloadIgnoringLocalCacheData }
     if let referer { request.setValue(referer.absoluteString, forHTTPHeaderField: "Referer") }
     webView.load(request)
     timer = Timer.scheduledTimer(withTimeInterval: 1.25, repeats: true) { [weak self] _ in
@@ -545,7 +550,7 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
     if let http = response.response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
        let url = http.url, hls || mediaType == "video/mp4" {
       decisionHandler(.cancel)
-      report(url, referer: webView.url, hls: hls)
+      report(url, referer: startsOnSefun ? Self.sefunReferer : webView.url, hls: hls)
     } else if response.isForMainFrame, let http = response.response as? HTTPURLResponse,
               let url = http.url, Self.isXfdmEpisode(url), http.statusCode >= 400 {
       decisionHandler(.cancel)
@@ -562,6 +567,12 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
       decisionHandler(.cancel)
       finish(FlutterError(code: "source_http_error", message: "MoonCI 返回 HTTP \(http.statusCode)",
                           details: nil))
+    } else if startsOnSefun, let http = response.response as? HTTPURLResponse,
+              http.statusCode >= 400,
+              (response.isForMainFrame || http.url?.host == Self.sefunReferer?.host) {
+      decisionHandler(.cancel)
+      finish(FlutterError(code: http.statusCode >= 500 ? "navigation_failed" : "source_http_error",
+                          message: "七色番播放页返回 HTTP \(http.statusCode)", details: nil))
     } else {
       decisionHandler(.allow)
     }
@@ -582,12 +593,18 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
 
   func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
     let page = message.frameInfo.request.url ?? webView.url
+    let sefunFrame = message.frameInfo.securityOrigin.host == Self.sefunReferer?.host
     if message.name == "KChanMedia", let media = message.body as? [String: Any] {
       let xfdm = media["xfdmPlayback"] as? Bool == true || media["xfdmStatus"] != nil
       var referer = page
-      if media["sefun"] as? Bool == true {
-        guard message.frameInfo.securityOrigin.host == "dp.no3acg.com" else { return }
-        referer = URL(string: "https://dp.no3acg.com/")
+      if startsOnSefun {
+        guard sefunFrame else { return }
+        if media["sefun"] as? Bool == true && media["unavailable"] as? Bool == true {
+          finish(FlutterError(code: "sefun_player_error", message: "七色番播放器暂未提供这一集的媒体地址",
+                              details: nil))
+          return
+        }
+        referer = Self.sefunReferer
       }
       if xfdm {
         guard message.frameInfo.securityOrigin.host.lowercased() == "next.xifanacg.com",
@@ -614,6 +631,7 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
       }
       return
     }
+    if startsOnSefun && (!sefunFrame || message.name != "KChanM3U8") { return }
     for value in text.split(whereSeparator: \.isNewline) {
       guard let url = networkURL(value.trimmingCharacters(in: .whitespaces), relativeTo: page)
       else { continue }
@@ -623,7 +641,7 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
       for candidate in candidates {
         let path = candidate.path.lowercased()
         if message.name == "KChanM3U8" || path.hasSuffix(".m3u8") || path.hasSuffix(".mp4") {
-          if report(candidate, referer: page,
+          if report(candidate, referer: startsOnSefun ? Self.sefunReferer : page,
                     hls: message.name == "KChanM3U8" || path.hasSuffix(".m3u8")) { return }
         }
       }

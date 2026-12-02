@@ -1116,9 +1116,11 @@ class PlayResolver {
           }
           return s;
         }
-      } on XfdmPlaybackRateLimit {
-        rethrow;
       } catch (e) {
+        if (e is XfdmPlaybackRateLimit ||
+            (e is ResolveException && iosPlayback && isSefunEpisode(target))) {
+          rethrow;
+        }
         kLog('[Resolver] WebView 尝试失败 ($target): $e');
       }
     }
@@ -1197,7 +1199,7 @@ class PlayResolver {
       if (held) ResolveGate.instance.release();
     }
     if (hit == null || hit.isEmpty) return null;
-    kLog('[Resolver] WebView（SPA 直入）命中: ${hit.url}');
+    kLog('[Resolver] WebView（SPA 直入）命中: ${Uri.tryParse(hit.url)?.host}');
     return ResolvedStream(
       url: hit.url,
       type: hit.type,

@@ -927,7 +927,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
           const SizedBox(height: 10),
           _metaLabel('追番状态'),
           const SizedBox(height: 3),
-          FavStatusBar(subject: subject, compact: true),
+          FavStatusBar(subject: subject, compact: true, liquidGlass: true),
         ],
       ],
     );
@@ -1311,7 +1311,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
                   style: Theme.of(context).textTheme.labelSmall?.copyWith(
                       fontSize: 10.5, letterSpacing: 1.2)),
               const SizedBox(width: 10),
-              FavStatusBar(subject: s, compact: true),
+              FavStatusBar(subject: s, compact: true, liquidGlass: true),
             ],
           ),
         ],

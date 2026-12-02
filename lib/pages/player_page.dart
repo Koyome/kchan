@@ -37,6 +37,7 @@ import '../api/resolver_platform.dart';
 import '../api/video_sources.dart' show PlayInfo;
 import '../api/window_ctl.dart' as windowCtl;
 import '../api/ios_webview_resolver.dart';
+import '../api/sefun_playback.dart';
 import '../api/xfdm_web_playback.dart';
 import '../models.dart';
 import '../store/local_store.dart';
@@ -1073,6 +1074,7 @@ class _PlayerPageState extends State<PlayerPage> {
   /// 供「自动跨源切换」按顺序找到下一个没试过的源）。
   final Set<String> _triedSources = {};
   bool _sourceRateLimited = false;
+  String? _sefunError;
 
   Future<void> _boot({
     String? overridePageUrl,
@@ -1094,6 +1096,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final pageUrl = overridePageUrl ?? _pageUrl;
     final rule = overrideRule ?? _rule;
     _sourceRateLimited = false;
+    _sefunError = null;
 
     if (freshAttempt) _triedSources.clear();
     if (rule != null) _triedSources.add(rule.name);
@@ -1146,7 +1149,8 @@ class _PlayerPageState extends State<PlayerPage> {
     final spaRule =
         rule.chapterMode == 'api' && !rule.chapterApiConfig.request.isEmpty;
     final fastIosSource = _isIos &&
-        (isDirectVideoSource(rule.name) || isXfdmPlayPage(pageUrl));
+        (isDirectVideoSource(rule.name) || isXfdmPlayPage(pageUrl) ||
+         isSefunEpisode(pageUrl));
     if (!ok && mounted && !_autoRetried && !spaRule && !fastIosSource &&
         !_sourceRateLimited) {
       _autoRetried = true;
@@ -1187,6 +1191,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Future<bool> _resolveAndPlayInner(KazumiRule rule, String pageUrl) async {
     final gen = _switchGen;
+    final sefun = _isIos && isSefunEpisode(pageUrl);
     _playStartSw = Stopwatch()..start();
     // 【v2.1.12】先看解析缓存：同一集重播直接复用直链，跳过整个解析。
     final ck = '${rule.name}|$pageUrl';
@@ -1194,7 +1199,8 @@ class _PlayerPageState extends State<PlayerPage> {
     if (cached != null) {
       final now = DateTime.now().millisecondsSinceEpoch;
       final expiry = cached.info.expiresAtMs;
-      if (now - cached.at < _resolveTtlMs &&
+      final ttl = sefun ? 45000 : _resolveTtlMs;
+      if (now - cached.at < ttl &&
           (expiry == null || now + 1500 < expiry)) {
         kLog('[播放] 命中解析缓存（${rule.name}），直接起播');
         var ok = false;
@@ -1256,6 +1262,10 @@ class _PlayerPageState extends State<PlayerPage> {
       }
       return false;
     } catch (e) {
+      if (sefun && e is ResolveException && _isCurrent(gen)) {
+        _sefunError = e.message;
+        setState(() => _statusText = e.message);
+      }
       debugPrint('[Player] 解析异常: $e');
       return false;
     } finally {
@@ -1278,7 +1288,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
     if (!stream.isEmpty) {
       final info = PlayInfo(
-        url: stream.mediaUrl,
+        url: sefun ? stream.url : stream.mediaUrl,
         type: stream.type,
         headers: stream.headers,
         expiresAtMs: stream.expiresAtMs,
@@ -1483,7 +1493,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final page = _pageUrl;
     final rule = _rule;
     final quickIosFailure = _isIos && page != null && rule != null &&
-        (isDirectVideoSource(rule.name) || isXfdmPlayPage(page));
+        (isDirectVideoSource(rule.name) || isXfdmPlayPage(page) || isSefunEpisode(page));
     final manual = _manualUrl ?? (sourceWait == null && !quickIosFailure &&
         page != null && rule != null ? await _safeManualPage(page, rule) : '');
     if (!_isCurrent(generation)) return;
@@ -1493,7 +1503,7 @@ class _PlayerPageState extends State<PlayerPage> {
     unawaited(_stopResolverWebView());
     setState(() {
       _stage = _Stage.failed;
-      _error = sourceWait ?? (_episodeAware ? '当前集暂时无法播放，请重试或切换线路。'
+      _error = sourceWait ?? _sefunError ?? (_episodeAware ? '当前集暂时无法播放，请重试或切换线路。'
           : '已自动尝试 ${_triedSources.length} 个播放源，均无法解析出可播地址。\n'
           '这些线路可能都需要网页播放器（防盗链），可换一部番或稍后重试。');
     });
@@ -1692,6 +1702,8 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Future<bool> _startPlaybackInternal(PlayInfo info, {required String via}) async {
     final gen = _switchGen;
+    final page = _pageUrl;
+    final sefun = _isIos && page != null && isSefunEpisode(page);
     // 【v1.9.4 兜底】这里是**所有起播路径的唯一入口**（正常解析、重新解析、
     // 换线路、跨源切换都汇总到这里），所以在这里再还原一次双重编码，
     // 保证无论从哪条路进来，交给播放器的地址都是干净的。
@@ -1703,7 +1715,7 @@ class _PlayerPageState extends State<PlayerPage> {
     // 这里统一补上 UA（规则自带 UA 优先），与预检保持一致。
     if (!_isIos) _currentInfo = info;
     info = PlayInfo(
-      url: info.expiresAtMs == null ? normalizeMediaUrl(info.url) : info.url,
+      url: info.expiresAtMs == null && !sefun ? normalizeMediaUrl(info.url) : info.url,
       type: info.type,
       expiresAtMs: info.expiresAtMs,
       headers: {
@@ -1814,7 +1826,7 @@ class _PlayerPageState extends State<PlayerPage> {
         proxyUrl = Uri.file(proxyUrl).toString();
       } catch (_) {}
     }
-    if (!widget.offline &&
+    if (!widget.offline && !sefun &&
         proxyUrl == info.url && Uri.tryParse(proxyUrl)?.scheme.startsWith('http') == true) {
       // 不走代理（如 .flv）：这时才需要自己跟随跳转
       final direct = await _followRedirects(info.url, info.headers);
@@ -1877,7 +1889,7 @@ class _PlayerPageState extends State<PlayerPage> {
         if (!_isCurrent(gen)) return false;
         kLog('[缓存] 回退直连播放');
         _cacheHandle = MediaCacheHandle(playUrl: info.url, directUrl: info.url);
-        final direct = await _followRedirects(info.url, info.headers);
+        final direct = sefun ? info.url : await _followRedirects(info.url, info.headers);
         if (!_isCurrent(gen)) return false;
         openedUrl = direct.isEmpty ? info.url : direct;
         controller = await VideoHandle.network(
@@ -2965,6 +2977,7 @@ class _PlayerPageState extends State<PlayerPage> {
   Future<void> _preloadNextEpisode(KazumiRule rule) async {
     if (_preloading || !mounted) return;
     if (_isIos && (isDirectVideoSource(rule.name) ||
+        rule.name == '7sefun' ||
         (_pageUrl != null && isXfdmPlayPage(_pageUrl!)))) {
       return;
     }
@@ -4197,7 +4210,7 @@ class _PlayerPageState extends State<PlayerPage> {
     if (!mobile) return 22;
     if (_isIos && isDirectVideoSource(rule.name)) return 16;
     if (rule.name.toLowerCase().contains('sorani')) return 20;
-    if (rule.name.toLowerCase().contains('7sefun')) return 15;
+    if (rule.name == '7sefun') return _isIos ? 26 : 15;
     if (rule.searchMode == 'api' && rule.chapterMode == 'api') return 16;
     return 12;
   }

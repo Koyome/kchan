@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert' show ascii;
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 
@@ -21,6 +23,7 @@ class IosWebViewResolver implements WebViewResolver {
   static const _channel = MethodChannel('me.koyome.kchan/ios_resolver');
   static int _nextRequest = 0;
   int? _request;
+  HttpClient? _mediaProbe;
   bool _closed = false;
 
   @override
@@ -37,21 +40,35 @@ class IosWebViewResolver implements WebViewResolver {
       final limited = XfdmPlaybackRateLimit.active;
       if (limited != null) throw limited;
     }
+    final sefun = isSefunEpisode(url);
     final watch = Stopwatch()..start();
-    Future<ResolvedStream> attempt(Duration budget) =>
-        _resolveOnce(url, referer, legacy, budget);
+    Future<ResolvedStream> attempt(Duration budget) async {
+      final stream = await _resolveOnce(url, referer, legacy, budget);
+      if (!sefun) return stream;
+      return _checkSefunMedia(stream, timeout - watch.elapsed);
+    }
+
     try {
       try {
-        return await attempt(timeout);
+        final initialBudget = sefun && timeout >= const Duration(seconds: 20)
+            ? timeout - const Duration(seconds: 7)
+            : timeout;
+        return await attempt(initialBudget);
       } on PlatformException catch (error) {
         final remaining = timeout - watch.elapsed;
-        if (_closed ||
-            remaining < const Duration(seconds: 2) ||
-            !const {
+        final retryable =
+            const {
               'navigation_failed',
               'terminated',
               'expired',
-            }.contains(error.code)) {
+            }.contains(error.code) ||
+            (sefun &&
+                const {
+                  'timeout',
+                  'sefun_player_error',
+                  'sefun_media_error',
+                }.contains(error.code));
+        if (_closed || remaining < const Duration(seconds: 2) || !retryable) {
           rethrow;
         }
         return await attempt(remaining);
@@ -67,6 +84,81 @@ class IosWebViewResolver implements WebViewResolver {
       }
       throw ResolveException(error.message ?? 'WKWebView 解析失败');
     }
+  }
+
+  Future<ResolvedStream> _checkSefunMedia(
+    ResolvedStream stream,
+    Duration remaining,
+  ) async {
+    if (_closed || remaining <= Duration.zero) {
+      throw const ResolveException('七色番解析已结束');
+    }
+    const maxWait = Duration(seconds: 4);
+    final budget = remaining < maxWait ? remaining : maxWait;
+    final client = HttpClient()..connectionTimeout = budget;
+    _mediaProbe = client;
+    try {
+      return await _probeSefunMedia(client, stream).timeout(budget);
+    } on Exception catch (error) {
+      if (error is PlatformException) rethrow;
+      throw PlatformException(
+        code: 'sefun_media_error',
+        message: '七色番媒体服务器暂时无法连接',
+      );
+    } finally {
+      if (identical(_mediaProbe, client)) _mediaProbe = null;
+      client.close(force: true);
+    }
+  }
+
+  static Future<ResolvedStream> _probeSefunMedia(
+    HttpClient client,
+    ResolvedStream stream,
+  ) async {
+    final original = Uri.parse(stream.url);
+    final request = await client.getUrl(original);
+    stream.headers.forEach((name, value) => request.headers.set(name, value));
+    request.headers.set(HttpHeaders.rangeHeader, 'bytes=0-63');
+    final response = await request.close();
+    final status = response.statusCode;
+    if (status != HttpStatus.ok && status != HttpStatus.partialContent) {
+      throw PlatformException(
+        code: status == HttpStatus.tooManyRequests
+            ? 'source_http_error'
+            : 'sefun_media_error',
+        message: '七色番媒体服务器返回 HTTP $status',
+      );
+    }
+
+    final mime = response.headers.contentType?.mimeType.toLowerCase() ?? '';
+    var hls = mime.contains('mpegurl');
+    var mp4 = mime == 'video/mp4';
+    if (!hls && !mp4) {
+      final bytes = <int>[];
+      await for (final chunk in response) {
+        bytes.addAll(chunk.take(12 - bytes.length));
+        if (bytes.length >= 12) break;
+      }
+      final prefix = ascii.decode(bytes, allowInvalid: true);
+      hls = prefix.startsWith('#EXTM3U');
+      mp4 = prefix.length >= 8 && prefix.substring(4, 8) == 'ftyp';
+    }
+    if (!hls && !mp4) {
+      throw PlatformException(
+        code: 'sefun_media_error',
+        message: '七色番未返回可播放的媒体',
+      );
+    }
+    final selected = response.redirects.fold(
+      original,
+      (uri, redirect) => uri.resolveUri(redirect.location),
+    );
+    return ResolvedStream(
+      url: selected.toString(),
+      type: hls ? 'application/x-mpegURL' : 'video/mp4',
+      headers: stream.headers,
+      via: stream.via,
+    );
   }
 
   Future<ResolvedStream> _resolveOnce(
@@ -136,6 +228,7 @@ class IosWebViewResolver implements WebViewResolver {
 
   Future<void> close() async {
     _closed = true;
+    _mediaProbe?.close(force: true);
     final request = _request;
     if (request != null) await _cancelRequest(request);
   }

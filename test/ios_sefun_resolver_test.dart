@@ -1,0 +1,132 @@
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:kchan/api/ios_webview_resolver.dart';
+import 'package:kchan/api/kazumi_rules.dart';
+import 'package:kchan/api/play_resolver.dart';
+import 'package:kchan/api/resolve_gate.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  HttpOverrides.global = null;
+  const channel = MethodChannel('me.koyome.kchan/ios_resolver');
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  const page = 'https://www.7sefun.top/vodplay/27092-1-1.html';
+  const referer = 'https://dp.no3acg.com/';
+  const rule = KazumiRule(
+    api: '4',
+    name: '7sefun',
+    baseURL: 'https://www.7sefun.top/',
+  );
+  late HttpServer cdn;
+  late Uri base;
+  late int loads;
+
+  Map<String, Object> result(String path) => {
+    'url': base.resolve(path).toString(),
+    'type': 'video/mp4',
+    'referer': referer,
+    'userAgent': 'Kchan WKWebView fixture',
+  };
+
+  setUp(() async {
+    ResolveGate.instance.resetForTest();
+    loads = 0;
+    cdn = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    base = Uri.http('127.0.0.1:${cdn.port}', '/');
+  });
+
+  tearDown(() async {
+    messenger.setMockMethodCallHandler(channel, null);
+    ResolveGate.instance.resetForTest();
+    await cdn.close(force: true);
+  });
+
+  test(
+    'refreshes a reported player error and verifies the signed media address',
+    () async {
+      final requests = <String>[];
+      cdn.listen((request) async {
+        requests.add(request.uri.toString());
+        expect(request.headers.value('range'), 'bytes=0-63');
+        expect(request.headers.value('referer'), referer);
+        expect(request.headers.value('user-agent'), 'Kchan WKWebView fixture');
+        request.response
+          ..statusCode = HttpStatus.partialContent
+          ..headers.contentType = ContentType('video', 'mp4')
+          ..add(const [0, 0, 0, 8, 102, 116, 121, 112]);
+        await request.response.close();
+      });
+      const media = '/media?token=keep%252Fexact';
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'cancel') return null;
+        expect(call.arguments['url'], page);
+        if (++loads == 1) throw PlatformException(code: 'sefun_player_error');
+        return result(media);
+      });
+      final stream = await PlayResolver(
+        webview: IosWebViewResolver(),
+        iosPlayback: true,
+      ).resolveEpisode(episodeUrl: page, rule: rule, download: true);
+      expect(loads, 2);
+      expect(requests, [media]);
+      expect(stream.url, base.resolve(media).toString());
+      expect(stream.type, 'video/mp4');
+    },
+  );
+
+  test(
+    'refreshes a rejected CDN link and recognizes an extensionless HLS response',
+    () async {
+      final requests = <String>[];
+      cdn.listen((request) async {
+        requests.add(request.uri.path);
+        if (request.uri.path == '/expired') {
+          request.response.statusCode = HttpStatus.forbidden;
+        } else {
+          request.response
+            ..headers.contentType = ContentType.binary
+            ..write('#EXTM3U\n#EXT-X-ENDLIST\n');
+        }
+        await request.response.close();
+      });
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'cancel') return null;
+        return result(++loads == 1 ? '/expired' : '/fresh');
+      });
+      final stream = await IosWebViewResolver().resolve(page, referer: referer);
+      expect(loads, 2);
+      expect(requests, ['/expired', '/fresh']);
+      expect(stream.url, base.resolve('/fresh').toString());
+      expect(stream.isHls, isTrue);
+    },
+  );
+
+  test('surfaces a rate limit without reopening the player', () async {
+    cdn.listen((request) async {
+      request.response.statusCode = HttpStatus.tooManyRequests;
+      await request.response.close();
+    });
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'cancel') return null;
+      loads++;
+      return result('/throttled');
+    });
+    await expectLater(
+      PlayResolver(
+        webview: IosWebViewResolver(),
+        iosPlayback: true,
+      ).resolveEpisode(episodeUrl: page, rule: rule),
+      throwsA(
+        isA<ResolveException>().having(
+          (e) => e.message,
+          'message',
+          contains('429'),
+        ),
+      ),
+    );
+    expect(loads, 1);
+  });
+}

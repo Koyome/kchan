@@ -29,5 +29,29 @@ const sefunMediaScript = r'''
     document.addEventListener(name, (event) => report(event.target), true);
   }
   document.querySelectorAll('video').forEach(report);
+  const ios = window.webkit?.messageHandlers?.KChanMedia;
+  if (!ios) return;
+
+  // The player can create its video after the initial DOMContentLoaded scan.
+  const started = new WeakMap();
+  const timer = setInterval(() => {
+    const videos = Array.from(document.querySelectorAll('video'));
+    for (const video of videos) {
+      const source = video.currentSrc || video.getAttribute('src') ||
+          video.querySelector('source[src]')?.src;
+      if (!source || started.get(video) === source) continue;
+      started.set(video, source);
+      video.defaultMuted = video.muted = video.playsInline = true;
+      video.play().catch(() => {});
+      report(video);
+    }
+    if (videos.some(video => video.currentSrc && !video.error)) return;
+    const message = document.body?.innerText || '';
+    if (message.includes('资源解析失败请稍后刷新重试') ||
+        message.includes('糟糕~解析失败')) {
+      clearInterval(timer);
+      ios.postMessage({sefun: true, unavailable: true});
+    }
+  }, 400);
 })();
 ''';

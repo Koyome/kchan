@@ -15,6 +15,7 @@ import 'danmaku_source.dart';
 import 'kazumi_rules.dart';
 import 'offline_media.dart';
 import 'play_resolver.dart';
+import 'sefun_playback.dart';
 import 'xfdm_web_playback.dart';
 
 class OfflineRequest {
@@ -433,7 +434,9 @@ class OfflineDownloads extends ChangeNotifier {
           );
           notifyListeners();
           pack = await media.save(
-            Uri.parse(stream.mediaUrl),
+            Uri.parse(
+              isSefunEpisode(next.request.page) ? stream.url : stream.mediaUrl,
+            ),
             stream.headers,
             draft,
             hls: stream.type.toLowerCase().contains('mpegurl'),
@@ -469,6 +472,7 @@ class OfflineDownloads extends ChangeNotifier {
         next.state = OfflineState.failed;
         next.error = switch (error) {
           OfflineMediaException() => error.message,
+          ResolveException() => error.message,
           XfdmPlaybackRateLimit() => error.toString(),
           FileSystemException() => '无法写入本机，请检查可用存储空间',
           _ => '暂时下载失败，请重试',
