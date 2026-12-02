@@ -894,7 +894,7 @@ class OfflineMedia {
     int size, {
     required bool knownLength,
   }) async {
-    await _validateMp4(part, size, knownLength);
+    await validateMp4(part, size, knownLength);
     _check();
     await part.rename(_file('video.mp4').path);
     _files['video.mp4'] = size;
@@ -954,7 +954,7 @@ class OfflineMedia {
     }
   }
 
-  static Future<void> _validateMp4(
+  static Future<void> validateMp4(
     File file,
     int length,
     bool knownLength,

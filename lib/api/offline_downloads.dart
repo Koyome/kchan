@@ -144,9 +144,9 @@ class OfflineDownloads extends ChangeNotifier {
   final _deleting = <OfflineItem>{};
   OfflineResolve? _resolve;
   Future<void>? _loaded;
-  Future<void>? _worker;
-  OfflineItem? _current;
-  OfflineCancel? _cancel;
+  static const _maxDownloads = 3;
+  final _running = <OfflineItem, ({OfflineCancel stop, Future<void> done})>{};
+  final _creating = <String>{};
   late Directory _root;
 
   List<OfflineItem> get items =>
@@ -155,7 +155,9 @@ class OfflineDownloads extends ChangeNotifier {
   void setResolver(OfflineResolve? resolver) {
     _resolve = resolver;
     if (resolver == null) {
-      if (_current case final item?) pause(item);
+      for (final item in _running.keys.toList()) {
+        pause(item);
+      }
       return;
     }
     _start();
@@ -211,22 +213,24 @@ class OfflineDownloads extends ChangeNotifier {
         }
         continue;
       }
+      if (!_creating.add(request.id)) continue;
       final folder = Directory('${_root.path}/${request.id}');
       final item = OfflineItem(request, folder);
       item._prepared = prepared[request.page];
-      _items[request.id] = item;
       try {
         await folder.create();
         final draft = File('${folder.path}/request.tmp');
         await draft.writeAsString(jsonEncode(request.toJson()), flush: true);
         await draft.rename('${folder.path}/request.json');
+        _items[request.id] = item;
         item.state = OfflineState.queued;
         added++;
       } catch (_) {
-        _items.remove(request.id);
         notifyListeners();
         _start();
         rethrow;
+      } finally {
+        _creating.remove(request.id);
       }
     }
     notifyListeners();
@@ -237,7 +241,7 @@ class OfflineDownloads extends ChangeNotifier {
   void pause(OfflineItem item) {
     if (!item.active && item.state != OfflineState.queued) return;
     item.state = OfflineState.paused;
-    if (identical(item, _current)) _cancel?.cancel();
+    _running[item]?.stop.cancel();
     notifyListeners();
   }
 
@@ -259,7 +263,7 @@ class OfflineDownloads extends ChangeNotifier {
     if (_items[item.request.id] != item || !_deleting.add(item)) return;
     try {
       pause(item);
-      if (identical(item, _current)) await _worker;
+      await _running[item]?.done;
       await _danmakuTasks[item];
       await _erase(item._directory);
       _items.remove(item.request.id);
@@ -358,29 +362,34 @@ class OfflineDownloads extends ChangeNotifier {
   }
 
   void _start() {
-    if (_worker != null ||
-        _resolve == null ||
-        !_items.values.any((item) => item.state == OfflineState.queued)) {
-      return;
+    final resolver = _resolve;
+    if (resolver == null) return;
+    for (final item in _items.values) {
+      if (_running.length >= _maxDownloads) break;
+      if (item.state != OfflineState.queued ||
+          _running.containsKey(item) ||
+          _deleting.contains(item)) {
+        continue;
+      }
+      final stop = OfflineCancel();
+      // Reserve the slot before the worker can notify listeners or await I/O.
+      final done =
+          Future<void>(() async {
+            if (!stop.cancelled) await _run(item, resolver, stop);
+          }).whenComplete(() {
+            _running.remove(item);
+            _start();
+          });
+      _running[item] = (stop: stop, done: done);
     }
-    _worker = Future<void>(_run).whenComplete(() {
-      _worker = null;
-      _start();
-    });
   }
 
-  Future<void> _run() async {
-    final next = _items.values
-        .where((item) => item.state == OfflineState.queued)
-        .firstOrNull;
-    final resolver = _resolve;
-    if (next == null || resolver == null) return;
-    final stop = OfflineCancel();
+  Future<void> _run(
+    OfflineItem next,
+    OfflineResolve resolver,
+    OfflineCancel stop,
+  ) async {
     final draft = Directory('${next._directory.path}/content.part');
-    _current = next;
-    _cancel = stop;
-    next.state = OfflineState.resolving;
-    notifyListeners();
     try {
       var prepared = next._prepared;
       next._prepared = null;
@@ -396,6 +405,7 @@ class OfflineDownloads extends ChangeNotifier {
         try {
           next.state = OfflineState.resolving;
           notifyListeners();
+          if (stop.cancelled) return;
           final stream = prepared ?? await resolver(next.request, stop);
           if (stop.cancelled) return;
           if (stream.isEmpty) {
@@ -471,8 +481,6 @@ class OfflineDownloads extends ChangeNotifier {
         // A later retry or app restart can clean up a failed staging directory.
       }
       stop.onCancel = null;
-      _cancel = null;
-      _current = null;
       notifyListeners();
     }
   }

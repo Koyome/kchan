@@ -22,6 +22,7 @@ class OfflineDownloadHost extends StatefulWidget {
 
 class _OfflineDownloadHostState extends State<OfflineDownloadHost> {
   WebViewController? _controller;
+  Future<void> _lastResolution = Future.value();
 
   @override
   void initState() {
@@ -35,7 +36,27 @@ class _OfflineDownloadHostState extends State<OfflineDownloadHost> {
     super.dispose();
   }
 
-  Future<ResolvedStream> _resolve(
+  Future<ResolvedStream> _resolve(OfflineRequest request, OfflineCancel stop) {
+    // The embedded browser belongs to one episode at a time. Media transfers
+    // continue independently once each episode has its URL and headers.
+    const empty = ResolvedStream(url: '');
+    if (stop.cancelled || !mounted) return Future.value(empty);
+    final cancelled = Completer<ResolvedStream>();
+    stop.onCancel = () {
+      if (!cancelled.isCompleted) cancelled.complete(empty);
+    };
+    final result = _lastResolution.then<ResolvedStream>((_) {
+      if (stop.cancelled || !mounted) return empty;
+      return _resolveEpisode(request, stop);
+    });
+    _lastResolution = result.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace _) {},
+    );
+    return Future.any([result, cancelled.future]);
+  }
+
+  Future<ResolvedStream> _resolveEpisode(
     OfflineRequest request,
     OfflineCancel stop,
   ) async {

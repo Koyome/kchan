@@ -12,6 +12,7 @@ import 'android_webview_resolver.dart'
         muteMediaScript,
         playerVarsScript;
 import 'play_resolver.dart';
+import 'sefun_playback.dart';
 import 'xfdm_web_playback.dart';
 
 /// A player-page-scoped client for the native WKWebView. Closing the client
@@ -85,6 +86,7 @@ class IosWebViewResolver implements WebViewResolver {
             'referer': referer,
             'timeoutMs': timeout.inMilliseconds,
             'startScript': [
+              if (isSefunEpisode(url)) sefunMediaScript,
               xfdmWebPlaybackScript,
               _mediaResponses,
               _muteBeforePlay,

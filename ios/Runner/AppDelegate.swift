@@ -382,8 +382,9 @@ private final class GlassButton: NSObject, FlutterPlatformView {
     container.backgroundColor = .clear
     container.overrideUserInterfaceStyle = values["dark"] as? Bool == true ? .dark : .light
 
-    // Keep the glass stable while UIKit highlights the foreground control.
-    let background = UIVisualEffectView(effect: UIGlassEffect(style: .regular))
+    let glass = UIGlassEffect(style: .regular)
+    glass.isInteractive = true
+    let background = UIVisualEffectView(effect: glass)
     background.isOpaque = false
     background.layer.cornerRadius = 24
     background.layer.cornerCurve = .continuous
@@ -407,7 +408,10 @@ private final class GlassButton: NSObject, FlutterPlatformView {
     }
     button.accessibilityLabel = values["label"] as? String
     button.translatesAutoresizingMaskIntoConstraints = false
+    let feedback = UIImpactFeedbackGenerator(style: .light)
+    button.addAction(UIAction { _ in feedback.prepare() }, for: .touchDown)
     button.addAction(UIAction { _ in
+      feedback.impactOccurred()
       channel.invokeMethod("press", arguments: nil)
     }, for: .touchUpInside)
     background.contentView.addSubview(button)
@@ -581,6 +585,10 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
     if message.name == "KChanMedia", let media = message.body as? [String: Any] {
       let xfdm = media["xfdmPlayback"] as? Bool == true || media["xfdmStatus"] != nil
       var referer = page
+      if media["sefun"] as? Bool == true {
+        guard message.frameInfo.securityOrigin.host == "dp.no3acg.com" else { return }
+        referer = URL(string: "https://dp.no3acg.com/")
+      }
       if xfdm {
         guard message.frameInfo.securityOrigin.host.lowercased() == "next.xifanacg.com",
               let playerPage = networkURL(media["page"] as? String),

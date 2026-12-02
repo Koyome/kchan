@@ -8,6 +8,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kchan/api/danmaku_source.dart';
 import 'package:kchan/api/kazumi_rules.dart';
+import 'package:kchan/api/media_cache.dart';
 import 'package:kchan/api/offline_downloads.dart';
 import 'package:kchan/api/offline_media.dart';
 import 'package:kchan/api/play_resolver.dart';
@@ -485,7 +486,11 @@ missing.ts
       final badItem = manager.items.firstWhere(
         (i) => i.request.line == broken.name,
       );
-      await _until(() => goodItem.state == OfflineState.ready);
+      await _until(
+        () =>
+            goodItem.state == OfflineState.ready &&
+            badItem.state == OfflineState.failed,
+      );
       expect(calls, [broken.name, good.name]);
       expect(goodItem.fraction, 1);
       expect(badItem.state, OfflineState.failed);
@@ -512,6 +517,95 @@ missing.ts
       expect(local.state, OfflineState.failed);
     },
   );
+  test(
+    'three media transfers overlap and paused or deleted tasks free a slot',
+    () async {
+      final release = Completer<void>();
+      final requested = <String>{};
+      serve = (request) async {
+        requested.add(request.uri.path);
+        await release.future;
+        try {
+          await _send(request, _movie());
+        } on HttpException {
+          // The client can close a paused or deleted request.
+        } on SocketException {
+          // The client can close a paused or deleted request.
+        }
+      };
+      addTearDown(() {
+        if (!release.isCompleted) release.complete();
+      });
+      final offline = OfflineDownloads(storage: () async => storage);
+      offline.setResolver(
+        (request, _) async =>
+            ResolvedStream(url: base.resolve(request.page).toString()),
+      );
+      final entries = [
+        for (var i = 1; i <= 5; i++)
+          _request(SourceFixture('线路 $i', '/$i.mp4')),
+      ];
+      expect(await offline.enqueue(entries), 5);
+      final items = offline.items.reversed.toList();
+      await _until(() => requested.length >= 3);
+      expect(requested, unorderedEquals(['/1.mp4', '/2.mp4', '/3.mp4']));
+      expect(
+        items.take(3).map((item) => item.state),
+        everyElement(OfflineState.downloading),
+      );
+      expect(
+        items.skip(3).map((item) => item.state),
+        everyElement(OfflineState.queued),
+      );
+
+      offline.pause(items[0]);
+      await _until(() => requested.contains('/4.mp4'));
+      expect(items[0].state, OfflineState.paused);
+      await offline.delete(items[1]);
+      await _until(() => requested.contains('/5.mp4'));
+      expect(offline.items, isNot(contains(items[1])));
+      expect(
+        items.skip(2).map((item) => item.state),
+        everyElement(OfflineState.downloading),
+      );
+      release.complete();
+      await _until(
+        () => items.skip(2).every((item) => item.state == OfflineState.ready),
+      );
+      offline.retry(items[0]);
+      await _until(() => items[0].state == OfflineState.ready);
+    },
+  );
+
+  test('only complete playable extensionless MP4s become cache hits', () async {
+    final cache = MediaCache.instance;
+    MediaCache.overrideDir = Directory('${storage.path}/cache');
+    MediaCache.enabled = true;
+    addTearDown(() async {
+      await cache.clear();
+      MediaCache.overrideDir = null;
+      MediaCache.enabled = false;
+    });
+    final movie = _movie();
+    serve = (request) => _send(
+      request,
+      request.uri.path == '/media' ? movie : utf8.encode('broken'),
+    );
+    final good = base.resolve('/media').toString();
+    final broken = base.resolve('/broken').toString();
+
+    final first = await cache.prepare(good, const {}, isMp4: true);
+    expect(first.playUrl, good);
+    expect(first.fileCacheKey, isNotNull);
+    await cache.prewarmFile(broken, const {}, isMp4: true);
+    expect(
+      (await cache.prepare(broken, const {}, isMp4: true)).playUrl,
+      broken,
+    );
+    await cache.prewarmFile(good, const {}, isMp4: true);
+    final cached = await cache.prepare(good, const {}, isMp4: true);
+    expect(await File(cached.playUrl).readAsBytes(), movie);
+  });
 }
 
 class SourceFixture {

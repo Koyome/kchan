@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../api/offline_downloads.dart';
 import '../api/play_resolver.dart';
+import 'solar_icon.dart';
 
 Future<void> showOfflineEpisodePicker(
   BuildContext context,
@@ -115,7 +116,10 @@ class _EpisodePickerState extends State<_EpisodePicker> {
               width: double.infinity,
               child: FilledButton.icon(
                 onPressed: _selected.isEmpty || _saving ? null : _save,
-                icon: const Icon(Icons.download_rounded),
+                icon: const SolarIcon(
+                  'download-minimalistic',
+                  fallback: Icons.download_rounded,
+                ),
                 label: Text(_saving ? '正在添加…' : '下载 ${_selected.length} 集'),
               ),
             ),

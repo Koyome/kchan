@@ -41,6 +41,7 @@ import 'pages/me_page.dart';
 import 'pages/settings_page.dart';
 import 'widgets/offline_download_host.dart';
 import 'widgets/solar_icon.dart';
+import 'widgets/ios_glass_icon_button.dart';
 
 
 /// 【诊断】同步落盘的**启动阶段追踪**（异步 IOSink 在原生崩溃时会丢数据，
@@ -469,6 +470,7 @@ class KChanApp extends StatelessWidget {
         final target = _e2ePage();
         return MaterialApp(
           title: 'K酱',
+          navigatorObservers: [if (useIosPresentation) iosGlassRoutes],
           debugShowCheckedModeBanner: false,
           theme: K.light(),
           darkTheme: K.dark(),

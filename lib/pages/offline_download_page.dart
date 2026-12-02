@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../api/offline_downloads.dart';
 import '../api/offline_media.dart';
+import '../widgets/solar_icon.dart';
 import '../widgets/ios_glass_icon_button.dart';
 import 'player_page.dart';
 
@@ -186,20 +187,20 @@ class _OfflineRow extends StatelessWidget {
                 onPressed: play,
                 tooltip: '播放',
                 symbol: 'play.fill',
-                icon: const Icon(Icons.play_arrow_rounded),
+                icon: const SolarIcon('play-circle', fallback: Icons.play_arrow_rounded),
               )
             else if (canPause)
               IconButton(
                 onPressed: () => OfflineDownloads.instance.pause(item),
                 tooltip: '暂停',
-                icon: const Icon(Icons.pause_rounded),
+                icon: const SolarIcon('pause-circle', fallback: Icons.pause_rounded),
               )
             else if (canRetry)
               IosGlassIconButton(
                 onPressed: () => OfflineDownloads.instance.retry(item),
                 tooltip: '重新下载',
                 symbol: 'arrow.clockwise',
-                icon: const Icon(Icons.refresh_rounded),
+                icon: const SolarIcon('refresh', fallback: Icons.refresh_rounded),
               ),
             if (ready && !item.danmakuSaved && !item.downloadingDanmaku)
               IosGlassIconButton(
@@ -207,12 +208,12 @@ class _OfflineRow extends StatelessWidget {
                     OfflineDownloads.instance.downloadDanmaku(item),
                 tooltip: '补下弹幕',
                 symbol: 'text.bubble',
-                icon: const Icon(Icons.chat_bubble_outline_rounded),
+                icon: const SolarIcon('chat-round', fallback: Icons.chat_bubble_outline_rounded),
               ),
             IconButton(
               onPressed: delete,
               tooltip: '删除',
-              icon: const Icon(Icons.delete_outline),
+              icon: const SolarIcon('trash-bin', fallback: Icons.delete_outline),
             ),
           ],
         ),

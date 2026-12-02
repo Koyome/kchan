@@ -1551,6 +1551,7 @@ class _PlayerPageState extends State<PlayerPage> {
     }
     // 清掉上一集/上一条线路的缓存状态，避免进度条串台
     // （v2.2.0：广告区间已不在播放器侧，无需清理）
+    if (_rule?.name == '7sefun') _cachePlayedMp4();
     _cacheHandle = null;
     _cachedRanges.value = const [];
     _currentPlayUrl = null;
@@ -2749,8 +2750,12 @@ class _PlayerPageState extends State<PlayerPage> {
       return MediaCacheHandle(playUrl: info.url, directUrl: info.url);
     }
     try {
-      final h = await MediaCache.instance
-          .prepare(info.url, info.headers, isHls: info.isHls);
+      final h = await MediaCache.instance.prepare(
+        info.url,
+        info.headers,
+        isHls: info.isHls,
+        isMp4: _rule?.name == '7sefun' && info.type == 'video/mp4',
+      );
       if (h.proxied) {
         kLog('[缓存] 走本地代理（分片将落盘）: ${info.url.split('?').first}');
         PlaybackProbe.log('CACHE',
@@ -3947,20 +3952,7 @@ class _PlayerPageState extends State<PlayerPage> {
     // 【v2.1.16】mp4 整片缓存改到「离开播放页之后」再跑：
     // 实测在播时预取会把 CDN 带宽抢走，位置 60 秒只前进 11 秒（用户说的「很卡」）。
     // 离开页面后延迟 15 秒再开始（等上一条播放连接彻底释放），限速 1MB/s。
-    if (_episodeAware &&
-        MediaCache.enabled &&
-        _cacheHandle?.fileCacheKey != null &&
-        _currentPlayUrl != null) {
-      final warmUrl = _currentPlayUrl!;
-      final warmHeaders = _currentPlayHeaders;
-      unawaited(Future<void>.delayed(const Duration(seconds: 15), () async {
-        await MediaCache.instance.prewarmFile(
-          warmUrl,
-          warmHeaders,
-          maxSpeed: 1 * 1024 * 1024,
-        );
-      }));
-    }
+    _cachePlayedMp4();
 
     _controller?.dispose();
     _danmakuGeneration++;
@@ -4210,6 +4202,28 @@ class _PlayerPageState extends State<PlayerPage> {
     return 12;
   }
 
+  void _cachePlayedMp4() {
+    final sefun = _rule?.name == '7sefun';
+    final handle = _cacheHandle;
+    if ((!_episodeAware && !(_isIos && sefun)) ||
+        !MediaCache.enabled ||
+        handle == null ||
+        handle.fileCacheKey == null ||
+        widget.offline) {
+      return;
+    }
+    final headers = _currentPlayHeaders;
+    unawaited(Future<void>.delayed(const Duration(seconds: 15), () {
+      return MediaCache.instance.prewarmFile(
+        handle.directUrl,
+        headers,
+        isMp4: sefun,
+        maxBytes: sefun ? MediaCache.capBytes : 400 * 1024 * 1024,
+        maxSpeed: 1024 * 1024,
+      );
+    }));
+  }
+
   /// 解析开始 → 6 秒还没结果就把 WebView 露出来（等用户点一下）
 
   Widget _episodeStrip(BuildContext context) {
@@ -4245,7 +4259,7 @@ class _PlayerPageState extends State<PlayerPage> {
                   onPressed: () => _showLineDownloads(
                     context, _rule, _lines, _lineIndex, eps,
                   ),
-                  icon: const Icon(Icons.download_outlined),
+                  icon: const SolarIcon('download-minimalistic', fallback: Icons.download_outlined),
                 ),
               if (_canDownloadEpisodes) const SizedBox(width: 6),
               IosGlassIconButton(
@@ -5531,7 +5545,7 @@ class _EpisodePanelState extends State<_EpisodePanel> {
                     tooltip: '下载当前线路',
                     symbol: 'arrow.down.to.line',
                     onPressed: () => widget.onDownload!(context, cur, _source, eps),
-                    icon: const Icon(Icons.download_outlined),
+                    icon: const SolarIcon('download-minimalistic', fallback: Icons.download_outlined),
                   ),
               ],
             ),

@@ -32,6 +32,7 @@ import 'package:http/http.dart' as http;
 
 import 'kazumi_rules.dart';
 import 'xfdm_web_playback.dart';
+import 'sefun_playback.dart';
 
 /// JS 反爬闸门钩子（由 Flutter 侧 js_gate.dart 注入）。
 ///
@@ -1316,8 +1317,9 @@ class PlayResolver {
     // 还会把 WebView 的超时预算吃光。这类源直接进 WebView。
     final apiChapterSpa =
         rule.usesApiChapter && !rule.chapterApiConfig.request.isEmpty;
-    if (apiChapterSpa || (fastPage && isXfdmPlayPage(episodeUrl))) {
-      kLog('[Resolver] 分集走 API 的 SPA 源：跳过纯 HTTP 探测');
+    if (apiChapterSpa || (fastPage && isXfdmPlayPage(episodeUrl)) ||
+        (rule.name == '7sefun' && isSefunEpisode(episodeUrl))) {
+      kLog('[Resolver] 直接加载当前集播放器');
 
       final hit = await _webviewOnly(rule, episodeUrl, referer,
           legacy: legacy, timeout: webviewTimeout, background: background);

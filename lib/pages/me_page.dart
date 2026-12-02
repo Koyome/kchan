@@ -173,7 +173,7 @@ class _MePageState extends State<MePage> with WidgetsBindingObserver {
             Card(
               clipBehavior: Clip.antiAlias,
               child: ListTile(
-                leading: const Icon(Icons.download_outlined),
+                leading: const SolarIcon('download-minimalistic', fallback: Icons.download_outlined),
                 title: const Text('离线下载'),
                 trailing: Icon(Icons.chevron_right_rounded, color: colors.onSurfaceVariant),
                 onTap: () => _openModule(const OfflineDownloadPage()),
@@ -313,7 +313,7 @@ class _MePageState extends State<MePage> with WidgetsBindingObserver {
                 IconButton(
                   tooltip: '账号设置',
                   onPressed: _openProfile,
-                  icon: const Icon(Icons.settings_outlined, size: 20),
+                  icon: const SolarIcon('settings', fallback: Icons.settings_outlined, size: 20),
                 )
               else
                 FilledButton(
@@ -400,7 +400,7 @@ class _MePageState extends State<MePage> with WidgetsBindingObserver {
                         height: 14,
                         child: KLoadingMark(strokeWidth: 1.8, label: '正在同步'),
                       )
-                    : const Icon(Icons.sync, size: 17),
+                    : const SolarIcon('refresh', fallback: Icons.sync, size: 17),
               ),
             ],
           ),

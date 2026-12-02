@@ -51,6 +51,7 @@ import 'package:path_provider/path_provider.dart';
 import 'ad_detect.dart';
 import 'ad_probe.dart';
 import 'ad_trace_playlist.dart';
+import 'offline_media.dart' show OfflineMedia, OfflineMediaException;
 import 'diag_log.dart' show kLog;
 import '../store/local_store.dart';
 import 'playback_probe.dart';
@@ -446,6 +447,7 @@ class MediaCache {
     String url,
     Map<String, String> headers, {
     bool isHls = false,
+    bool isMp4 = false,
   }) async {
     if (!enabled) {
       return MediaCacheHandle(playUrl: url, directUrl: url);
@@ -457,7 +459,7 @@ class MediaCache {
     final playlistish = isHls || _looksPlaylist(url);
     // 【v2.1.16】mp4 直链也接管：这类源（7sefun / DM84 等）换线路、
     // 重新进入都要从头下载，是「很卡、没缓存」的主要来源。
-    if (!playlistish && !_looksMp4(url)) {
+    if (!playlistish && !isMp4 && !_looksMp4(url)) {
       return MediaCacheHandle(playUrl: url, directUrl: url);
     }
     if (!await ensureStarted()) {
@@ -2007,6 +2009,7 @@ class MediaCache {
 
   /// 完整缓存的文件（大小与记录的 total 一致才算完整）
   File? _completeFileOf(String key) {
+    if (_prewarming.contains(key)) return null;
     final d = _dir;
     if (d == null) return null;
     final f = File('${d.path}/$key');
@@ -2014,7 +2017,7 @@ class MediaCache {
     final total = _fileTotals[key];
     if (total == null) return null;
     final len = f.lengthSync();
-    if (len < total) {
+    if (len != total) {
       // 之前写到一半（例如用户退出）→ 当作前缀，继续用；这里不算完整
       _fileSizes[key] = len;
       return null;
@@ -2029,11 +2032,12 @@ class MediaCache {
   Future<void> prewarmFile(
     String url,
     Map<String, String> headers, {
+    bool isMp4 = false,
     int maxBytes = 400 * 1024 * 1024,
     int maxSpeed = 2 * 1024 * 1024, // 2MB/s，别把正在播的视频挤干
   }) async {
     if (!enabled) return;
-    if (!_looksMp4(url)) return;
+    if (!isMp4 && !_looksMp4(url)) return;
     if (!await ensureStarted()) return;
     final key = _fileNameFor(url);
     if (_completeFileOf(key) != null) return;
@@ -2045,7 +2049,9 @@ class MediaCache {
     File? part;
     try {
       // 已下载的前缀继续续传
-      final base = _fileSizes[key] ?? 0;
+      final target = File('${_dir!.path}/$key');
+      final previousLength = await target.exists() ? await target.length() : 0;
+      var base = previousLength;
       final req = await client.getUrl(Uri.parse(url));
       headers.forEach((k, v) {
         try {
@@ -2060,22 +2066,21 @@ class MediaCache {
       }
       int? total;
       final cr = resp.headers.value('content-range');
-      if (cr != null) {
-        final m = RegExp(r'/\s*(\d+)').firstMatch(cr);
-        if (m != null) total = int.tryParse(m.group(1)!);
-      } else if (resp.contentLength > 0) {
-        total = base + resp.contentLength;
-      }
-      if (total != null) {
-        _fileTotals[key] = total;
-        await _writeTotal(key, total);
-        if (total > maxBytes) {
-          kLog('[缓存] mp4 太大（${(total / 1024 / 1024).toStringAsFixed(0)}MB），不预取');
-          await resp.drain<void>().catchError((_) {});
+      if (resp.statusCode == 206) {
+        final range = RegExp(r'^bytes (\d+)-(\d+)/(\d+)$').firstMatch(cr ?? '');
+        if (range == null || int.tryParse(range[1]!) != base) return;
+        total = int.tryParse(range[3]!);
+        if (total == null ||
+            int.parse(range[2]!) >= total ||
+            (base > 0 && total != _fileTotals[key])) {
           return;
         }
+      } else {
+        // A full response replaces any older prefix.
+        base = 0;
+        if (resp.contentLength > 0) total = resp.contentLength;
       }
-      final target = File('${_dir!.path}/$key');
+      if (total == null || total > maxBytes) return;
       if (base == 0) {
         part = File('${_dir!.path}/$key.part');
         sink = part.openWrite();
@@ -2084,22 +2089,15 @@ class MediaCache {
       }
       var got = base;
       final sw = Stopwatch()..start();
-      var skip = (base > 0 && resp.statusCode == 200) ? base : 0;
       await for (final chunk in resp) {
-        var data = chunk;
-        if (skip > 0) {
-          if (data.length <= skip) {
-            skip -= data.length;
-            continue;
-          }
-          data = data.sublist(skip);
-          skip = 0;
+        if (got + chunk.length > total) {
+          throw const FormatException('MP4 length mismatch');
         }
-        sink.add(data);
-        got += data.length;
+        sink.add(chunk);
+        got += chunk.length;
         _fileSizes[key] = got;
         // 限速：按已用时间补足睡眠
-        final wantMs = got * 1000 ~/ maxSpeed;
+        final wantMs = (got - base) * 1000 ~/ maxSpeed;
         final elapsed = sw.elapsedMilliseconds;
         if (wantMs > elapsed) {
           await Future<void>.delayed(Duration(milliseconds: wantMs - elapsed));
@@ -2108,11 +2106,27 @@ class MediaCache {
       }
       await sink.close();
       sink = null;
+      if (got == total) {
+        try {
+          await OfflineMedia.validateMp4(part ?? target, total, true);
+        } on OfflineMediaException {
+          if (part == null) {
+            await target.delete();
+            _fileSizes.remove(key);
+            if (_have.remove(key)) _totalBytes -= previousLength;
+          }
+          rethrow;
+        }
+      }
       if (part != null) {
         await part.rename(target.path);
         part = null;
       }
+      _fileTotals[key] = total;
+      await _writeTotal(key, total);
+      _totalBytes += got - (_have.contains(key) ? previousLength : 0);
       _have.add(key);
+      unawaited(_evictIfNeeded());
       kLog('[缓存] mp4 预取完成 ${(got / 1024 / 1024).toStringAsFixed(1)}MB '
           '→ ${_baseName(target.path)}');
     } catch (e) {
@@ -2122,6 +2136,13 @@ class MediaCache {
         await sink?.close();
       } catch (_) {}
       client.close(force: true);
+      if (part != null) {
+        try {
+          await part.delete();
+        } on FileSystemException {
+          // Staging file may have been removed by a cache cleanup.
+        }
+      }
       _prewarming.remove(key);
     }
   }

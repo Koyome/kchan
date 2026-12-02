@@ -1,0 +1,33 @@
+bool isSefunEpisode(String value) {
+  final uri = Uri.tryParse(value);
+  return uri != null &&
+      uri.scheme == 'https' &&
+      uri.userInfo.isEmpty &&
+      (uri.host == 'www.7sefun.top' || uri.host == '7sefun.top') &&
+      RegExp(r'^/vodplay/\d+-\d+-\d+\.html$').hasMatch(uri.path);
+}
+
+// Read the media selected by the site's embedded player.
+const sefunMediaScript = r'''
+(() => {
+  if (location.origin !== 'https://dp.no3acg.com' || window.__kchanSefun) return;
+  window.__kchanSefun = true;
+  const report = (video) => {
+    if (!(video instanceof HTMLVideoElement) || !video.currentSrc) return;
+    const url = new URL(video.currentSrc, location.href);
+    if (!/^https?:$/.test(url.protocol) || url.username || url.password) return;
+    const type = Array.from(video.querySelectorAll('source')).find(
+      (source) => source.src === video.currentSrc)?.type || video.getAttribute('type') || '';
+    const hls = /\.m3u8$/i.test(url.pathname) || /mpegurl/i.test(type);
+    const media = {sefun: true, url: url.href, page: location.origin + '/',
+      type: hls ? 'application/x-mpegURL' : 'video/mp4'};
+    const ios = window.webkit?.messageHandlers?.KChanMedia;
+    if (ios) ios.postMessage(media);
+    else window.KChanMedia?.postMessage(JSON.stringify(media));
+  };
+  for (const name of ['loadstart', 'loadedmetadata', 'playing']) {
+    document.addEventListener(name, (event) => report(event.target), true);
+  }
+  document.querySelectorAll('video').forEach(report);
+})();
+''';

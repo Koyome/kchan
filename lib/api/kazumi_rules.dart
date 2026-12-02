@@ -1280,7 +1280,6 @@ class RuleRegistry {
     //   moonci 4576ms  ⚠️ 可用但慢，排在最后
     //   gpjda/sorani  本客户端历史命中率高，保留
     //
-    // 已从默认移除：7sefun / DM84（本轮实测搜索 0 结果）
     // ══════════════════════════════════════════════════════════════════
     // 【v2.2.0 · 实测淘汰，别再往默认里加】
     //  9ciyuan：搜索页 200 但**一条结果链接都没有**（结果靠 JS/接口异步加载），
@@ -1311,6 +1310,7 @@ class RuleRegistry {
     //     且最终 0 条（站点对移动端/WebView 不友好）→ **不默认启用**，
     //     需要时在「设置 → 线路」里手动打开。
     'xfdmnext',
+    '7sefun',
   ];
 
   /// 首屏「优先聚合」的源数量上限。
@@ -1338,9 +1338,7 @@ class RuleRegistry {
         if (m is! Map) continue;
         final rule = KazumiRule.fromJson(m.cast<String, dynamic>());
         if (rule.name.isEmpty) continue;
-        // 【v2.1.19】用户要求下线这两条（mgnacg 是加密第三方播放器，
-        // 7sefun 反爬+加密，实测都拿不到稳定直链，留着只会浪费解析时间）
-        if (rule.name == 'mgnacg' || rule.name == '7sefun') continue;
+        if (rule.name == 'mgnacg') continue;
         if (rule.requiresNewerClient) continue;
         final hasSearch = rule.searchURL.trim().isNotEmpty ||
             (rule.usesApiSearch && !rule.searchApiConfig.request.isEmpty);
