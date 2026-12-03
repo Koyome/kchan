@@ -15,6 +15,7 @@ import '../widgets/remote_announcement.dart';
 import '../widgets/update_prompt.dart';
 import '../api/subject_scores.dart';
 import '../widgets/common.dart';
+import '../widgets/ios_glass_icon_button.dart';
 import '../widgets/loading.dart';
 import 'detail_page.dart';
 
@@ -202,6 +203,55 @@ class _HomePageState extends State<HomePage> {
   static String _dateLabel(DateTime date) =>
       '${date.year}年${date.month}月${date.day}日';
 
+  Widget _seasonPicker() {
+    final label = '${_season.year}年${_seasonLabels[_quarter(_season)]}';
+    const icon = Icon(Icons.expand_more_rounded, size: 20);
+    final fallback = TextButton.icon(
+      onPressed: _pickSeason,
+      icon: icon,
+      iconAlignment: IconAlignment.end,
+      label: Text(label, style: Theme.of(context).textTheme.titleLarge),
+    );
+    if (!useIosPresentation) return fallback;
+    final latest = _seasonStart(DateTime.now());
+    return IosGlassIconButton(
+      symbol: 'chevron.down',
+      tooltip: '选择放送季度 · $label',
+      icon: icon,
+      caption: label,
+      width: 144,
+      fallback: fallback,
+      menuItems: [
+        if (!_isCurrentSeason)
+          (
+            id: latest.year * 4 + _quarter(latest),
+            title: '回到本季',
+            symbol: 'arrow.uturn.backward',
+            selected: false,
+          ),
+      ],
+      menuGroups: [
+        for (var year = latest.year; year >= 2001; year--)
+          (
+            title: '$year 年',
+            items: [
+              for (var q = 0; q <= (year == latest.year ? _quarter(latest) : 3); q++)
+                (
+                  id: year * 4 + q,
+                  title: _seasonLabels[q],
+                  symbol: '',
+                  selected: year == _season.year && q == _quarter(_season),
+                ),
+            ],
+          ),
+      ],
+      onMenuSelected: (id) {
+        final season = DateTime(id ~/ 4, (id % 4) * 3 + 1);
+        if (season != _season) unawaited(_load(season: season));
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final android = useMobilePresentation;
@@ -235,15 +285,7 @@ class _HomePageState extends State<HomePage> {
         children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 4, 16, 0),
-            child: TextButton.icon(
-              onPressed: _pickSeason,
-              icon: const Icon(Icons.expand_more_rounded, size: 20),
-              iconAlignment: IconAlignment.end,
-              label: Text(
-                '${_season.year}年${_seasonLabels[_quarter(_season)]}',
-                style: Theme.of(context).textTheme.titleLarge,
-              ),
-            ),
+            child: _seasonPicker(),
           ),
           _weekTabs(),
           Expanded(

@@ -11,6 +11,7 @@ typedef IosGlassMenuItem = ({
   String symbol,
   bool selected,
 });
+typedef IosGlassMenuGroup = ({String title, List<IosGlassMenuItem> items});
 
 class IosGlassRouteObserver extends NavigatorObserver {
   final visible = ValueNotifier<Route<dynamic>?>(null);
@@ -54,18 +55,26 @@ class IosGlassIconButton extends StatefulWidget {
     required this.symbol,
     required this.tooltip,
     required this.icon,
-    required this.onPressed,
+    this.onPressed,
     this.caption,
+    this.width,
+    this.fallback,
+    this.enabled = true,
     this.menuItems = const [],
+    this.menuGroups = const [],
     this.onMenuSelected,
   });
 
   final String symbol;
   final String tooltip;
   final Widget icon;
-  final VoidCallback onPressed;
+  final VoidCallback? onPressed;
   final String? caption;
+  final double? width;
+  final Widget? fallback;
+  final bool enabled;
   final List<IosGlassMenuItem> menuItems;
+  final List<IosGlassMenuGroup> menuGroups;
   final ValueChanged<int>? onMenuSelected;
 
   @override
@@ -90,6 +99,13 @@ class _IosGlassIconButtonState extends State<IosGlassIconButton> {
     }
   }
 
+  static Map<String, Object> _menuItem(IosGlassMenuItem item) => {
+    'id': item.id,
+    'title': item.title,
+    'symbol': item.symbol,
+    'selected': item.selected,
+  };
+
   @override
   void dispose() {
     _channel?.setMethodCallHandler(null);
@@ -99,20 +115,23 @@ class _IosGlassIconButtonState extends State<IosGlassIconButton> {
   @override
   Widget build(BuildContext context) {
     final caption = widget.caption;
-    final fallback = caption == null
-        ? IconButton(
-            tooltip: widget.tooltip,
-            icon: widget.icon,
-            onPressed: widget.onPressed,
-          )
-        : Tooltip(
-            message: widget.tooltip,
-            child: TextButton.icon(
-              onPressed: widget.onPressed,
-              icon: widget.icon,
-              label: Text(caption),
-            ),
-          );
+    final press = widget.enabled ? widget.onPressed : null;
+    final fallback =
+        widget.fallback ??
+        (caption == null
+            ? IconButton(
+                tooltip: widget.tooltip,
+                icon: widget.icon,
+                onPressed: press,
+              )
+            : Tooltip(
+                message: widget.tooltip,
+                child: TextButton.icon(
+                  onPressed: press,
+                  icon: widget.icon,
+                  label: Text(caption),
+                ),
+              ));
     if (!useIosPresentation) return fallback;
 
     final route = ModalRoute.of(context);
@@ -122,7 +141,7 @@ class _IosGlassIconButtonState extends State<IosGlassIconButton> {
       builder: (_, snapshot) {
         if (snapshot.data != true) return fallback;
         return SizedBox(
-          width: caption == null ? 48 : 96,
+          width: widget.width ?? (caption == null ? 48 : 96),
           height: 48,
           child: ValueListenableBuilder<Route<dynamic>?>(
             valueListenable: iosGlassRoutes.visible,
@@ -137,21 +156,29 @@ class _IosGlassIconButtonState extends State<IosGlassIconButton> {
                   widget.tooltip,
                   caption,
                   dark,
+                  widget.enabled,
                   Object.hashAll(widget.menuItems),
+                  Object.hashAll(
+                    widget.menuGroups.map(
+                      (group) =>
+                          Object.hash(group.title, Object.hashAll(group.items)),
+                    ),
+                  ),
                 )),
                 viewType: _view,
                 creationParams: {
                   'symbol': widget.symbol,
                   'label': widget.tooltip,
                   if (caption != null) 'caption': caption,
-                  if (widget.menuItems.isNotEmpty)
+                  'enabled': widget.enabled,
+                  if (widget.menuItems.isNotEmpty ||
+                      widget.menuGroups.isNotEmpty)
                     'menu': [
-                      for (final item in widget.menuItems)
+                      for (final item in widget.menuItems) _menuItem(item),
+                      for (final group in widget.menuGroups)
                         {
-                          'id': item.id,
-                          'title': item.title,
-                          'symbol': item.symbol,
-                          'selected': item.selected,
+                          'title': group.title,
+                          'children': group.items.map(_menuItem).toList(),
                         },
                     ],
                   'dark': dark,
@@ -163,15 +190,20 @@ class _IosGlassIconButtonState extends State<IosGlassIconButton> {
                   _channel = MethodChannel('$_view/$id')
                     ..setMethodCallHandler((call) async {
                       if (!mounted ||
+                          !widget.enabled ||
                           !identical(iosGlassRoutes.visible.value, route)) {
                         return;
                       }
                       if (call.method == 'press') {
-                        widget.onPressed();
+                        widget.onPressed?.call();
                       } else if (call.method == 'selectMenu' &&
                           call.arguments is int) {
                         final id = call.arguments as int;
-                        if (widget.menuItems.any((item) => item.id == id)) {
+                        if (widget.menuItems.any((item) => item.id == id) ||
+                            widget.menuGroups.any(
+                              (group) =>
+                                  group.items.any((item) => item.id == id),
+                            )) {
                           widget.onMenuSelected?.call(id);
                         }
                       }

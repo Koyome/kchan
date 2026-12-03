@@ -14,6 +14,7 @@ import '../models.dart';
 import '../api/subject_scores.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import '../widgets/ios_glass_icon_button.dart';
 import '../widgets/loading.dart';
 import 'detail_page.dart';
 
@@ -179,6 +180,34 @@ class _PopularPageState extends State<PopularPage> {
   Widget _appBar() {
     final theme = Theme.of(context);
     final title = _tag.isEmpty ? '热门番组' : _tag;
+    const tags = ['', ...kDefaultAnimeTags];
+    final tagMenu = PopupMenuButton<String>(
+      tooltip: '选择标签',
+      enabled: !_loading,
+      onSelected: _selectTag,
+      itemBuilder: (_) => [
+        for (final tag in tags) _tagItem(tag, tag.isEmpty ? '热门番组' : tag),
+      ],
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Flexible(
+            child: Text(
+              title,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.headlineMedium?.copyWith(
+                fontFamily: K.serifFamily,
+                fontFamilyFallback: K.serifFallback,
+                fontWeight: FontWeight.w700,
+                fontSize: 26,
+              ),
+            ),
+          ),
+          const SizedBox(width: 4),
+          Icon(Icons.keyboard_arrow_down, size: 24, color: theme.iconTheme.color),
+        ],
+      ),
+    );
     return SliverAppBar(
       pinned: true,
       stretch: true,
@@ -192,35 +221,27 @@ class _PopularPageState extends State<PopularPage> {
           alignment: Alignment.centerLeft,
           child: Padding(
             padding: const EdgeInsets.only(left: 16, right: 60, bottom: 4),
-            child: PopupMenuButton<String>(
-              tooltip: '选择标签',
-              enabled: !_loading,
-              onSelected: _selectTag,
-              itemBuilder: (_) => [
-                _tagItem('', '热门番组'),
-                for (final t in kDefaultAnimeTags) _tagItem(t, t),
-              ],
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Flexible(
-                    child: Text(
-                      title,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.headlineMedium?.copyWith(
-                        fontFamily: K.serifFamily,
-                        fontFamilyFallback: K.serifFallback,
-                        fontWeight: FontWeight.w700,
-                        fontSize: 26,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 4),
-                  Icon(Icons.keyboard_arrow_down,
-                      size: 24, color: theme.iconTheme.color),
-                ],
-              ),
-            ),
+            child: useIosPresentation
+                ? IosGlassIconButton(
+                    symbol: 'chevron.down',
+                    tooltip: '选择标签 · $title',
+                    icon: const Icon(Icons.keyboard_arrow_down),
+                    caption: title,
+                    width: 128,
+                    fallback: tagMenu,
+                    enabled: !_loading,
+                    menuItems: [
+                      for (var i = 0; i < tags.length; i++)
+                        (
+                          id: i,
+                          title: i == 0 ? '热门番组' : tags[i],
+                          symbol: i == 0 ? 'flame' : '',
+                          selected: tags[i] == _tag,
+                        ),
+                    ],
+                    onMenuSelected: (id) => _selectTag(tags[id]),
+                  )
+                : tagMenu,
           ),
         ),
       ),

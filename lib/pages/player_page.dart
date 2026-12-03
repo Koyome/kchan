@@ -33,6 +33,7 @@ import '../widgets/cast_sheet.dart';
 import '../api/super_resolution.dart';
 import '../api/video_sources.dart';
 import '../api/source_health.dart';
+import '../api/playback_source_order.dart';
 import '../api/resolver_platform.dart';
 import '../api/video_sources.dart' show PlayInfo;
 import '../api/window_ctl.dart' as windowCtl;
@@ -5183,6 +5184,9 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   void _showAlternatives() {
+    final alternatives = useMobilePresentation
+        ? orderPlaybackSources(_alternatives, (item) => item.sourceName)
+        : _alternatives;
     showModalBottomSheet(
       context: context,
       backgroundColor: Theme.of(context).colorScheme.surface,
@@ -5198,7 +5202,7 @@ class _PlayerPageState extends State<PlayerPage> {
               child: ListView(
                 shrinkWrap: true,
                 children: [
-                  for (final a in _alternatives)
+                  for (final a in alternatives)
                     ListTile(
                       leading: Icon(
                         a.sourceName == _rule?.name
@@ -5544,12 +5548,15 @@ class _EpisodePanelState extends State<_EpisodePanel> {
     final eps = lines.isNotEmpty ? lines[cur].episodes : widget.episodes;
     final titles = widget.titles(eps);
     final hasTitles = eps.any((episode) => episode.caption(titles).isNotEmpty);
-    final sources = <(String, PlayerAlternative?)>[
+    final choices = <(String, PlayerAlternative?)>[
       if (widget.sourceName.isNotEmpty) (widget.sourceName, null),
       for (final alternative in widget.alternatives)
         if (alternative.sourceName != widget.sourceName)
           (alternative.sourceName, alternative),
     ];
+    final sources = useMobilePresentation
+        ? orderPlaybackSources(choices, (choice) => choice.$1)
+        : choices;
 
     return Column(
         mainAxisSize: MainAxisSize.min,

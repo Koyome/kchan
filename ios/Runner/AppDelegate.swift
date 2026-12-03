@@ -397,6 +397,7 @@ private final class GlassButton: NSObject, FlutterPlatformView {
     button.isOpaque = false
     button.backgroundColor = .clear
     button.tintColor = .label
+    button.isEnabled = values["enabled"] as? Bool ?? true
     let image = UIImage(systemName: values["symbol"] as? String ?? "arrow.down")
     button.setImage(image?.withRenderingMode(.alwaysTemplate), for: .normal)
     button.setPreferredSymbolConfiguration(.init(pointSize: 17, weight: .semibold), forImageIn: .normal)
@@ -411,15 +412,20 @@ private final class GlassButton: NSObject, FlutterPlatformView {
     button.translatesAutoresizingMaskIntoConstraints = false
     let feedback = UIImpactFeedbackGenerator(style: .light)
     button.addAction(UIAction { _ in feedback.prepare() }, for: .touchDown)
-    let menuItems = (values["menu"] as? [[String: Any]] ?? []).compactMap { item -> UIAction? in
-      guard let id = item["id"] as? Int, let title = item["title"] as? String else { return nil }
+    func menuElement(_ item: [String: Any]) -> UIMenuElement? {
+      guard let title = item["title"] as? String else { return nil }
       let image = (item["symbol"] as? String).flatMap { UIImage(systemName: $0) }
+      if let children = item["children"] as? [[String: Any]] {
+        return UIMenu(title: title, image: image, children: children.compactMap(menuElement))
+      }
+      guard let id = item["id"] as? Int else { return nil }
       return UIAction(title: title, image: image,
                       state: item["selected"] as? Bool == true ? .on : .off) { _ in
         feedback.impactOccurred()
         channel.invokeMethod("selectMenu", arguments: id)
       }
     }
+    let menuItems = (values["menu"] as? [[String: Any]] ?? []).compactMap(menuElement)
     if menuItems.isEmpty {
       button.addAction(UIAction { _ in
         feedback.impactOccurred()

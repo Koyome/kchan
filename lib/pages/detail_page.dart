@@ -13,6 +13,7 @@ import '../api/follow_updates.dart';
 import '../api/kazumi_rules.dart' show RuleRegistry;
 import '../api/source_groups.dart';
 import '../api/source_health.dart';
+import '../api/playback_source_order.dart';
 import '../api/subject_scores.dart';
 import '../api/video_sources.dart';
 import '../models.dart';
@@ -1457,6 +1458,10 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
   List<AggregatedSource> get _sortedSources =>
       _sources.values.toList()..sort(_sourceCompare);
 
+  List<AggregatedSource> get _sourceMenuGroups => useMobilePresentation
+      ? orderPlaybackSources(_sources.values, (group) => group.source.name)
+      : _sortedSources;
+
   /// 可播放的源（有线路且有剧集）
   List<AggregatedSource> get _playableSources {
     final list = _sortedSources
@@ -1528,8 +1533,8 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
       final s = _detail ?? widget.initial;
       if (s != null) unawaited(_loadSources(s));
     }
-    // 默认展开「排序第一」的可播源（有效且集数最多），与面板里的顺序一致
-    final groups = _sortedSources;
+    // 默认展开面板里排序第一的可播源。
+    final groups = _sourceMenuGroups;
     final firstOk =
         groups.where((g) => g.error == null && g.bangumi.hasPlayableLine).toList();
     final autoExpand = firstOk.isNotEmpty ? firstOk.first.source.id : null;
@@ -1544,7 +1549,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
           maxHeight: MediaQuery.sizeOf(context).height * 0.82),
       builder: (ctx) => _PlaySourcesSheet(
         subject: _detail ?? widget.initial,
-        groupsOf: () => _sortedSources,
+        groupsOf: () => _sourceMenuGroups,
         revision: _sourcesRevision,
         loadingOf: () => _sourceLoading,
         progressOf: () => (done: _sourceDone, planned: _sourcePlanned),
