@@ -49,6 +49,7 @@ import 'package:crypto/crypto.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'ad_detect.dart';
+import 'hls_ad_signals.dart';
 import 'ad_probe.dart';
 import 'ad_trace_playlist.dart';
 import 'offline_media.dart' show OfflineMedia, OfflineMediaException;
@@ -59,11 +60,12 @@ import 'playback_probe.dart';
 
 /// 一个待代理的地址（播放列表 / 分片 / 密钥都算）
 class _Target {
-  _Target(this.id, this.url, this.headers, {required this.playlist});
+  _Target(this.id, this.url, this.headers, {required this.playlist, this.allowMediaCuts = true});
   final String id;
   final String url;
   final Map<String, String> headers;
   final bool playlist;
+  final bool allowMediaCuts;
   String? adLabel;
 
   /// 这个分片属于哪些播放列表（用于「已缓存区间」统计）
@@ -523,6 +525,8 @@ class MediaCache {
       kLog('[缓存] 代理两次自检都失败，转「本地剔除广告」兜底: '
           '${url.split('?').first}');
       return MediaCacheHandle(playUrl: url, directUrl: url);
+    } on HlsAdFilterException {
+      rethrow;
     } catch (e) {
       kLog('[缓存] 登记播放列表失败（回退直连）: $e');
       return MediaCacheHandle(playUrl: url, directUrl: url);
@@ -568,8 +572,10 @@ class MediaCache {
       Store.adRemovals.record(adLabel, stripped.removal);
       kLog('[去广告] 已生成本地去广告播放列表: ${f.path}');
       return f.path;
+    } on HlsAdFilterException {
+      rethrow;
     } catch (e) {
-      kLog('[去广告] 本地剔除失败（将直连）: $e');
+      kLog('[去广告] 本地清单生成失败: $e');
       return null;
     }
   }
@@ -597,12 +603,18 @@ class MediaCache {
     try {
       final req = await client.getUrl(Uri.parse(proxiedUrl));
       final resp = await req.close().timeout(const Duration(seconds: 8));
+      if (resp.statusCode == HttpStatus.unprocessableEntity) {
+        final reason = await utf8.decoder.bind(resp).join();
+        throw HlsAdFilterException(reason);
+      }
       if (resp.statusCode != 200) {
         kLog('[缓存] 自检 HTTP ${resp.statusCode}');
         return false;
       }
       final body = await utf8.decoder.bind(resp).join();
       return body.contains('#EXTM3U');
+    } on HlsAdFilterException {
+      rethrow;
     } catch (e) {
       kLog('[缓存] 自检异常: $e');
       return false;
@@ -636,15 +648,15 @@ class MediaCache {
   }
 
   String _register(String url, Map<String, String> headers,
-      {required bool playlist, String? adLabel}) {
-    final key = '$playlist|$url|${headers['Referer'] ?? ''}';
+      {required bool playlist, String? adLabel, bool allowMediaCuts = true}) {
+    final key = '$playlist|$allowMediaCuts|$url|${headers['Referer'] ?? ''}';
     final exist = _targetByKey[key];
     if (exist != null) {
       if (adLabel != null) _targets[exist]?.adLabel = adLabel;
       return exist;
     }
     final id = (_nextId++).toString();
-    final t = _Target(id, url, headers, playlist: playlist);
+    final t = _Target(id, url, headers, playlist: playlist, allowMediaCuts: allowMediaCuts);
     t.adLabel = adLabel;
     _targets[id] = t;
     _targetByKey[key] = id;
@@ -677,6 +689,10 @@ class MediaCache {
       } else {
         await _serveSegment(req, t);
       }
+    } on HlsAdFilterException catch (e) {
+      res.statusCode = HttpStatus.unprocessableEntity;
+      res.add(utf8.encode(e.message));
+      await res.close();
     } catch (e) {
       kLog('[缓存] 请求处理失败 ${req.uri}: $e');
       try {
@@ -721,21 +737,25 @@ class MediaCache {
   }) async {
     final rawLines = playlist.lines;
     // Removing a segment can change implicit byte offsets or encryption IVs.
-    final canStripSegments = playlist.text.contains('#EXT-X-ENDLIST') &&
+    final canStripSegments = t.allowMediaCuts &&
+        playlist.text.contains('#EXT-X-ENDLIST') &&
         !rawLines.any((raw) {
           final line = raw.trim();
           return line.startsWith('#EXT-X-BYTERANGE:') ||
               line == '#EXT-X-GAP' ||
+              line.startsWith('#EXT-X-PART:') ||
+              line.startsWith('#EXT-X-SKIP:') ||
+              line.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE:') ||
               (line.startsWith('#EXT-X-KEY:') &&
                   line != '#EXT-X-KEY:METHOD=NONE');
         });
-    final verification = Store.settings.adFilterEnabled && canStripSegments
-        ? (playlist.verified ??=
-            AdProbe.verifiedLines(rawLines, playlist.base, t.headers))
+    final filterEnabled = Store.settings.adFilterEnabled;
+    final verification = filterEnabled
+        ? (playlist.verified ??= verifiedAdLines(rawLines, playlist.base))
         : null;
     Set<int> probeAdSegs = const {};
     try {
-      if (Store.settings.adFilterEnabled && canStripSegments) {
+      if (filterEnabled && canStripSegments) {
         probeAdSegs = await _probeAdSegs(t, playlist);
       }
     } catch (e) {
@@ -993,225 +1013,46 @@ class MediaCache {
       disc = false;
     }
 
-    // ── ② 找广告块 ──────────────────────────────────────────────────
-    // 三路证据，命中任一即剔除（宁可少杀，不可把正片砍掉）：
-    //   A. 被两段 DISCONTINUITY 夹住、且整块时长整齐（+ 强信号或位于片头）
-    //   B. 连续 2~20 片的**域名**与前后都不同（CDN 注入块的典型形态，
-    //      不依赖 DISCONTINUITY）
-    //   C. 分片路径本身带 ad/advert/sponsor 等字样（且前后分片没有）
-    final dropSeg = <int>{};
-    // 码率探针命中的分片（外部分析结果）直接并入
-    if (probeAdSegs != null && probeAdSegs.isNotEmpty) {
-      for (final i in probeAdSegs) {
-        if (i < 0 || i >= segs.length) continue;
-        dropSeg.add(i);
-      }
-    }
-    if (canStripSegments && segs.isNotEmpty) {
-      final lower = text.toLowerCase();
-      final adMarker = lower.contains('ad-injected') ||
-          lower.contains('ad-insert') ||
-          lower.contains('ppvod-ad') ||
-          lower.contains('advertisement') ||
-          lower.contains('sponsor') ||
-          lower.contains('#ext-x-cue-out');
-      String hostOf(String u) {
-        try {
-          return base.resolve(u).host;
-        } catch (_) {
-          return '';
-        }
-      }
-
-      bool adPath(String u) => RegExp(
-              r'(^|[/_.-])(ad|ads|adv|advert\w*|sponsor\w*|gg)([/_.-]|$)',
-              caseSensitive: false)
-          .hasMatch(u);
-
-      final hostCount = <String, int>{};
-      for (final s in segs) {
-        if (verification.candidates.contains(s.uriIdx) ||
-            verification.removed.contains(s.uriIdx)) {
-          continue;
-        }
-        final h = hostOf(s.uri);
-        hostCount[h] = (hostCount[h] ?? 0) + 1;
-      }
-      final mainHost = hostCount.entries.isEmpty
-          ? ''
-          : (hostCount.entries.reduce((a, b) => a.value >= b.value ? a : b).key);
-
-      void markBlock(int from, int toExclusive) {
-        for (var i = from; i < toExclusive; i++) {
-          dropSeg.add(i);
-        }
-      }
-
-      // 全片中位时长（弱信号判据用）
-      final durs = segs.map((s) => s.durMs).toList()..sort();
-      final medianDur = durs.isEmpty ? 0 : durs[durs.length ~/ 2];
-
-      // A. 被 DISCONTINUITY 夹住的块
-      final marks = <int>[];
-      for (var i = 0; i < segs.length; i++) {
-        if (segs[i].disc) marks.add(i);
-      }
-      if (marks.isNotEmpty && marks.first != 0) marks.insert(0, 0);
-      // 每个块的时长（「中段短插块」判据要用相邻块长度）
-      final blockDur = <double>[];
-      for (var k = 0; k < marks.length; k++) {
-        final a = marks[k];
-        final b = k + 1 < marks.length ? marks[k + 1] : segs.length;
-        var d = 0.0;
-        for (var i = a; i < b; i++) {
-          d += segs[i].durMs;
-        }
-        blockDur.add(d);
-      }
-      for (var k = 0; k + 1 < marks.length; k++) {
-        final a = marks[k], b = marks[k + 1];
-        final len = b - a;
-        if (len <= 0 || len > 20) continue;
-        var total = 0, mn = 1 << 30, mx = 0, hostDiff = 0, pathAd = 0;
-        for (var i = a; i < b; i++) {
-          final c = segs[i];
-          total += c.durMs;
-          if (c.durMs < mn) mn = c.durMs;
-          if (c.durMs > mx) mx = c.durMs;
-          final h = hostOf(c.uri);
-          if (mainHost.isNotEmpty && h.isNotEmpty && h != mainHost) hostDiff++;
-          if (adPath(c.uri)) pathAd++;
-        }
-        if (total > 180000) continue;
-        final uniform = (mx - mn) < 60;
-        // 广告标记是**全片级**的：一旦命中就把所有块都当广告 → 不能这么用。
-        // 只保留「块自己」的证据：换域名 / 路径含 ad。
-        final strong = hostDiff >= len || pathAd > 0;
-        // 【v2.1.17】弱信号只用「时长档位不同」：
-        // 注入广告常是 4s 一片，而正片是 5.5/6/10s —— 整块中位时长明显不同。
-        // （不能用「位于片头」判断：真正的片头广告和正片都是从 0 开始的，
-        //   实测会把前几片正片误判成广告删掉。）
-        final avgDur = total / len;
-        final durMismatch = medianDur > 0 &&
-            ((avgDur - medianDur).abs() / medianDur) > 0.15;
-        // 【v2.1.17 · 真机实测补充】中段「短插块」：
-        // 实测 MXdm 的播放列表里，正片是几百片连续段，中间夹着 4 片 / 16.5 秒
-        // 的独立块（前后都是长块，且两段 CONNECT 处都有 DISCONTINUITY）——
-        // 分片时长并不整齐（6.63/3.33/4.8/1.7），靠「整齐」根本抓不到，
-        // 但「一小段孤立插在中段」这个形态非常典型。
-        // 只处理**中间**的块：首块可能是 OP、末块可能是预告/ED，不碰。
-        final isMiddle = k > 0 && k + 1 < marks.length;
-        final shortGap = isMiddle &&
-            total <= 30000 &&
-            len <= 6 &&
-            blockDur[k - 1] > 60000 &&
-            blockDur[k + 1] > 60000;
-        // 【v2.1.17 · 批量实测修正】注入广告和正片经常用**同样的 4s 切片**，
-        // 只看「时长档位差」会漏（实测 891 片列表里 859.7~868.1s 那一段）。
-        // 规则按块位置分级，避免把片头/片尾的正片切掉：
-        //   · 中间块：整齐 + ≤12 片 → 剔除（中插广告的典型形态）
-        //   · 片头块：还要「时长档位不同」或命中强信号才剔除（片头也可能是正片）
-        //   · 片尾块：只认强信号（预告/ED 不碰）
-        // 【v2.2.2 · 修「删正片」】只保留**强信号**：
-        // 广告标记 / 换域名 / 路径含 ad。
-        // 「时长整齐」「中段短插块」在本项目实测会误杀 —— 有的源正片本身就
-        // 被切成几十个 discontinuity + 整齐 4.17s 小段（DM84），照着删会砍掉
-        // 1~2 分钟正片。真正的注入广告改用「码率探针」判定（见 _probeAdSegs）。
-        final hit = strong;
-        if (!hit) continue;
-        markBlock(a, b);
-      }
-
-      // B. 换域名块（无 DISCONTINUITY 也能抓）
-      var i = 1;
-      while (i < segs.length - 1) {
-        final h = hostOf(segs[i].uri);
-        if (h.isEmpty || h == mainHost || dropSeg.contains(i)) {
-          i++;
-          continue;
-        }
-        var j = i;
-        while (j < segs.length && hostOf(segs[j].uri) == h) {
-          j++;
-        }
-        final len = j - i;
-        final prevHost = hostOf(segs[i - 1].uri);
-        final nextHost = j < segs.length ? hostOf(segs[j].uri) : prevHost;
-        if (len >= 2 && len <= 20 && prevHost != h && nextHost != h) {
-          markBlock(i, j);
-        }
-        i = j;
-      }
-
-      // C. 单点广告路径（前后都正常时才算）
-      for (var i = 0; i < segs.length; i++) {
-        if (dropSeg.contains(i)) continue;
-        if (!adPath(segs[i].uri)) continue;
-        final prevOk = i == 0 || !adPath(segs[i - 1].uri);
-        final nextOk = i == segs.length - 1 || !adPath(segs[i + 1].uri);
-        if (prevOk && nextOk) markBlock(i, i + 1);
-      }
-
-      // 同形状的块必须通过内容校验，CDN 轮换本身不足以支持删片。
-      dropSeg.removeWhere(
-          (index) => verification.candidates.contains(segs[index].uriIdx));
-
-      // D. 播放列表明确声明的 CUE 区间仍由共享规则处理。
-      final shared = detectAdRanges(text);
-      if (shared.isNotEmpty) {
-        // Round the cumulative time like detectAdRanges, not each EXTINF.
-        var seconds = 0.0;
-        for (var i = 0; i < segs.length; i++) {
-          final durationLine = segs[i].durIdx;
-          if (durationLine < 0) continue;
-          final start = seconds;
-          seconds += _parseExtinfSeconds(entries[durationLine].raw);
-          if (containsWholeAdSegment(shared, start * 1000, seconds * 1000)) {
-            dropSeg.add(i);
-          }
-        }
-      }
-    }
-
-    final toDrop = <int>{}; // entries 下标
-    for (final si in dropSeg) {
-      final c = segs[si];
-      if (c.durIdx >= 0) toDrop.add(c.durIdx);
-      toDrop.add(c.uriIdx);
-    }
-
-    final adCandidates = dropSeg.length;
-    var dropDecision = isVod ? 'vod' : 'slidingWindow';
     final filterEnabled = Store.settings.adFilterEnabled;
-    // 只在点播（有 ENDLIST）里剔除：直播列表一直在变，删了会破坏时间轴
-    if (!isVod) toDrop.clear();
-    // 用户在设置里关了广告过滤 → 一律不删
-    if (!filterEnabled) {
-      dropDecision = 'disabled';
-      toDrop.clear();
-      dropSeg.clear();
+    final verified = filterEnabled ? verification.removed : const <int>{};
+    final suspect = <int>{
+      ...verification.candidates,
+      for (final index in probeAdSegs ?? const <int>{})
+        if (index >= 0 && index < segs.length) segs[index].uriIdx,
+    };
+    final signals = filterEnabled
+        ? inspectHlsAdSignals(
+            rawLines,
+            base,
+            knownLines: verified,
+            suspectedLines: suspect,
+          )
+        : const HlsAdSignals({}, {}, 0);
+    if (signals.evidence.isNotEmpty && (!canStripSegments || signals.removesAllMedia)) {
+      throw const HlsAdFilterException('检测到广告，但此清单无法安全剔除广告分片');
     }
-
-    // 单集启发式剔除上限 60 秒，保护正片。
-    if (toDrop.isNotEmpty) {
-      var totalDropMs = 0;
-      for (final si in dropSeg) {
-        totalDropMs += segs[si].durMs;
+    final toDrop = <int>{
+      ...signals.lines,
+      if (filterEnabled) ...hlsInterstitialLines(rawLines),
+    };
+    if (signals.evidence.isNotEmpty) {
+      toDrop.addAll(verified);
+      // Preserve the decoder's boundary at the next retained media segment.
+      var discontinuity = -1;
+      for (var i = 0; i < rawLines.length; i++) {
+        if (toDrop.contains(i)) continue;
+        final line = rawLines[i].trim();
+        if (line == '#EXT-X-DISCONTINUITY') {
+          if (discontinuity >= 0) toDrop.add(discontinuity);
+          discontinuity = i;
+        } else if (line.isNotEmpty && !line.startsWith('#')) {
+          discontinuity = -1;
+        }
       }
-      if (totalDropMs > 60000) {
-        dropDecision = 'durationLimit';
-        kLog('[去广告] 本集判定删除 ${(totalDropMs / 1000).round()}s > 60s，'
-            '放弃启发式剔除（防误删正片）');
-        PlaybackProbe.log('ADP',
-            'abort total=${(totalDropMs / 1000).round()}s > 60s');
-        toDrop.clear();
-        dropSeg.clear();
-      }
+      if (discontinuity >= 0) toDrop.add(discontinuity);
     }
-    // 精确核验过的分片独立于启发式判定，避免探针漏检或上限令其恢复播放。
-    final verified = isVod && filterEnabled ? verification.removed : const <int>{};
-    toDrop.addAll(verified);
-    if (filterEnabled) toDrop.addAll(hlsInterstitialLines(rawLines));
+    final adCandidates = signals.evidence.length;
+    final dropDecision = !filterEnabled ? 'disabled' : isVod ? 'vod' : 'slidingWindow';
     final removed = segs.where((s) => toDrop.contains(s.uriIdx));
     final removedMs = removed.fold<int>(0, (ms, s) => ms + s.durMs);
     final droppedSec = (removedMs / 1000).round();
@@ -1220,7 +1061,7 @@ class MediaCache {
         ? null : AdRemoval.fromPlaylist(rawLines, base, toDrop);
 
     if (absoluteUris) {
-      if (toDrop.isEmpty) return null;
+      if (toDrop.isEmpty && !filterEnabled) return null;
       try {
         onAdTrace?.call(AdTracePlaylist(text, base, toDrop));
       } catch (_) {
@@ -1294,6 +1135,7 @@ class MediaCache {
         _adTracePlaylists[owner.id]?.trace.master == true ? <String>{} : null;
     var cursorMs = 0;
     var variantUri = false;
+    final allowChildCuts = owner.allowMediaCuts && !hasLinkedHlsTracks(rawLines);
     final defaultExtension = text.contains('#EXT-X-MAP:') ? 'm4s' : 'ts';
     for (var i = 0; i < entries.length; i++) {
       final e = entries[i];
@@ -1319,7 +1161,7 @@ class MediaCache {
         continue;
       }
       final id = _register(abs, owner.headers, playlist: isSub,
-          adLabel: isSub ? owner.adLabel : null);
+          adLabel: isSub ? owner.adLabel : null, allowMediaCuts: !isSub || allowChildCuts);
       _targets[id]?.owners.add(owner.id);
       if (isSub) {
         _childOf[owner.id] = id;
@@ -2202,45 +2044,24 @@ class MediaCache {
         playlist = await _fetchPrefetchPlaylist(client, sub, headers);
         if (playlist == null) return 0;
       }
-      // ② 预取也遵循播放设置，开启过滤时跳过已识别的广告分片。
-      final text = playlist.text;
       final lines = playlist.lines;
-      final filterEnabled = Store.settings.adFilterEnabled;
-      final adRanges = filterEnabled ? detectAdRanges(text) : const <AdRange>[];
       final base = playlist.base;
-      final verified = filterEnabled
-          ? (await AdProbe.verifiedLines(lines, base, headers)).removed
-          : const <int>{};
-      if (filterEnabled) {
-        try {
-          adRanges.addAll(await AdProbe.ranges(
-            text: text,
-            base: base,
-            headers: headers,
-          ));
-        } catch (_) {}
-      }
+      final filterEnabled = Store.settings.adFilterEnabled;
+      final verified = filterEnabled ? await verifiedAdLines(lines, base) : emptyAdVerification;
+      final signals = filterEnabled
+          ? inspectHlsAdSignals(
+              lines,
+              base,
+              knownLines: verified.removed,
+              suspectedLines: verified.candidates,
+            )
+          : const HlsAdSignals({}, {}, 0);
       final urls = <String>[];
-      var accMs = 0.0;
-      var pendingMs = 0.0;
-      for (var i = 0; i < lines.length; i++) {
-        final l = lines[i].trim();
-        if (l.startsWith('#EXTINF')) {
-          pendingMs =
-              (double.tryParse(l.substring(8).split(',').first.trim()) ?? 0) *
-                  1000;
-          continue;
-        }
-        if (l.isEmpty || l.startsWith('#')) continue;
-        final abs = _resolve(base.toString(), l);
+      for (final (i, raw) in lines.indexed) {
+        final line = raw.trim();
+        if (line.isEmpty || line.startsWith('#') || signals.lines.contains(i)) continue;
+        final abs = _resolve(base.toString(), line);
         if (abs == null || _looksPlaylist(abs)) continue;
-        final segStart = accMs;
-        final segEnd = accMs + pendingMs;
-        accMs = segEnd;
-        pendingMs = 0;
-        final isAd = verified.contains(i) ||
-            adRanges.any((r) => segEnd > r.startMs && segStart < r.endMs);
-        if (isAd) continue;
         urls.add(abs);
         if (urls.length >= maxSegments) break;
       }

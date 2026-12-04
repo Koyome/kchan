@@ -115,10 +115,15 @@ finish.ts
     expect(seen, unorderedEquals(['/dated.m3u8', '/start.ts', '/finish.ts']));
   });
 
-  test('stops on a partial ad boundary and on a live playlist', () async {
-    serve = (r) async => _send(
-      r,
-      utf8.encode('''
+  test('cuts a fragment crossing an ad boundary and still rejects a live download', () async {
+    final seen = <String>[];
+    serve = (r) async {
+      seen.add(r.uri.path);
+      if (!r.uri.path.endsWith('.m3u8')) {
+        await _send(r, utf8.encode(r.uri.path));
+        return;
+      }
+      await _send(r, utf8.encode('''
 #EXTM3U
 #EXT-X-TARGETDURATION:5
 #EXT-X-CUE-OUT:3
@@ -127,17 +132,18 @@ mixed.ts
 #EXTINF:5.0,
 finish.ts
 ${r.uri.path == '/mixed.m3u8' ? '#EXT-X-ENDLIST' : ''}
-'''),
+'''));
+    };
+    final pack = await OfflineMedia((_) {}).save(
+      base.resolve('mixed.m3u8'), const {}, storage, hls: true,
     );
-    for (final path in ['mixed.m3u8', 'live.m3u8']) {
-      await expectLater(
-        OfflineMedia(
-          (_) {},
-        ).save(base.resolve(path), const {}, storage, hls: true),
-        throwsA(isA<OfflineMediaException>()),
-      );
-    }
-    expect(await storage.list().toList(), isEmpty);
+    expect(pack.removedAds, 1);
+    expect(pack.adRemovals.single.blocks.single.endMs, 5000);
+    expect(seen, ['/mixed.m3u8', '/finish.ts']);
+    await expectLater(
+      OfflineMedia((_) {}).save(base.resolve('live.m3u8'), const {}, storage, hls: true),
+      throwsA(isA<OfflineMediaException>()),
+    );
   });
 
   test(

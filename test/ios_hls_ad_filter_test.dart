@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kchan/api/media_cache.dart';
+import 'package:kchan/api/hls_ad_signals.dart';
 import 'package:kchan/store/local_store.dart';
 
 const _header = '#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:6\n';
@@ -92,6 +93,7 @@ void main() {
         '#EXT-X-STREAM-INF:BANDWIDTH=1280000,SUBTITLES="text"\n'
         'variant?token=123\n';
     manifests['/variant'] = '$_header$_withCue$_end';
+    manifests['/plain-master'] = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1280000\nvariant?token=123\n';
     manifests['/captions'] = '$_header#EXTINF:6,\npart.vtt\n$_end';
 
     final masterUrl = await prepare('/master');
@@ -99,11 +101,17 @@ void main() {
     final master = await read(masterUrl);
     final child = masterUrl.resolve(_mediaLines(master).single);
     expect(child.path, endsWith('.m3u8'));
-    final paths = _mediaLines(await read(child));
+    final blocked = await (await client.getUrl(child)).close();
+    expect(blocked.statusCode, HttpStatus.unprocessableEntity);
+    await blocked.drain<void>();
+
+    final plain = await prepare('/plain-master');
+    final video = plain.resolve(_mediaLines(await read(plain)).single);
+    final paths = _mediaLines(await read(video));
     expect(paths, hasLength(2));
     expect(paths, everyElement(endsWith('.ts')));
-    expect(await read(child.resolve(paths.first)), '/first.ts');
-    expect(await read(child.resolve(paths.last)), '/last.ts');
+    expect(await read(video.resolve(paths.first)), '/first.ts');
+    expect(await read(video.resolve(paths.last)), '/last.ts');
 
     final subtitle = RegExp(r'URI="([^"]+)"').firstMatch(master)!.group(1)!;
     final textPath = masterUrl.resolve(subtitle);
@@ -193,7 +201,7 @@ void main() {
     expect(await read(url.resolve(paths[30])), '/last.ts');
   });
 
-  test('安卓 b46 核验的 MXdm 四片在 iOS 清单中剔除，形状相似的分片保留', () async {
+  test('MXdm 四片中插与同形状的疑似素材都从清单剔除', () async {
     const ads = [
       '900e0e30f885cde09d85074a490e6dc5.ts',
       '09ef906d9676cf60969618cd0e7581f5.ts',
@@ -221,20 +229,20 @@ void main() {
     expect(await read(url.resolve(parts.first)), '/first.ts');
     expect(await read(url.resolve(parts.last)), '/last.ts');
 
-    expect(_mediaLines(await read(await prepare('/similar'))), hasLength(6));
+    expect(_mediaLines(await read(await prepare('/similar'))), hasLength(2));
     Store.settings.adFilterEnabled = false;
     expect(_mediaLines(await read(url)), hasLength(6));
   });
 
-  test('带引号的 CUE 时长可过滤，跨边界的分片仍可播放', () async {
+  test('带引号的 CUE 时长也剔除跨广告边界的分片', () async {
     manifests['/open-cue'] =
         '$_header#EXTINF:6,\nfirst.ts\n'
         '#EXT-X-CUE-OUT:DURATION="6"\n#EXTINF:4,\ninserted.ts\n'
         '#EXTINF:4,\noverlap.ts\n#EXTINF:6,\nlast.ts\n$_end';
     final url = await prepare('/open-cue');
     final parts = _mediaLines(await read(url));
-    expect(parts, hasLength(3));
-    expect(await read(url.resolve(parts[1])), '/overlap.ts');
+    expect(parts, hasLength(2));
+    expect(await read(url.resolve(parts[1])), '/last.ts');
   });
 
   test('代理兜底复用过滤后的原清单，分片和初始化地址回源', () async {
@@ -284,20 +292,16 @@ void main() {
     ]);
   });
 
-  test('直播或字节范围清单保留原有分片顺序', () async {
+  test('直播或字节范围清单发现广告时停止发送含广告的视频', () async {
     manifests['/live'] = '$_header$_withCue';
     manifests['/ranges'] = '$_header#EXT-X-BYTERANGE:32@0\n$_withCue$_end';
     for (final path in ['/live', '/ranges']) {
-      final url = await prepare(path);
-      final segments = _mediaLines(await read(url));
-      expect(segments, hasLength(3));
-      expect(await read(url.resolve(segments[1])), '/inserted.ts');
+      final url = base.resolve(path).toString();
+      await expectLater(cache.prepare(url, const {}, isHls: true),
+          throwsA(isA<HlsAdFilterException>()));
     }
     expect(
-      await cache.buildStrippedPlaylistFile(
-        base.resolve('/live').toString(),
-        const {},
-      ),
+      await cache.buildStrippedPlaylistFile(base.resolve('/live').toString(), const {}),
       isNull,
     );
   });

@@ -278,7 +278,8 @@ class PlayInfo {
     this.adRanges = const [],
   });
 
-  bool get isHls => type.contains('mpegURL') || url.contains('.m3u8');
+  bool get isHls => type.toLowerCase().contains('mpegurl') ||
+      url.toLowerCase().contains('.m3u8');
 }
 
 // ───────────────────────── 抽象接口 ─────────────────────────

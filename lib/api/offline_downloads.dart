@@ -9,7 +9,6 @@ import 'package:path_provider/path_provider.dart';
 
 import '../models.dart';
 import '../store/local_store.dart';
-import 'ad_probe.dart';
 import 'danmaku_api.dart';
 import 'danmaku_source.dart';
 import 'kazumi_rules.dart';
@@ -132,8 +131,6 @@ class OfflineDownloads extends ChangeNotifier {
 
   static final instance = OfflineDownloads(
     fetchDanmaku: _matchDanmaku,
-    verifiedAds: (lines, base, headers) async =>
-        (await AdProbe.verifiedLines(lines, base, headers)).removed,
   );
 
   final Future<Directory> Function() _storage;

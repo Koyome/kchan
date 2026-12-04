@@ -548,7 +548,7 @@ class _SettingsPageState extends State<SettingsPage> {
               SwitchListTile(
                 title: const Text('广告过滤', style: TextStyle(fontSize: 14)),
                 subtitle: const Text(
-                  '播放前移除已识别的广告分片，包括已核验的同域名中插',
+                  '播放前移除广告与疑似广告分片，无法剔除时提示换线',
                   style: TextStyle(fontSize: 11.5),
                 ),
                 value: Store.settings.adFilterEnabled,

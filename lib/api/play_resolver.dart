@@ -1310,8 +1310,12 @@ class PlayResolver {
       try {
         final hit = await _http.tryLegacyResolve(episodeUrl, referer, cookie: rule.cookie);
         if (hit != null && !hit.isEmpty && !refreshDownload) {
-          kLog('[Resolver] legacy HTTP 命中: ${hit.url}');
-          return hit;
+          if (looksLikeAdUrl(hit.url)) {
+            _traceRejectedMedia('legacy', episodeUrl, hit.url);
+          } else {
+            kLog('[Resolver] legacy HTTP 命中: ${hit.url}');
+            return hit;
+          }
         }
       } catch (e) {
         kLog('[Resolver] legacy HTTP 异常: $e');

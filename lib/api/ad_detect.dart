@@ -126,15 +126,7 @@ Future<AdVerification> verifiedAdLines(
       duration = double.tryParse(line.substring(8).split(',').first);
     } else if (line == '#EXT-X-ENDLIST') {
       vod = true;
-    } else if (line.startsWith('#')) {
-      // 字节范围、初始化片或加密序列号会影响拼接，留给已有过滤逻辑。
-      if ((line.startsWith('#EXT-X-KEY:') &&
-              line != '#EXT-X-KEY:METHOD=NONE') ||
-          line.startsWith('#EXT-X-BYTERANGE:') ||
-          line.startsWith('#EXT-X-MAP:')) {
-        return emptyAdVerification;
-      }
-    } else {
+    } else if (!line.startsWith('#')) {
       if (duration == null || !duration.isFinite || duration <= 0) {
         return emptyAdVerification;
       }

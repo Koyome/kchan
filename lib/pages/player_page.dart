@@ -16,6 +16,8 @@ import '../api/android_playback_notification.dart';
 import '../api/ios_system_playback.dart';
 import '../api/android_sniffer.dart';
 import '../api/ad_trace_playlist.dart';
+import '../api/hls_ad_signals.dart';
+import '../api/ad_removal.dart';
 import '../api/android_webview_resolver.dart' show AndroidWebViewResolver;
 import '../api/edge_cdp_resolver.dart' show EdgeCdpResolver;
 import '../api/bangumi_api.dart';
@@ -1117,6 +1119,7 @@ class _PlayerPageState extends State<PlayerPage> {
   final Set<String> _triedSources = {};
   bool _sourceRateLimited = false;
   String? _sefunError;
+  String? _adFilterError;
 
   Future<void> _boot({
     String? overridePageUrl,
@@ -1139,6 +1142,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final rule = overrideRule ?? _rule;
     _sourceRateLimited = false;
     _sefunError = null;
+    _adFilterError = null;
 
     if (freshAttempt) _triedSources.clear();
     if (rule != null) _triedSources.add(rule.name);
@@ -1509,7 +1513,7 @@ class _PlayerPageState extends State<PlayerPage> {
       unawaited(_stopResolverWebView());
       setState(() {
         _stage = _Stage.failed;
-        _error = (_sourceRateLimited ? XfdmPlaybackRateLimit.active?.toString() : null) ?? _sefunError ??
+        _error = _adFilterError ?? (_sourceRateLimited ? XfdmPlaybackRateLimit.active?.toString() : null) ?? _sefunError ??
             (reason.isEmpty ? '当前线路未能加载本集。' : reason);
       });
       return;
@@ -1733,6 +1737,9 @@ class _PlayerPageState extends State<PlayerPage> {
     _startingGeneration = gen;
     try {
       return await _startPlaybackInternal(info, via: via);
+    } on HlsAdFilterException catch (error) {
+      if (_isCurrent(gen)) _adFilterError = error.message;
+      return false;
     } finally {
       if (!_episodeAware || _startingGeneration == gen) _playbackStarting = false;
     }
@@ -1779,6 +1786,13 @@ class _PlayerPageState extends State<PlayerPage> {
   PlayInfo? _currentInfo;
 
   Future<bool> _startPlaybackInternal(PlayInfo info, {required String via}) async {
+    if (!widget.offline && Store.settings.adFilterEnabled && looksLikeAdUrl(info.url)) {
+      final host = Uri.tryParse(info.url)?.host ?? '';
+      if (host.isNotEmpty) {
+        Store.adRemovals.record(_adLabel, AdRemoval(host, const [], 0, rejectedMedia: 1));
+      }
+      throw const HlsAdFilterException('已拦截此线路返回的疑似广告视频');
+    }
     final gen = _switchGen;
     final page = _pageUrl;
     final sefun = _isIos && page != null && isSefunEpisode(page);
@@ -1922,6 +1936,7 @@ class _PlayerPageState extends State<PlayerPage> {
     var fellBack = false;
     var filteredFallback = false;
     var diskCachedHls = info.isHls && cacheHandle.proxied;
+    final requireFilteredHls = _requiresFilteredHls(info);
     final playlistId = cacheHandle.playlistId;
     final firstVideoSegment = _isAndroid && diskCachedHls && playlistId != null
         ? await MediaCache.instance
@@ -1945,7 +1960,7 @@ class _PlayerPageState extends State<PlayerPage> {
       kLog('[缓存] 代理链路起播失败: $e');
       diskCachedHls = false;
       VideoHandle? filteredController;
-      if (_isIos && playlistId != null && Store.settings.adFilterEnabled) {
+      if (playlistId != null && requireFilteredHls) {
         final filteredUrl =
             await MediaCache.instance.filteredFallbackUrl(playlistId);
         if (!_isCurrent(gen)) return false;
@@ -1953,7 +1968,8 @@ class _PlayerPageState extends State<PlayerPage> {
           try {
             openedUrl = filteredUrl;
             filteredController =
-                await VideoHandle.network(openedUrl, headers: info.headers);
+                await VideoHandle.network(openedUrl, headers: info.headers,
+                    preferAvPlayer: _iosAirPlay);
             filteredFallback = true;
             _cacheHandle =
                 MediaCacheHandle(playUrl: openedUrl, directUrl: info.url);
@@ -1966,6 +1982,9 @@ class _PlayerPageState extends State<PlayerPage> {
         controller = filteredController;
       } else {
         if (!_isCurrent(gen)) return false;
+        if (requireFilteredHls) {
+          throw const HlsAdFilterException('过滤后的播放清单无法起播，请重试或加载其他线路');
+        }
         kLog('[缓存] 回退直连播放');
         _cacheHandle = MediaCacheHandle(playUrl: info.url, directUrl: info.url);
         final direct = sefun ? info.url : await _followRedirects(info.url, info.headers);
@@ -2854,57 +2873,46 @@ class _PlayerPageState extends State<PlayerPage> {
   String get _adLabel =>
       '${widget.subject.displayName} · 第 ${_epSort.toStringAsFixed(0)} 集${_rule == null ? '' : ' · ${_rule!.name}'}';
 
+  bool _requiresFilteredHls(PlayInfo info) =>
+      !widget.offline && _useMediaCache && info.isHls && Store.settings.adFilterEnabled;
+
   Future<MediaCacheHandle> _preparePlayUrl(
     PlayInfo info, {
     void Function(AdTracePlaylist)? onAdTrace,
   }) async {
-    if (widget.offline || !_useMediaCache || !MediaCache.enabled || _iosAirPlay) {
-      return MediaCacheHandle(playUrl: info.url, directUrl: info.url);
+    final direct = MediaCacheHandle(playUrl: info.url, directUrl: info.url);
+    final requireFilteredHls = _requiresFilteredHls(info);
+    if (widget.offline || !_useMediaCache ||
+        ((!MediaCache.enabled || _iosAirPlay) && !requireFilteredHls)) {
+      return direct;
     }
+
     final adLabel = _isMobile ? _adLabel : null;
     try {
-      final h = await MediaCache.instance.prepare(
+      final handle = await MediaCache.instance.prepare(
         info.url,
         info.headers,
         isHls: info.isHls,
         isMp4: _rule?.name == '7sefun' && info.type == 'video/mp4',
         adLabel: adLabel,
       );
-      if (h.proxied) {
-        kLog('[缓存] 走本地代理（分片将落盘）: ${info.url.split('?').first}');
-        PlaybackProbe.log('CACHE',
-            'proxied=true playlistId=${h.playlistId} host=${Uri.parse(info.url).host}');
-        return h;
-      }
-      // 【v2.2.0 · 去广告硬保证】
-      // 代理没能接管（端口占用/首测抖动等）时，HLS 还要再过一道：
-      // 自己下载播放列表、把广告分片剔掉、写成临时文件再交给播放器。
-      // 用户要求「任何情况下广告都不能被插进来」，所以这条兜底必须有。
-      if (!info.isHls) {
-        PlaybackProbe.log('CACHE',
-            'proxied=false mp4=true host=${Uri.parse(info.url).host} '
-            '（mp4 无播放列表，广告只能靠解析期拦截）');
-        return h;
-      }
-      if (!Store.settings.adFilterEnabled) return h;
-      final adFree = await MediaCache.instance
-          .buildStrippedPlaylistFile(info.url, info.headers,
-              onAdTrace: onAdTrace, adLabel: adLabel);
-      if (adFree != null) {
-        kLog('[播放] 已改用「本地已去广告」播放列表起播');
-        PlaybackProbe.log('CACHE',
-            'proxied=false adFreeLocal=true host=${Uri.parse(info.url).host}');
-        return MediaCacheHandle(playUrl: adFree, directUrl: info.url);
-      }
-      kLog('[播放] 警告：本条线路无法预先剔除广告（代理与本地剔除均失败）');
-      PlaybackProbe.log('CACHE',
-          'proxied=false adFreeLocal=false !! 直连播放（广告无法剔除） '
-          'host=${Uri.parse(info.url).host}');
-      return h;
-    } catch (e) {
-      kLog('[缓存] 代理准备失败，直连播放: $e');
-      return MediaCacheHandle(playUrl: info.url, directUrl: info.url);
+      if (handle.proxied || !requireFilteredHls) return handle;
+    } on HlsAdFilterException {
+      rethrow;
+    } catch (_) {
+      if (!requireFilteredHls) return direct;
     }
+
+    final local = await MediaCache.instance.buildStrippedPlaylistFile(
+      info.url,
+      info.headers,
+      onAdTrace: onAdTrace,
+      adLabel: adLabel,
+    );
+    if (local == null) {
+      throw const HlsAdFilterException('此线路的播放清单无法完成广告过滤，请重试或加载其他线路');
+    }
+    return MediaCacheHandle(playUrl: local, directUrl: info.url);
   }
 
   /// 每秒汇总一次「已缓存区间」：磁盘分片（跨实例持久）+ mpv 当前窗口。

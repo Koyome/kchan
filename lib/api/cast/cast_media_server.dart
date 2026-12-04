@@ -21,9 +21,9 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
-import '../ad_detect.dart'
-    show detectAdRanges, stripAdRanges, stripAdSegments;
-import '../ad_probe.dart';
+import '../ad_detect.dart' show hlsInterstitialLines, verifiedAdLines;
+import '../hls_ad_signals.dart';
+import '../../store/local_store.dart';
 import '../diag_log.dart' show kLog;
 
 class CastMediaServer extends ChangeNotifier {
@@ -55,6 +55,7 @@ class CastMediaServer extends ChangeNotifier {
   int _requests = 0;
   int _hits = 0;
   DateTime? _lastHit;
+  bool _allowAdCuts = true;
   String _lastError = '';
 
   // ───────── 提速：连接复用 + 分片缓存 + 预取 ─────────
@@ -101,6 +102,7 @@ class CastMediaServer extends ChangeNotifier {
   }) async {
     _session++;
     _srcUrl = url;
+    _allowAdCuts = true;
     _headers = headers;
     _isHls = isHls;
     _playlistBody = '';
@@ -328,22 +330,7 @@ class CastMediaServer extends ChangeNotifier {
           await req.response.close();
           return;
         }
-        // 【去广告】投屏也必须「播放前剔除」，不能靠电视自己跳。
-        // CUE 标记 + 码率探针（与手机端同一套判定）合并后一起删。
-        var ranges = detectAdRanges(text);
-        try {
-          ranges = [
-            ...ranges,
-            ...await AdProbe.ranges(
-                text: text, base: Uri.parse(url), headers: _headers),
-          ];
-        } catch (_) {}
-        final stripped = stripAdRanges(text, ranges);
-        if (stripped.dropped > 0) {
-          kLog('[投屏/去广告] 子列表剔除 ${stripped.dropped} 片');
-        }
-        final body =
-            rewriteHls(stripped.text, Uri.parse(url), _relay);
+        final body = await _rewriteUpstreamPlaylist(text, Uri.parse(url), resp);
         req.response.headers.contentType =
             ContentType('application', 'vnd.apple.mpegurl');
         req.response.write(body);
@@ -582,28 +569,45 @@ class CastMediaServer extends ChangeNotifier {
         _lastError = '播放列表不是 m3u8';
         return null;
       }
-      // 【去广告】在交给电视之前把广告分片物理删除
-      // （主列表没有分片，探针/剔除都会原样返回）
-      var ranges = detectAdRanges(text);
-      try {
-        ranges = [
-          ...ranges,
-          ...await AdProbe.ranges(
-              text: text, base: Uri.parse(url), headers: _headers),
-        ];
-      } catch (_) {}
-      final stripped = stripAdRanges(text, ranges);
-      if (stripped.dropped > 0) {
-        kLog('[投屏/去广告] 剔除 ${stripped.dropped} 片广告'
-            '（约 ${(stripped.dropped * 6)} 秒）');
-      }
-      return rewriteHls(stripped.text, Uri.parse(url), _relay);
+      return await _rewriteUpstreamPlaylist(text, Uri.parse(url), resp);
     } catch (e) {
       _lastError = '$e';
       return null;
     } finally {
       client.close(force: true);
     }
+  }
+
+  Future<String> _rewriteUpstreamPlaylist(
+    String text,
+    Uri base,
+    HttpClientResponse response,
+  ) async {
+    for (final redirect in response.redirects) {
+      base = base.resolveUri(redirect.location);
+    }
+    final lines = const LineSplitter().convert(text);
+    if (hasLinkedHlsTracks(lines)) _allowAdCuts = false;
+    if (!Store.settings.adFilterEnabled) return rewriteHls(text, base, _relay);
+    final verification = await verifiedAdLines(lines, base);
+    final ads = inspectHlsAdSignals(
+      lines,
+      base,
+      knownLines: verification.removed,
+      suspectedLines: verification.candidates,
+    );
+    if (ads.evidence.isNotEmpty &&
+        (!_allowAdCuts || ads.removesAllMedia ||
+            !lines.contains('#EXT-X-ENDLIST') ||
+            lines.any((line) => line.startsWith('#EXT-X-BYTERANGE:') ||
+                (line.startsWith('#EXT-X-KEY:') && line != '#EXT-X-KEY:METHOD=NONE')))) {
+      throw const HlsAdFilterException('检测到广告，但投屏清单无法剔除广告分片');
+    }
+    final removed = {...ads.lines, ...verification.removed, ...hlsInterstitialLines(lines)};
+    return rewriteHls([
+      for (final (index, line) in lines.indexed)
+        if (!removed.contains(index)) line,
+    ].join('\n'), base, _relay);
   }
 
   static List<String> _extractSegments(String playlist) {

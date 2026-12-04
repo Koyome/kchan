@@ -4,9 +4,10 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
-import 'ad_detect.dart' show AdRange, detectAdRanges, verifiedAdLines,
-    containsWholeAdSegment, hlsInterstitialLines;
+import 'ad_detect.dart' show AdRange, verifiedAdLines,
+    hlsInterstitialLines;
 import 'ad_removal.dart';
+import 'hls_ad_signals.dart';
 
 typedef OfflineProgress = ({
   int bytes,
@@ -393,36 +394,26 @@ class OfflineMedia {
       throw const OfflineMediaException('此线路未提供完整的点播清单');
     }
     final verify = _verifiedAds;
+    final verified = await verifiedAdLines(lines, base);
+    final extra = verify == null ? const <int>{} : await verify(lines, base, _headers);
+    final signals = inspectHlsAdSignals(
+      lines,
+      base,
+      ranges: _datedAdRanges(lines),
+      knownLines: {...verified.removed, ...extra},
+      suspectedLines: verified.candidates,
+    );
     final dropped = <int>{
-      ...await (verify == null
-          ? verifiedAdLines(lines, base).then((result) => result.removed)
-          : verify(lines, base, _headers)),
+      ...verified.removed,
+      ...extra,
+      ...signals.lines,
     };
-    final cues = detectAdRanges(lines.join('\n'));
-    final ranges = [...cues, ..._datedAdRanges(lines)];
     var duration = 0.0;
-    var seconds = 0.0;
     var durationLine = -1;
     var segmentCount = 0;
-    var cueStart = -1.0;
     for (var i = 0; i < lines.length; i++) {
       final line = lines[i];
-      if (line == '#EXT-X-CUE-OUT' || line.startsWith('#EXT-X-CUE-OUT:')) {
-        cueStart = seconds;
-        if (!cues.any((range) => range.startMs == (seconds * 1000).round())) {
-          throw const OfflineMediaException('此线路的广告时段缺少可验证的结束边界');
-        }
-      } else if (line == '#EXT-X-CUE-IN' || line.startsWith('#EXT-X-CUE-IN:')) {
-        if (cueStart < 0 ||
-            !cues.any(
-              (range) =>
-                  range.startMs == (cueStart * 1000).round() &&
-                  range.endMs == (seconds * 1000).round(),
-            )) {
-          throw const OfflineMediaException('此线路的广告边界不一致');
-        }
-        cueStart = -1;
-      } else if (line.startsWith('#EXTINF:')) {
+      if (line.startsWith('#EXTINF:')) {
         if (durationLine >= 0) {
           throw const OfflineMediaException('清单中有不完整的媒体分片');
         }
@@ -433,17 +424,6 @@ class OfflineMedia {
           throw const OfflineMediaException('清单中有不完整的媒体分片');
         }
         segmentCount++;
-        final end = seconds + duration;
-        if (containsWholeAdSegment(ranges, seconds * 1000, end * 1000)) {
-          dropped.addAll([durationLine, i]);
-        } else if (ranges.any(
-          (range) =>
-              (seconds * 1000).round() < range.endMs &&
-              (end * 1000).round() > range.startMs,
-        )) {
-          throw const OfflineMediaException('此线路的广告和正片在同一个分片内');
-        }
-        seconds = end;
         durationLine = -1;
       }
     }
