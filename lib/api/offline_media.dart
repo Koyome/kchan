@@ -4,14 +4,22 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
-import 'ad_detect.dart'
-    show AdRange, detectAdRanges, verifiedAdLines, containsWholeAdSegment;
+import 'ad_detect.dart' show AdRange, detectAdRanges, verifiedAdLines,
+    containsWholeAdSegment, hlsInterstitialLines;
+import 'ad_removal.dart';
 
 typedef OfflineProgress = ({
   int bytes,
   int? totalBytes,
   int completed,
   int? total,
+});
+
+typedef OfflineMediaPack = ({
+  String entry,
+  Map<String, int> files,
+  int removedAds,
+  List<AdRemoval> adRemovals,
 });
 
 class OfflineMedia {
@@ -43,6 +51,7 @@ class OfflineMedia {
   var _bytes = 0;
   var _completed = 0;
   var _removedAds = 0;
+  final _adRemovals = <AdRemoval>[];
   final _movieTick = Stopwatch()..start();
 
   void cancel() {
@@ -50,7 +59,7 @@ class OfflineMedia {
     _client.close(force: true);
   }
 
-  Future<({String entry, Map<String, int> files, int removedAds})> save(
+  Future<OfflineMediaPack> save(
     Uri url,
     Map<String, String> headers,
     Directory directory, {
@@ -113,6 +122,7 @@ class OfflineMedia {
         entry: entry,
         files: Map<String, int>.unmodifiable(_files),
         removedAds: _removedAds,
+        adRemovals: List<AdRemoval>.unmodifiable(_adRemovals),
       );
     } finally {
       _client.close(force: true);
@@ -455,6 +465,9 @@ class OfflineMedia {
       throw const OfflineMediaException('此线路的广告与独立轨道或分片边界绑定，无法安全剔除');
     }
     _removedAds += cuts;
+    dropped.addAll(hlsInterstitialLines(lines));
+    final adRemoval = AdRemoval.fromPlaylist(lines, base, dropped);
+    if (adRemoval != null) _adRemovals.add(adRemoval);
 
     final out = <String>[];
     String? byteRange;

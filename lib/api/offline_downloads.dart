@@ -401,7 +401,7 @@ class OfflineDownloads extends ChangeNotifier {
       }
       final mp4Source = isDirectVideoSource(next.request.rule.name);
       unawaited(downloadDanmaku(next));
-      late final ({String entry, Map<String, int> files, int removedAds}) pack;
+      late final OfflineMediaPack pack;
       for (var attempt = 0; ; attempt++) {
         try {
           next.state = OfflineState.resolving;
@@ -467,6 +467,13 @@ class OfflineDownloads extends ChangeNotifier {
       if (stop.cancelled) return;
       await draft.rename(next._content.path);
       await _restoreReady(next);
+      if (next.state == OfflineState.ready) {
+        final request = next.request;
+        final label = '${request.subject.displayName} · 第 ${request.sort.toStringAsFixed(0)} 集 · ${request.rule.name}';
+        for (final removal in pack.adRemovals) {
+          Store.adRemovals.record(label, removal, offline: true);
+        }
+      }
     } catch (error) {
       if (!stop.cancelled) {
         next.state = OfflineState.failed;

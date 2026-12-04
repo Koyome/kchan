@@ -1,6 +1,7 @@
 /// 设置页：数据源镜像 / 图片代理 / 播放源 / 外观 / 数据管理 / 关于
 library;
 
+import 'ad_removal_log_page.dart';
 import 'dart:io' show Platform, Process, ProcessException;
 
 import 'package:flutter/material.dart';
@@ -554,6 +555,14 @@ class _SettingsPageState extends State<SettingsPage> {
                 activeThumbColor: K.accent,
                 onChanged: Store.settings.setAdFilterEnabled,
               ),
+              if (useMobilePresentation)
+                ListTile(
+                  title: const Text('广告过滤日志', style: TextStyle(fontSize: 14)),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
+                    builder: (_) => const AdRemovalLogPage(),
+                  )),
+                ),
               if (SuperResolution.supported) ..._superResolutionSettings(),
             ],
 

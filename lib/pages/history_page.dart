@@ -34,36 +34,41 @@ class _HistoryPageState extends State<HistoryPage> {
     return '${(d.inDays / 30).floor()} 个月前';
   }
 
-  /// 打开某一集（有直链就续播，没有就回详情页重新解析）
   static Future<void> _openEntry(BuildContext context, HistoryEntry e) async {
-    if (e.playUrl.isNotEmpty) {
-      VideoSource? src;
-      for (final s in SourceRegistry.sources) {
-        if (s.name == e.sourceName) {
-          src = s;
-          break;
-        }
-      }
-      await Navigator.of(context).push(MaterialPageRoute(
-        builder: (_) => PlayerPage(
-          subject: e.subject,
-          rule: src?.rule,
-          pageUrl: e.pageUrl.isEmpty ? null : e.pageUrl,
-          episodeTitle: e.epName.isNotEmpty
-              ? e.epName
-              : '第 ${e.epSort.toStringAsFixed(0)} 集',
-          episodeSort: e.epSort,
-          episodeId: e.epId,
-          playUrl: e.playUrl,
-          startPositionMs: e.positionMs,
-        ),
-      ));
-    } else {
-      await Navigator.of(context).push(MaterialPageRoute(
-        builder: (_) =>
-            DetailPage(subjectId: e.subject.id, initial: e.subject),
-      ));
-    }
+    final source = SourceRegistry.byName(e.sourceName);
+    final hasEpisodePage = source != null && e.pageUrl.isNotEmpty;
+    await Navigator.of(context).push(MaterialPageRoute(
+      builder: (_) => hasEpisodePage || e.playUrl.isNotEmpty
+          ? PlayerPage(
+              subject: e.subject,
+              rule: source?.rule,
+              pageUrl: hasEpisodePage ? e.pageUrl : null,
+              episodeTitle: e.epName.isNotEmpty
+                  ? e.epName
+                  : '第 ${e.epSort.toStringAsFixed(0)} 集',
+              episodeSort: e.epSort,
+              episodeId: e.epId,
+              playUrl: e.playUrl.isEmpty ? null : e.playUrl,
+              startPositionMs: e.positionMs,
+              startDurationMs: e.durationMs,
+              browseSources: () {
+                Navigator.of(context).pushReplacement(MaterialPageRoute<void>(
+                  builder: (_) => DetailPage(
+                    subjectId: e.subject.id,
+                    initial: e.subject,
+                    resumeEntry: e,
+                  ),
+                ));
+              },
+            )
+          : DetailPage(subjectId: e.subject.id, initial: e.subject),
+    ));
+  }
+
+  static String _positionLabel(int milliseconds) {
+    final position = Duration(milliseconds: milliseconds);
+    final seconds = (position.inSeconds % 60).toString().padLeft(2, '0');
+    return '${position.inMinutes}分$seconds秒';
   }
 
   List<Widget> _actions() => [
@@ -177,11 +182,6 @@ class _HistoryPageState extends State<HistoryPage> {
                   itemBuilder: (_, i) {
                     // 最近的排前面
                     final e = g.episodes[g.episodes.length - 1 - i];
-                    final pct = e.durationMs > 0
-                        ? (e.positionMs / e.durationMs * 100)
-                            .clamp(0, 100)
-                            .round()
-                        : 0;
                     return ListTile(
                       dense: true,
                       leading: Icon(Icons.play_circle_outline,
@@ -195,7 +195,7 @@ class _HistoryPageState extends State<HistoryPage> {
                       ),
                       subtitle: Text(
                         '${e.sourceName} · ${_ago(e.watchedAt)}'
-                        '${pct > 0 ? " · 已看 $pct%" : ""}',
+                        '${e.positionMs > 0 ? " · 已看 ${_positionLabel(e.positionMs)}" : ""}',
                         style: const TextStyle(fontSize: 11),
                       ),
                       onTap: () async {
@@ -237,7 +237,6 @@ class _HistoryList extends StatelessWidget {
           itemBuilder: (context, i) {
             final g = groups[i];
             final latest = g.latest;
-            final pct = g.progressPct;
             final isMulti = g.episodeCount > 1;
             return InkWell(
               onTap: () => _HistoryPageState._openEntry(context, latest),
@@ -303,9 +302,9 @@ class _HistoryList extends StatelessWidget {
                                           height: 1.3)),
                                 ),
                               const SizedBox(width: 8),
-                              if (pct > 0) ...[
+                              if (latest.positionMs > 0) ...[
                                 const SizedBox(width: 8),
-                                Text('续播 $pct%',
+                                Text('续播 ${_HistoryPageState._positionLabel(latest.positionMs)}',
                                     style: Theme.of(context)
                                         .textTheme
                                         .labelSmall

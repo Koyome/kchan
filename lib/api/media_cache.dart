@@ -54,6 +54,7 @@ import 'ad_trace_playlist.dart';
 import 'offline_media.dart' show OfflineMedia, OfflineMediaException;
 import 'diag_log.dart' show kLog;
 import '../store/local_store.dart';
+import 'ad_removal.dart';
 import 'playback_probe.dart';
 
 /// 一个待代理的地址（播放列表 / 分片 / 密钥都算）
@@ -63,6 +64,7 @@ class _Target {
   final String url;
   final Map<String, String> headers;
   final bool playlist;
+  String? adLabel;
 
   /// 这个分片属于哪些播放列表（用于「已缓存区间」统计）
   final Set<String> owners = {};
@@ -448,6 +450,7 @@ class MediaCache {
     Map<String, String> headers, {
     bool isHls = false,
     bool isMp4 = false,
+    String? adLabel,
   }) async {
     if (!enabled) {
       return MediaCacheHandle(playUrl: url, directUrl: url);
@@ -500,7 +503,7 @@ class MediaCache {
       // 【v2.2.0】自检失败重试一次（上游偶发超时/一次 302 抖动都会让首测失败），
       // 两次都失败才认为代理不可用 —— 因为「代理不可用 = 广告拦不住」。
       for (var attempt = 0; attempt < 2; attempt++) {
-        final pid = _register(url, headers, playlist: true);
+        final pid = _register(url, headers, playlist: true, adLabel: adLabel);
         final proxied = '$baseLocalUrl${_playlistPath(pid)}';
         final ok = await _selfCheck(proxied);
         if (ok) {
@@ -539,6 +542,7 @@ class MediaCache {
     String url,
     Map<String, String> headers, {
     void Function(AdTracePlaylist)? onAdTrace,
+    String? adLabel,
   }) async {
     try {
       final _Playlist? playlist;
@@ -552,7 +556,7 @@ class MediaCache {
       if (playlist == null || !_isSingleVod(playlist)) return null;
       final stripped = await _filterPlaylist(
         playlist,
-        _Target('local', url, headers, playlist: true),
+        _Target('local', url, headers, playlist: true)..adLabel = adLabel,
         absoluteUris: true,
         onAdTrace: onAdTrace,
       );
@@ -560,7 +564,8 @@ class MediaCache {
       final dir = Directory.systemTemp;
       final f = File(
           '${dir.path}${Platform.pathSeparator}kchan_adfree_${DateTime.now().microsecondsSinceEpoch}.m3u8');
-      await f.writeAsString(stripped, flush: true);
+      await f.writeAsString(stripped.body, flush: true);
+      Store.adRemovals.record(adLabel, stripped.removal);
       kLog('[去广告] 已生成本地去广告播放列表: ${f.path}');
       return f.path;
     } catch (e) {
@@ -631,12 +636,16 @@ class MediaCache {
   }
 
   String _register(String url, Map<String, String> headers,
-      {required bool playlist}) {
+      {required bool playlist, String? adLabel}) {
     final key = '$playlist|$url|${headers['Referer'] ?? ''}';
     final exist = _targetByKey[key];
-    if (exist != null) return exist;
+    if (exist != null) {
+      if (adLabel != null) _targets[exist]?.adLabel = adLabel;
+      return exist;
+    }
     final id = (_nextId++).toString();
     final t = _Target(id, url, headers, playlist: playlist);
+    t.adLabel = adLabel;
     _targets[id] = t;
     _targetByKey[key] = id;
     return id;
@@ -686,9 +695,9 @@ class MediaCache {
       await req.response.close();
       return;
     }
-    final body = await _filterPlaylist(playlist, t, absoluteUris: originSegments);
+    final filtered = await _filterPlaylist(playlist, t, absoluteUris: originSegments);
     final res = req.response;
-    if (body == null) {
+    if (filtered == null) {
       res.statusCode = HttpStatus.notFound;
       await res.close();
       return;
@@ -697,13 +706,14 @@ class MediaCache {
         ContentType('application', 'vnd.apple.mpegurl', charset: 'utf-8');
     res.headers.set('Access-Control-Allow-Origin', '*');
     res.headers.set('Cache-Control', 'no-cache');
-    final bytes = utf8.encode(body);
+    final bytes = utf8.encode(filtered.body);
     res.contentLength = bytes.length;
     res.add(bytes);
     await res.close();
+    Store.adRemovals.record(t.adLabel, filtered.removal);
   }
 
-  Future<String?> _filterPlaylist(
+  Future<({String body, AdRemoval? removal})?> _filterPlaylist(
     _Playlist playlist,
     _Target t, {
     bool absoluteUris = false,
@@ -925,7 +935,7 @@ class MediaCache {
     return out;
   }
 
-  String? _rewritePlaylist(
+  ({String body, AdRemoval? removal})? _rewritePlaylist(
     _Playlist playlist,
     _Target owner,
     List<String> rawLines, {
@@ -1206,6 +1216,9 @@ class MediaCache {
     final removedMs = removed.fold<int>(0, (ms, s) => ms + s.durMs);
     final droppedSec = (removedMs / 1000).round();
 
+    final adRemoval = owner.adLabel == null
+        ? null : AdRemoval.fromPlaylist(rawLines, base, toDrop);
+
     if (absoluteUris) {
       if (toDrop.isEmpty) return null;
       try {
@@ -1213,7 +1226,7 @@ class MediaCache {
       } catch (_) {
         PlaybackProbe.log('AD_LIST', 'id=local traceUnavailable=true');
       }
-      return [
+      return (body: [
         for (var i = 0; i < entries.length; i++)
           if (!toDrop.contains(i))
             if (entries[i].uri case final uri?)
@@ -1221,7 +1234,7 @@ class MediaCache {
             else
               _rewriteUriAttr(entries[i].raw, base),
         '',
-      ].join('\n');
+      ].join('\n'), removal: adRemoval);
     }
 
     // ── 播放监测：记录播放器实际拿到的列表 + 删了什么 ──────────────
@@ -1305,7 +1318,8 @@ class MediaCache {
         out.add(e.raw);
         continue;
       }
-      final id = _register(abs, owner.headers, playlist: isSub);
+      final id = _register(abs, owner.headers, playlist: isSub,
+          adLabel: isSub ? owner.adLabel : null);
       _targets[id]?.owners.add(owner.id);
       if (isSub) {
         _childOf[owner.id] = id;
@@ -1336,7 +1350,7 @@ class MediaCache {
         '${droppedSec > 0 ? " / 剔除 ${droppedSec}s → 剩 ${kept.length} 片" : " / 未发现广告块"}');
     // 播放列表已就绪 → 立刻开始高并发预取
     _maybeStartPrefetch(owner.id, isVod: isVod);
-    return out.join('\n');
+    return (body: out.join('\n'), removal: adRemoval);
   }
 
   static final _hlsUriAttribute = RegExp(r'([:,])URI="([^"]+)"');
@@ -1361,7 +1375,8 @@ class MediaCache {
           tag == '#EXT-X-I-FRAME-STREAM-INF' ||
           tag == '#EXT-X-IMAGE-STREAM-INF' ||
           tag == '#EXT-X-RENDITION-REPORT';
-      final id = _register(abs, owner.headers, playlist: playlist);
+      final id = _register(abs, owner.headers, playlist: playlist,
+          adLabel: playlist ? owner.adLabel : null);
       _targets[id]?.owners.add(owner.id);
       final path = playlist
           ? _playlistPath(id)

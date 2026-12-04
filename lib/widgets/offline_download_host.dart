@@ -9,6 +9,7 @@ import '../api/android_webview_resolver.dart';
 import '../api/ios_webview_resolver.dart';
 import '../api/offline_downloads.dart';
 import '../api/play_resolver.dart';
+import '../api/playback_source_order.dart';
 import '../api/resolver_platform.dart';
 
 class OfflineDownloadHost extends StatefulWidget {
@@ -63,7 +64,8 @@ class _OfflineDownloadHostState extends State<OfflineDownloadHost> {
     final ios = detectWebViewPlatform() == WebViewPlatform.ios;
     final resolver = createWebViewResolver(
       iosResolver: ios ? IosWebViewResolver() : null,
-      preferHls: !isDirectVideoSource(request.rule.name),
+      preferHls: !isDirectVideoSource(request.rule.name) &&
+          !isMp4PlaybackSource(request.rule.name, [request.page]),
       forwardRequestHeaders: true,
       androidControllerFactory: () {
         if (!mounted || stop.cancelled) {

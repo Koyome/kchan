@@ -63,10 +63,13 @@ class PlayerPage extends StatefulWidget {
   final String episodeDesc;
   final Future<List<Episode>>? bangumiEpisodes;
   final int startPositionMs;
+  final int startDurationMs;
 
   /// 同一番剧的可切换线路（(规则, 分集) 列表），供播放页内换源
   final List<PlayerAlternative> alternatives;
   final List<PlayerAlternative> Function(double episodeSort)? alternativesForEpisode;
+  final Listenable? sourceUpdates;
+  final VoidCallback? browseSources;
 
   /// 【v1.9.2】当前源的全部播放线路（Kazumi 的「播放线路1/2…」）。
   ///
@@ -103,8 +106,11 @@ class PlayerPage extends StatefulWidget {
     this.episodeDesc = '',
     this.bangumiEpisodes,
     this.startPositionMs = 0,
+    this.startDurationMs = 0,
     this.alternatives = const [],
     this.alternativesForEpisode,
+    this.sourceUpdates,
+    this.browseSources,
     this.lines = const [],
     this.episodes = const [],
     this.startLineIndex = 0,
@@ -250,7 +256,8 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   bool get _canChooseEpisodes =>
-      _currentEpisodes.isNotEmpty || _lines.isNotEmpty || _alternatives.isNotEmpty;
+      _currentEpisodes.isNotEmpty || _lines.isNotEmpty ||
+      _alternatives.isNotEmpty || widget.sourceUpdates != null;
 
   /// 兜底：需要在 WebView 里播放的页面
   String? _manualUrl;
@@ -297,6 +304,9 @@ class _PlayerPageState extends State<PlayerPage> {
 
   /// 换线路时要沿用的播放位置（毫秒）；0 表示不沿用。
   int _pendingResumeMs = 0;
+  int? _queuedSeekMs;
+  late int _pendingDurationMs = widget.startDurationMs;
+  VideoHandle? _resumeController;
 
   /// 最近一次已知的播放位置：流突然报错时拿它做续播（出错瞬间 position 可能是 0）
   int _lastKnownPosMs = 0;
@@ -490,7 +500,13 @@ class _PlayerPageState extends State<PlayerPage> {
       mounted && !_disposed &&
       ((!_episodeAware && !_isIos) || generation == _switchGen);
   int get _initialPositionMs =>
-      _episodeAware && _epSort != widget.episodeSort ? 0 : widget.startPositionMs;
+      (_episodeAware || _isMobile) && _epSort != widget.episodeSort
+          ? 0
+          : widget.startPositionMs;
+  int get _switchPositionMs => _queuedSeekMs ??
+      ((_controller?.position.inMilliseconds ?? 0) > 0
+          ? _controller!.position.inMilliseconds
+          : (_pendingResumeMs > 0 ? _pendingResumeMs : _initialPositionMs));
   bool get _isIos => !kIsWeb && Platform.isIOS;
   bool get _isMobile => _isAndroid || _isIos;
   static const _iosPlayback = MethodChannel('me.koyome.kchan/ios_playback');
@@ -543,9 +559,14 @@ class _PlayerPageState extends State<PlayerPage> {
       if (controller != null) _syncIosSystemPlayback(controller);
     }, onError: (Object _) {});
     WidgetsBinding.instance.addObserver(_lifecycle);
-    _lifecycle.onPause = _isIos ? _onIosInactive : () {
-      _footprintRevision++;
-      _saveProgress();
+    _lifecycle.onPause = () {
+      if (_isIos) {
+        _onIosInactive();
+      } else {
+        _footprintRevision++;
+        _saveProgress();
+      }
+      if (_isMobile) unawaited(Store.history.flush());
     };
     if (_isIos) _lifecycle.onResume = _onIosResume;
     // 【v2.0.0】弹幕调度器与显示设置必须在 boot 之前就绪：
@@ -1137,13 +1158,18 @@ class _PlayerPageState extends State<PlayerPage> {
       return;
     }
 
-    // 已经有直链（历史续播）：直接播
-    if (widget.playUrl != null &&
-        widget.playUrl!.isNotEmpty &&
-        overridePageUrl == null) {
-      final started = await _startPlayback(PlayInfo(url: widget.playUrl!));
-      if (!started && widget.offline && mounted) {
-        await _failover(reason: '无法播放这集本地视频');
+    // 在线续播优先用剧集页重新解析，旧直链可能已经过期。
+    final savedUrl = widget.playUrl;
+    if (savedUrl != null && savedUrl.isNotEmpty && overridePageUrl == null &&
+        (widget.offline || !_isMobile || rule == null || (pageUrl ?? '').isEmpty)) {
+      var started = false;
+      try {
+        started = await _startPlayback(PlayInfo(url: savedUrl));
+      } catch (_) {
+        if (!_isMobile) rethrow;
+      }
+      if (!started && _isCurrent(generation) && (_isMobile || widget.offline)) {
+        await _failover(reason: widget.offline ? '无法播放这集本地视频' : '上次的播放地址已不可用');
       }
       return;
     }
@@ -1172,7 +1198,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final fastIosSource = _isIos &&
         (isDirectVideoSource(rule.name) || isXfdmPlayPage(pageUrl) ||
          isSefunEpisode(pageUrl));
-    if (!ok && mounted && !_autoRetried && !spaRule && !fastIosSource &&
+    if (!ok && !_isMobile && mounted && !_autoRetried && !spaRule && !fastIosSource &&
         !_sourceRateLimited) {
       _autoRetried = true;
       setState(() => _statusText = '解析失败，自动重试中…');
@@ -1255,11 +1281,19 @@ class _PlayerPageState extends State<PlayerPage> {
     final webview = createWebViewResolver(
       iosResolver: iosResolver,
       androidControllerFactory: _isAndroid ? () => _ensureWebView(gen) : null,
+      forwardRequestHeaders: _isAndroid,
+      preferHls: !isDirectVideoSource(rule.name) && !isMp4PlaybackSource(rule.name),
     );
     if (webview is AndroidWebViewResolver) _androidResolver = webview;
     if (webview is EdgeCdpResolver) _edgeResolver = webview;
+    final adLabel = _isMobile ? _adLabel : null;
     final resolver = PlayResolver(
       webview: webview,
+      onAdRemoval: (removal) {
+        if (_isCurrent(gen) && Store.settings.adFilterEnabled) {
+          Store.adRemovals.record(adLabel, removal);
+        }
+      },
       iosPlayback: _isIos,
       isCancelled: _episodeAware || _isIos ? () => !_isCurrent(gen) : null,
     );
@@ -1373,7 +1407,7 @@ class _PlayerPageState extends State<PlayerPage> {
           return ok;
         } catch (e) {
           // 两种解码后端都起播失败时，回到自动换源，不让异常中断整条链。
-          kLog('[播放] 当前线路起播失败，尝试下一线路: $e');
+          kLog('[播放] 当前线路起播失败: $e');
           return false;
         }
       }
@@ -1384,7 +1418,7 @@ class _PlayerPageState extends State<PlayerPage> {
         _preflightRetried = true;
         kLog('[播放] 预检被拒，重新解析一次拿新地址');
         await Future<void>.delayed(const Duration(milliseconds: 800));
-        if (!mounted) return true;
+        if (!_isCurrent(gen)) return false;
         final again = await _resolveAndPlay(rule, pageUrl);
         if (again) return true;
       }
@@ -1468,6 +1502,19 @@ class _PlayerPageState extends State<PlayerPage> {
   /// 备选列表在详情页生成时已按「直链源优先」排序。
   /// 全部失败时显示重试和可用线路。
   Future<void> _failover({String reason = ''}) async {
+    if (_isMobile) {
+      if (!_isCurrent(_switchGen)) return;
+      _playbackNotification?.clear();
+      _iosSystemPlayback?.clear();
+      unawaited(_stopResolverWebView());
+      setState(() {
+        _stage = _Stage.failed;
+        _error = (_sourceRateLimited ? XfdmPlaybackRateLimit.active?.toString() : null) ?? _sefunError ??
+            (reason.isEmpty ? '当前线路未能加载本集。' : reason);
+      });
+      return;
+    }
+
     // 【v2.1.12】手机端限制自动换源次数：每条最多 11 秒，7 条全试会等太久。
     // 用进度文案告诉用户「在换线路」，而不是让他以为卡死。
     final maxSwitch = _useMediaCache ? 3 : 99;
@@ -1534,6 +1581,15 @@ class _PlayerPageState extends State<PlayerPage> {
   Future<void> _resetForSwitch(KazumiRule rule, String pageUrl, String epTitle,
       double epSort, {int? targetEpisodeId, PlayerAlternative? alternative}) async {
     _saveProgress();
+    if (_isMobile) {
+      if (_epSort == epSort) {
+        final duration = _controller?.duration.inMilliseconds ?? 0;
+        if (duration > 0) _pendingDurationMs = duration;
+      } else {
+        _pendingDurationMs = 0;
+        _queuedSeekMs = null;
+      }
+    }
     _playbackNotification?.suspend();
     _iosSystemPlayback?.suspend();
     Future<void>? cleanup;
@@ -1785,7 +1841,7 @@ class _PlayerPageState extends State<PlayerPage> {
     // ═══════════════════════════════════════════════════════════════════
     final originalUrl = info.url;
 
-    void recordHistory() {
+    void recordHistory({int? positionMs, int durationMs = 0}) {
       if (widget.offline) return;
       try {
         Store.history.push(HistoryEntry(
@@ -1796,7 +1852,8 @@ class _PlayerPageState extends State<PlayerPage> {
           playUrl: info.url,
           sourceName: _rule?.name ?? '本地播放',
           pageUrl: _pageUrl ?? '',
-          positionMs: _initialPositionMs,
+          positionMs: positionMs ?? _initialPositionMs,
+          durationMs: durationMs,
           watchedAt: DateTime.now().millisecondsSinceEpoch,
         ));
       } catch (e, st) {
@@ -1804,7 +1861,7 @@ class _PlayerPageState extends State<PlayerPage> {
         debugPrint('$e\n$st');
       }
     }
-    if (!_episodeAware) recordHistory();
+    if (!_isMobile && !_episodeAware) recordHistory();
 
     // ═══════════════════════════════════════════════════════════════════
     // 【v1.9.9 · 防「两条线路同时播」】创建新控制器前，兜底释放可能残留的旧实例。
@@ -2065,16 +2122,24 @@ class _PlayerPageState extends State<PlayerPage> {
     // 【v1.9.1】原先这里还会叠加规则里写死的前贴广告时长（DM84 的 16s），
     // 无条件把起播位置推到 16 秒，导致每集正片开头被吞。现已移除，
     // 仅保留用户自己的续播位置。
-    final resumeMs = _pendingResumeMs > 0 ? _pendingResumeMs : _initialPositionMs;
+    final resumeMs = _queuedSeekMs ??
+        (_pendingResumeMs > 0 ? _pendingResumeMs : _initialPositionMs);
+    _queuedSeekMs = null;
     _pendingResumeMs = 0;
     if (adTraceId != null) {
       PlaybackProbe.log('AD_START', 'run=$adTraceId resumeMs=$resumeMs');
     }
-    if (resumeMs > 1000) {
+    if (resumeMs > (_isMobile ? 0 : 1000)) {
       // 【v2.1.16】起播阶段的 seek 可能被 mpv 丢掉（此时 demuxer 还没就绪，
       // 尤其经过本地缓存代理后首次打开更慢）。实测：日志打了「续播 → 152s」，
       // 实际却从 0 开始播。这里改成「seek 后校验 + 最多补两次」。
-      unawaited(_resumeTo(controller, resumeMs));
+      if (_isMobile) _resumeController = controller;
+      unawaited(_resumeTo(controller, resumeMs).whenComplete(() {
+        if (identical(_resumeController, controller)) {
+          _resumeController = null;
+          if (_isCurrent(gen) && identical(_controller, controller)) _saveProgress();
+        }
+      }));
     }
 
     // 起播沿用上次选择的倍速（v1.8.0）
@@ -2097,7 +2162,13 @@ class _PlayerPageState extends State<PlayerPage> {
     if (!_isCurrent(gen)) return false;
     _showPlaybackNotification(controller, gen);
     _syncIosSystemPlayback(controller);
-    if (_isWindows) recordHistory();
+    if (_isMobile) {
+      final duration = controller.duration.inMilliseconds;
+      if (duration > 0) _pendingDurationMs = duration;
+      recordHistory(positionMs: resumeMs, durationMs: _pendingDurationMs);
+    } else if (_isWindows) {
+      recordHistory();
+    }
 
     _saveTimer?.cancel();
     _saveTimer = Timer.periodic(const Duration(seconds: 5), (_) => _saveProgress());
@@ -2297,7 +2368,7 @@ class _PlayerPageState extends State<PlayerPage> {
       await Future<void>.delayed(const Duration(milliseconds: 1800));
       if (!stillActive()) return;
       // 已经落在目标附近（或被用户/广告跳过推得更远）→ 成功
-      if (c.position.inMilliseconds >= resumeMs - 4000) return;
+      if (c.position.inMilliseconds >= resumeMs - (_isMobile ? 0 : 4000)) return;
     }
     kLog('[播放] 续播未落位（当前 ${c.position.inSeconds}s），继续正常播放');
   }
@@ -2357,12 +2428,16 @@ class _PlayerPageState extends State<PlayerPage> {
     kLog('[播放] 播放失败，已清除解析缓存，重试将重新解析');
     // 【v2.1.17】出错前记住播放位置：重试/换线路后要回到这里，
     // 否则「看着看着断流 → 自动重试 → 从 0 开始」= 用户说的进度错乱。
-    final lastPos = _controller?.position;
-    final fallback = (lastPos?.inMilliseconds ?? 0) > 3000
-        ? lastPos!.inMilliseconds
-        : _lastKnownPosMs;
-    if (_pendingResumeMs == 0 && fallback > 3000) {
+    final lastPos = _controller?.position.inMilliseconds ?? 0;
+    final minimum = _isMobile ? 0 : 3000;
+    final fallback = lastPos > minimum ? lastPos : _lastKnownPosMs;
+    if (_pendingResumeMs == 0 && fallback > minimum) {
       _pendingResumeMs = fallback;
+    }
+    if (_isMobile) {
+      final duration = _controller?.duration.inMilliseconds ?? 0;
+      if (duration > 0) _pendingDurationMs = duration;
+      if (lastPos > 0) _saveProgress();
     }
     final old = _controller;
     _playbackNotification?.suspend();
@@ -2382,7 +2457,7 @@ class _PlayerPageState extends State<PlayerPage> {
       if (ok) return;
     }
     if (!_isCurrent(generation)) return;
-    await _failover(reason: '播放出错（$msg），正在自动切换线路…');
+    await _failover(reason: _isMobile ? '当前线路播放中断。' : '播放出错（$msg），正在自动切换线路…');
   }
 
   /// 本次会话是否已对同一源做过播放重试（换源/换集时重置）
@@ -2776,6 +2851,9 @@ class _PlayerPageState extends State<PlayerPage> {
     return false;
   }
 
+  String get _adLabel =>
+      '${widget.subject.displayName} · 第 ${_epSort.toStringAsFixed(0)} 集${_rule == null ? '' : ' · ${_rule!.name}'}';
+
   Future<MediaCacheHandle> _preparePlayUrl(
     PlayInfo info, {
     void Function(AdTracePlaylist)? onAdTrace,
@@ -2783,12 +2861,14 @@ class _PlayerPageState extends State<PlayerPage> {
     if (widget.offline || !_useMediaCache || !MediaCache.enabled || _iosAirPlay) {
       return MediaCacheHandle(playUrl: info.url, directUrl: info.url);
     }
+    final adLabel = _isMobile ? _adLabel : null;
     try {
       final h = await MediaCache.instance.prepare(
         info.url,
         info.headers,
         isHls: info.isHls,
         isMp4: _rule?.name == '7sefun' && info.type == 'video/mp4',
+        adLabel: adLabel,
       );
       if (h.proxied) {
         kLog('[缓存] 走本地代理（分片将落盘）: ${info.url.split('?').first}');
@@ -2808,7 +2888,8 @@ class _PlayerPageState extends State<PlayerPage> {
       }
       if (!Store.settings.adFilterEnabled) return h;
       final adFree = await MediaCache.instance
-          .buildStrippedPlaylistFile(info.url, info.headers, onAdTrace: onAdTrace);
+          .buildStrippedPlaylistFile(info.url, info.headers,
+              onAdTrace: onAdTrace, adLabel: adLabel);
       if (adFree != null) {
         kLog('[播放] 已改用「本地已去广告」播放列表起播');
         PlaybackProbe.log('CACHE',
@@ -2958,7 +3039,7 @@ class _PlayerPageState extends State<PlayerPage> {
   void _saveProgress() {
     if (_isMobile) unawaited(Store.watchFootprint.flush());
     final c = _controller;
-    if (c == null || !c.initialized) return;
+    if (c == null || !c.initialized || identical(_resumeController, c)) return;
     final pos = c.position.inMilliseconds;
     final dur = c.duration.inMilliseconds;
     if (_isIos) {
@@ -3814,7 +3895,9 @@ class _PlayerPageState extends State<PlayerPage> {
     }
 
     // 【v2.1.17】切线路时保留当前播放位置（同一集才沿用）
-    final keepPos = _controller?.position;
+    final keepPos = _isMobile
+        ? Duration(milliseconds: _switchPositionMs)
+        : _controller?.position;
     final sameEpisode = pick.sort == _epSort;
     _showHint('切换到 ${target.name.isEmpty ? "播放线路${index + 1}" : target.name}'
         '（第 ${pick.sort.toStringAsFixed(0)} 集 · $mappedBy）');
@@ -3837,6 +3920,17 @@ class _PlayerPageState extends State<PlayerPage> {
     setState(() {});
   }
 
+  int _episodeIdFor(double sort, List<PlayerLine> lines) {
+    if (sort == _epSort && _epId > 0) return _epId;
+    if (sort == widget.episodeSort && widget.episodeId > 0) return widget.episodeId;
+    final road = lines.where((line) =>
+        line.episodes.any((episode) => episode.sort == sort)).firstOrNull;
+    if (road == null) return 0;
+    final numbers = road.episodes.where((episode) => episode.canMatchBangumi)
+        .map((episode) => episode.sort);
+    return matchEpisodes(_bangumiEpisodes, numbers)[sort.round()]?.id ?? 0;
+  }
+
   /// 换线路 / 换源重试（手动）
   ///
   /// 用户**明确点了某条线路**时，即使它之前自动切换试过、失败了，
@@ -3845,11 +3939,13 @@ class _PlayerPageState extends State<PlayerPage> {
     _triedSources.remove(rule.name);
     _triedSources.add(rule.name);
     // 同一个集号才沿用位置
-    final keepPos = _controller?.position;
-    _pendingResumeMs = (epSort == _epSort && (keepPos?.inMilliseconds ?? 0) > 2000)
-        ? keepPos!.inMilliseconds
+    final keepMs = _isMobile ? _switchPositionMs : _controller?.position.inMilliseconds ?? 0;
+    _pendingResumeMs = epSort == _epSort && keepMs > (_isMobile ? 0 : 2000)
+        ? keepMs
         : 0;
-    final episodeId = (epSort == widget.episodeSort) ? widget.episodeId : 0;
+    final episodeId = _isMobile
+        ? _episodeIdFor(epSort, alternative?.lines ?? _lines)
+        : (epSort == widget.episodeSort ? widget.episodeId : 0);
     if (!_episodeAware) _epId = episodeId;
     final reset = _resetForSwitch(rule, pageUrl, epTitle, epSort,
         targetEpisodeId: episodeId, alternative: alternative);
@@ -3868,11 +3964,13 @@ class _PlayerPageState extends State<PlayerPage> {
       {Duration? carryPosition}) async {
     // 切集时：同一集号沿用位置；换了集则回到 0（新的一集从头看）
     _pendingResumeMs =
-        (carryPosition != null && carryPosition.inMilliseconds > 2000)
+        (carryPosition != null && carryPosition.inMilliseconds > (_isMobile ? 0 : 2000))
             ? carryPosition.inMilliseconds
             : 0;
     // 集 id 只在「同 sort」时才可信，否则置 0（避免把进度写到别的集上）
-    final episodeId = (ep.sort == widget.episodeSort) ? widget.episodeId : 0;
+    final episodeId = _isMobile
+        ? _episodeIdFor(ep.sort.toDouble(), _lines)
+        : (ep.sort == widget.episodeSort ? widget.episodeId : 0);
     if (!_episodeAware) _epId = episodeId;
     final rule = _rule;
     if (rule == null) return;
@@ -3958,8 +4056,9 @@ class _PlayerPageState extends State<PlayerPage> {
     // 【v2.1.12】离开播放页时也必须清空解析用 WebView，否则它的声音会继续
     unawaited(_stopResolverWebView());
     // 【v2.1.12】统一走 _teardownAudio（pause → 静音 → await dispose → 关 WebView）
-    unawaited(_teardownAudio());
     _saveProgress();
+    if (_isMobile) unawaited(Store.history.flush());
+    unawaited(_teardownAudio());
     _outWatchdog?.cancel();
     _outWatchdog = null;
     // 离开播放页必须恢复系统息屏策略，否则会一直阻止息屏
@@ -4017,6 +4116,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final portrait = MediaQuery.orientationOf(context) == Orientation.portrait;
     // 【v2.1.12】全屏（横屏）时不使用「视频+选集」布局，避免选集和线路碍事
     final stacked = _isMobile && portrait && !_landscape;
+    final pending = _isMobile && (_stage == _Stage.resolving || _stage == _Stage.failed);
     _updateIosRangeVisibility(!stacked && _showUi && !_locked && _stage == _Stage.playing);
 
     if (stacked) {
@@ -4033,7 +4133,7 @@ class _PlayerPageState extends State<PlayerPage> {
                   color: Colors.black,
                   child: Stack(
                     children: [
-                      Positioned.fill(child: _body()),
+                      Positioned.fill(child: pending ? _pendingControls() : _body()),
                       if (_stage == _Stage.resolving && _isAndroid && _wvCtrl != null)
                         Positioned(right: 0, bottom: 0, child: _miniWebView()),
                       // 【v2.1.12】播放中只保留三个按钮：暂停 / 弹幕 / 全屏
@@ -4052,29 +4152,27 @@ class _PlayerPageState extends State<PlayerPage> {
       );
     }
 
-    final video = Stack(
-      children: [
-        Positioned.fill(child: _body()),
+    final overlays = <Widget>[
         if (_stage == _Stage.resolving && _isAndroid && _wvCtrl != null)
           Positioned(right: 10, bottom: 10, child: _miniWebView()),
         if (_showUi && !_locked && _stage == _Stage.playing) _topBar(),
         if (_showUi && !_locked && _stage == _Stage.playing) _bottomBar(),
-        if (_isIos && !_locked && _stage == _Stage.resolving && _canChooseEpisodes)
-          Positioned(
-            right: 12,
-            bottom: 12,
-            child: FilledButton.tonalIcon(
-              onPressed: _showEpisodeSheet,
-              icon: const Icon(Icons.view_list_rounded),
-              label: const Text('选集 / 切换线路'),
-            ),
-          ),
         if (_locked) _lockBadge(),
         if (_volumeDragging) _volumeHint(),
         if (_brightnessDragging || _brightnessHud) _brightnessHint(),
         if (_stage == _Stage.manualFallback) _manualBar(),
         if (_hint != null) _hintOverlay(_hint!),
         if (_showShortcutTip) _shortcutTip(),
+    ];
+    final video = Stack(
+      children: [
+        Positioned.fill(child: pending ? _pendingControls() : _body()),
+        if (_isIos)
+          Positioned.fill(
+            child: SafeArea(top: false, child: Stack(children: overlays)),
+          )
+        else
+          ...overlays,
       ],
     );
     final showEpisodes = _isWindows &&
@@ -4083,13 +4181,13 @@ class _PlayerPageState extends State<PlayerPage> {
         (_lines.isNotEmpty || _currentEpisodes.isNotEmpty || _alternatives.isNotEmpty);
     return PopScope(
       // 全屏时不允许直接退出页面，先退回选集界面
-      canPop: !_landscape,
+      canPop: !_landscape || pending,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop && _landscape) _toggleOrientation();
       },
       child: Scaffold(
       backgroundColor: Colors.black,
-      body: SafeArea(
+      body: _isIos ? video : SafeArea(
         top: false,
         child: _isWindows
             ? Row(
@@ -4427,6 +4525,110 @@ class _PlayerPageState extends State<PlayerPage> {
     );
   }
 
+  void _retryCurrentSource() {
+    setState(() {
+      _stage = _Stage.resolving;
+      _statusText = '正在重试当前线路…';
+    });
+    unawaited(_boot(freshAttempt: true, forceResolve: true));
+  }
+
+  Widget _pendingControls() {
+    final failed = _stage == _Stage.failed;
+    final position = _switchPositionMs;
+    final duration = _pendingDurationMs;
+    const clockStyle = TextStyle(color: Colors.white70, fontSize: 11);
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6),
+        child: Column(
+          children: [
+            Row(
+              children: [
+                IconButton(
+                  tooltip: '返回',
+                  onPressed: _closePlayer,
+                  icon: const Icon(Icons.arrow_back, color: Colors.white),
+                ),
+                Expanded(
+                  child: Text(
+                    _currentEpisodeTitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.white, fontSize: 13),
+                  ),
+                ),
+                IconButton(
+                  tooltip: '选集 / 切换线路',
+                  onPressed: _canChooseEpisodes || widget.browseSources != null ? _showEpisodeSheet : null,
+                  icon: Icon(Icons.view_list_rounded,
+                      color: _canChooseEpisodes || widget.browseSources != null ? Colors.white : Colors.white38),
+                ),
+                IconButton(
+                  tooltip: _landscape ? '退出全屏' : '全屏',
+                  onPressed: _toggleOrientation,
+                  icon: Icon(_landscape ? Icons.fullscreen_exit : Icons.fullscreen,
+                      color: Colors.white),
+                ),
+              ],
+            ),
+            Expanded(
+              child: Center(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  child: Text(
+                    failed ? '解析失败 · ${_error ?? '请重试。'}' : _statusText,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(color: Colors.white70, fontSize: 13),
+                  ),
+                ),
+              ),
+            ),
+            if (failed)
+              Wrap(
+                alignment: WrapAlignment.center,
+                spacing: 8,
+                children: [
+                  TextButton(
+                    onPressed: _retryCurrentSource,
+                    child: const Text('重试', style: TextStyle(color: Colors.white)),
+                  ),
+                  FilledButton.tonal(
+                    onPressed: _showEpisodeSheet,
+                    child: const Text('加载其他线路'),
+                  ),
+                ],
+              ),
+            if (!failed) const LinearProgressIndicator(minHeight: 2),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: Row(
+                children: [
+                  Text(_fmt(Duration(milliseconds: position)), style: clockStyle),
+                  Expanded(
+                    child: SizedBox(
+                      height: 28,
+                      child: Slider(
+                        value: duration > 0 ? position.clamp(0, duration) / duration : 0,
+                        onChanged: duration > 0
+                            ? (value) => setState(() => _queuedSeekMs = (value * duration).round())
+                            : null,
+                        semanticFormatterCallback: (value) =>
+                            _fmt(Duration(milliseconds: (value * duration).round())),
+                      ),
+                    ),
+                  ),
+                  Text(duration > 0 ? _fmt(Duration(milliseconds: duration)) : '–:––',
+                      style: clockStyle),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _body() {
     switch (_stage) {
       case _Stage.resolving:
@@ -4477,11 +4679,11 @@ class _PlayerPageState extends State<PlayerPage> {
         }
         final raw = c.aspectRatio;
         final screenW = MediaQuery.of(context).size.width;
-        final screenH = MediaQuery.of(context).size.height;
         // 画面比例：0 原始 / 1 16:9 / 2 4:3 / 3 铺满（按屏幕比例填充，可裁切）
-        final ar = _fitMode == 1
-            ? 16 / 9
-            : (_fitMode == 2 ? 4 / 3 : (_fitMode == 3 ? screenW / screenH : raw));
+        final ar = _fitMode == 1 ? 16 / 9 : (_fitMode == 2 ? 4 / 3 : raw);
+        Widget fitVideo(Widget video) => _fitMode == 3
+            ? SizedBox.expand(child: video)
+            : Center(child: AspectRatio(aspectRatio: ar, child: video));
         return GestureDetector(
           onTap: _locked ? null : _toggleUi,
           // 双击：桌面端 = 全屏（PotPlayer / VLC / Kazumi 的一致习惯）；
@@ -4540,14 +4742,10 @@ class _PlayerPageState extends State<PlayerPage> {
                     _onVolumeDragEnd();
                   }
                 },
-          child: Center(
-            child: AspectRatio(
-              aspectRatio: ar,
-              // 弹幕层叠在视频上（不拦手势，手势由外层 GestureDetector 管）
-              child: Stack(
+          child: fitVideo(Stack(
                 fit: StackFit.expand,
                 children: [
-                  c.videoWidget(fit: BoxFit.contain),
+                  c.videoWidget(fit: _fitMode == 3 ? BoxFit.cover : BoxFit.contain),
                   // 【仅 Android】就绪前的小转圈：视频表面照挂，只是叠个提示。
                   if (_isAndroid) ListenableBuilder(
                     listenable: c,
@@ -4649,9 +4847,7 @@ class _PlayerPageState extends State<PlayerPage> {
                       ),
                     ),
                 ],
-              ),
-            ),
-          ),
+          )),
         );
     }
   }
@@ -4795,10 +4991,17 @@ class _PlayerPageState extends State<PlayerPage> {
       _windowFullscreen = false;
     }
     // 【v2.1.12】全屏时点返回 = 退出全屏，回到选集界面（不是回详情页）
+    if (_isMobile && _stage != _Stage.playing) {
+      _switchGen++;
+      Navigator.of(context).pop();
+      return;
+    }
     if (_landscape) {
       _toggleOrientation();
       return;
     }
+    _saveProgress();
+    if (_isMobile) unawaited(Store.history.flush());
     // 先彻底停掉声音，再关页面
     await _teardownAudio();
     if (mounted) Navigator.of(context).maybePop();
@@ -5115,8 +5318,12 @@ class _PlayerPageState extends State<PlayerPage> {
 
   void _showEpisodeSheet() {
     final eps = _currentEpisodes;
-    final sources = _alternatives;
-    if (eps.isEmpty && _lines.isEmpty && sources.isEmpty) {
+    if (eps.isEmpty && _lines.isEmpty && _alternatives.isEmpty && widget.sourceUpdates == null) {
+      final browse = widget.browseSources;
+      if (browse != null) {
+        browse();
+        return;
+      }
       _showHint('没有可切换的剧集');
       return;
     }
@@ -5134,50 +5341,56 @@ class _PlayerPageState extends State<PlayerPage> {
           maxHeight: MediaQuery.sizeOf(context).height * 0.85),
       builder: (ctx) => FutureBuilder<List<Episode>>(
         future: widget.bangumiEpisodes,
-        builder: (ctx, _) => _EpisodePanel(
-          title: widget.subject.displayName,
-          sourceName: sourceRule?.name ?? '',
-          lines: lines,
-          lineIndex: selectedLine,
-          alternatives: sources,
-          episodes: List<PlayerEpisodeOption>.of(eps)
-            ..sort((a, b) => a.sort.compareTo(b.sort)),
-          titles: _episodeTitles,
-          currentSort: currentSort,
-          onDownload: !allowDownload ? null : (context, index, alternative, episodes) {
-            _showLineDownloads(context, alternative?.rule ?? sourceRule,
-                alternative?.availableLines ?? lines, index, episodes);
-          },
-          onPickEpisode: (ep, index, alternative) {
-            Navigator.pop(ctx);
-            final pickedRule = alternative?.rule ?? sourceRule;
-            if (pickedRule == null) return;
-            if (alternative != null || pickedRule.name != _rule?.name) {
-              _switchTo(pickedRule, ep.pageUrl, ep.title, ep.sort.toDouble(),
-                alternative: PlayerAlternative(
-                  rule: pickedRule,
-                  sourceName: pickedRule.name,
-                  lines: alternative?.availableLines ?? lines,
-                  lineIndex: index,
-                  pageUrl: ep.pageUrl,
-                  episodeTitle: ep.title,
-                  episodeSort: ep.sort.toDouble(),
-                ),
-              );
-            } else if (index != _lineIndex) {
-              _switchLine(index, episode: ep);
-            } else if (ep.pageUrl != _pageUrl || ep.sort != _epSort) {
-              _switchEpisode(ep);
-            }
-          },
-          onPickLine: (i) {
-            Navigator.pop(ctx);
-            _switchLine(i);
-          },
-          onPickAlternative: (a) {
-            Navigator.pop(ctx);
-            _switchTo(a.rule, a.pageUrl, a.episodeTitle, a.episodeSort, alternative: a);
-          },
+        builder: (ctx, _) => AnimatedBuilder(
+          animation: Listenable.merge([widget.sourceUpdates]),
+          builder: (ctx, _) => _EpisodePanel(
+            title: widget.subject.displayName,
+            sourceName: sourceRule?.name ?? '',
+            lines: lines,
+            lineIndex: selectedLine,
+            alternatives: _alternatives,
+            failedSource: _stage == _Stage.failed ? _rule?.name : null,
+            episodes: List<PlayerEpisodeOption>.of(eps)
+              ..sort((a, b) => a.sort.compareTo(b.sort)),
+            titles: _episodeTitles,
+            currentSort: currentSort,
+            onDownload: !allowDownload ? null : (context, index, alternative, episodes) {
+              _showLineDownloads(context, alternative?.rule ?? sourceRule,
+                  alternative?.availableLines ?? lines, index, episodes);
+            },
+            onPickEpisode: (ep, index, alternative) {
+              Navigator.pop(ctx);
+              final pickedRule = alternative?.rule ?? sourceRule;
+              if (pickedRule == null) return;
+              if (alternative != null || pickedRule.name != _rule?.name) {
+                _switchTo(pickedRule, ep.pageUrl, ep.title, ep.sort.toDouble(),
+                  alternative: PlayerAlternative(
+                    rule: pickedRule,
+                    sourceName: pickedRule.name,
+                    lines: alternative?.availableLines ?? lines,
+                    lineIndex: index,
+                    pageUrl: ep.pageUrl,
+                    episodeTitle: ep.title,
+                    episodeSort: ep.sort.toDouble(),
+                  ),
+                );
+              } else if (index != _lineIndex) {
+                _switchLine(index, episode: ep);
+              } else if (ep.pageUrl != _pageUrl || ep.sort != _epSort) {
+                _switchEpisode(ep);
+              } else if (_stage == _Stage.failed) {
+                _retryCurrentSource();
+              }
+            },
+            onPickLine: (i) {
+              Navigator.pop(ctx);
+              _switchLine(i);
+            },
+            onPickAlternative: (a) {
+              Navigator.pop(ctx);
+              _switchTo(a.rule, a.pageUrl, a.episodeTitle, a.episodeSort, alternative: a);
+            },
+          ),
         ),
       ),
     );
@@ -5185,7 +5398,11 @@ class _PlayerPageState extends State<PlayerPage> {
 
   void _showAlternatives() {
     final alternatives = useMobilePresentation
-        ? orderPlaybackSources(_alternatives, (item) => item.sourceName)
+        ? orderPlaybackSources(
+            _alternatives,
+            (item) => item.sourceName,
+            mp4: (item) => isMp4PlaybackSource(item.sourceName, [item.pageUrl]),
+          )
         : _alternatives;
     showModalBottomSheet(
       context: context,
@@ -5244,7 +5461,8 @@ class _PlayerPageState extends State<PlayerPage> {
       bottom: 0,
       child: Container(
         padding: EdgeInsets.only(
-            left: 12, right: 12, bottom: MediaQuery.of(context).padding.bottom + 12, top: 30),
+            left: 12, right: 12,
+            bottom: (_isIos ? 0 : MediaQuery.of(context).padding.bottom) + 12, top: 30),
         decoration: BoxDecoration(
           gradient: LinearGradient(
               begin: Alignment.bottomCenter,
@@ -5512,6 +5730,7 @@ class _EpisodePanel extends StatefulWidget {
   final void Function(BuildContext, int, PlayerAlternative?, List<PlayerEpisodeOption>)? onDownload;
   final void Function(int) onPickLine;
   final void Function(PlayerAlternative) onPickAlternative;
+  final String? failedSource;
 
   const _EpisodePanel({
     required this.title,
@@ -5526,6 +5745,7 @@ class _EpisodePanel extends StatefulWidget {
     this.sourceName = '',
     this.alternatives = const [],
     this.onPickAlternative = _noopAlt,
+    this.failedSource,
   });
 
   static void _noopAlt(PlayerAlternative a) {}
@@ -5555,7 +5775,16 @@ class _EpisodePanelState extends State<_EpisodePanel> {
           (alternative.sourceName, alternative),
     ];
     final sources = useMobilePresentation
-        ? orderPlaybackSources(choices, (choice) => choice.$1)
+        ? orderPlaybackSources(
+            choices,
+            (choice) => choice.$1,
+            ready: (choice) => choice.$1 != widget.failedSource,
+            mp4: (choice) => isMp4PlaybackSource(choice.$1, [
+              if (choice.$2 case final alternative?) alternative.pageUrl,
+              if (choice.$2 == null)
+                for (final episode in widget.episodes) episode.pageUrl,
+            ]),
+          )
         : choices;
 
     return Column(

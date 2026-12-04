@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models.dart';
+import '../api/ad_removal.dart';
 import '../api/bangumi_api.dart';
 import '../api/source_groups.dart';
 import '../api/video_sources.dart';
@@ -814,6 +815,7 @@ abstract class _JsonFileStore extends ChangeNotifier {
   Timer? _saveTimer;
   bool _loaded = false;
   bool _suppressNotify = false;
+  Future<void> _pendingWrite = Future.value();
 
   String get fileName;
 
@@ -853,11 +855,21 @@ abstract class _JsonFileStore extends ChangeNotifier {
   void scheduleSave() {
     if (!_loaded) return;
     _saveTimer?.cancel();
-    _saveTimer = Timer(const Duration(milliseconds: 400), () async {
+    _saveTimer = Timer(const Duration(milliseconds: 400), () => unawaited(flush()));
+  }
+
+  Future<void> flush() {
+    _saveTimer?.cancel();
+    _saveTimer = null;
+    if (!_loaded) return Future.value();
+    _pendingWrite = _pendingWrite.then((_) async {
       try {
-        await _file.writeAsString(jsonEncode(dump()), flush: true);
+        final temporary = File('${_file.path}.tmp');
+        await temporary.writeAsString(jsonEncode(dump()), flush: true);
+        await temporary.rename(_file.path);
       } catch (_) {}
     });
+    return _pendingWrite;
   }
 
   @override
@@ -1048,6 +1060,75 @@ class HistoryGroup {
       episodes.map((e) => e.epSort).fold<double>(0, (m, s) => s > m ? s : m);
 }
 
+typedef AdRemovalEvent = ({
+  DateTime at,
+  String label,
+  bool offline,
+  AdRemoval removal,
+});
+
+class AdRemovalStore extends _JsonFileStore {
+  @override
+  String get fileName => 'ad_removals.json';
+  static const _maxEvents = 100;
+  final _events = <AdRemovalEvent>[];
+
+  List<AdRemovalEvent> get events => List.unmodifiable(_events);
+
+  void record(String? label, AdRemoval? removal, {bool offline = false}) {
+    if (label == null || removal == null) return;
+    final at = DateTime.now();
+    final recent = at.subtract(const Duration(minutes: 10));
+    final signature = jsonEncode(removal.toJson());
+    if (_events.any((event) => event.at.isAfter(recent) &&
+        event.label == label && event.offline == offline &&
+        jsonEncode(event.removal.toJson()) == signature)) {
+      return;
+    }
+    _events.insert(0, (at: at, label: label, offline: offline, removal: removal));
+    if (_events.length > _maxEvents) _events.removeLast();
+    scheduleSave();
+    notifyListeners();
+  }
+
+  @override
+  void load(dynamic json) {
+    _events.clear();
+    if (json is! List) return;
+    for (final item in json.take(_maxEvents).whereType<Map>()) {
+      try {
+        _events.add((
+          at: DateTime.fromMillisecondsSinceEpoch(item['at'] as int),
+          label: item['label'] as String,
+          offline: item['offline'] == true,
+          removal: AdRemoval.fromJson((item['removal'] as Map).cast<String, dynamic>()),
+        ));
+      } on TypeError {
+        continue;
+      } on RangeError {
+        continue;
+      }
+    }
+  }
+
+  @override
+  dynamic dump() => [
+    for (final event in _events)
+      {
+        'at': event.at.millisecondsSinceEpoch,
+        'label': event.label,
+        'offline': event.offline,
+        'removal': event.removal.toJson(),
+      },
+  ];
+
+  void clear() {
+    _events.clear();
+    scheduleSave();
+    notifyListeners();
+  }
+}
+
 class HistoryStore extends _JsonFileStore {
   @override
   String get fileName => 'history.json';
@@ -1112,11 +1193,14 @@ class HistoryStore extends _JsonFileStore {
 
   void touchPosition(int subjectId, double epSort, int positionMs, int durationMs) {
     final idx = items.indexWhere((e) => e.subject.id == subjectId && e.epSort == epSort);
-    if (idx >= 0) {
-      items[idx].positionMs = positionMs;
-      if (durationMs > 0) items[idx].durationMs = durationMs;
-      scheduleSave();
-    }
+    if (idx < 0) return;
+    final entry = items[idx];
+    final duration = durationMs > 0 ? durationMs : entry.durationMs;
+    if (entry.positionMs == positionMs && entry.durationMs == duration) return;
+    entry.positionMs = positionMs;
+    entry.durationMs = duration;
+    scheduleSave();
+    notifyListeners();
   }
 
   void clear() {
@@ -1239,6 +1323,7 @@ class Store {
   static final favorites = FavoritesStore();
   static final progress = ProgressStore();
   static final history = HistoryStore();
+  static final adRemovals = AdRemovalStore();
   static final followUpdates = FollowUpdatesStore();
   static final watchFootprint = WatchFootprintStore();
 
@@ -1259,6 +1344,7 @@ class Store {
       favorites.init(dir_),
       progress.init(dir_),
       history.init(dir_),
+      adRemovals.init(dir_),
       followUpdates.init(dir_),
       watchFootprint.init(dir_),
     ]);
@@ -1268,6 +1354,7 @@ class Store {
     favorites.clear();
     progress.clear();
     history.clear();
+    adRemovals.clear();
     followUpdates.clear();
     await watchFootprint.clear();
   }

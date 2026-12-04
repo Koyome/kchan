@@ -29,10 +29,11 @@ class DetailPage extends StatefulWidget {
   final int subjectId;
   final Subject? initial;
   final BangumiApi? api;
+  final HistoryEntry? resumeEntry;
 
   /// 【E2E 自动化】源聚合完成后自动播放第一集（测试脚本用）
   final bool autoPlay;
-  const DetailPage({super.key, required this.subjectId, this.initial, this.autoPlay = false, this.api});
+  const DetailPage({super.key, required this.subjectId, this.initial, this.autoPlay = false, this.api, this.resumeEntry});
 
   @override
   State<DetailPage> createState() => _DetailPageState();
@@ -96,7 +97,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
     }
     // 【v2.1.17】默认源 = 排序后的第一条可用源（有效且集数最多），
     // 不再是「集号最大」——那条可能只收录了两集。
-    for (final a in _sortedSources) {
+    for (final a in _sourceMenuGroups) {
       if (a.error == null && a.bangumi.hasPlayableLine) return a;
     }
     return null;
@@ -404,18 +405,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
         return ca.kind.index.compareTo(cb.kind.index);
       });
 
-    // 【v2.1.11 · 手机端详情页十几秒】
-    //
-    // 86 条线路全部跑一遍，在手机上既慢又费流量：每条都要握手 + 搜索，
-    // 弱网下 80 个 TLS 握手互相排队，把整条链路占满，
-    // 首页/搜索的请求也被挤在后面 → 用户感觉「数据源又慢又不可达」。
-    //
-    // 移动端只取前 24 条（已按健康度和静态延迟排过序，能覆盖绝大多数集数），
-    // 桌面端保持全量。
-    final isMobile = defaultTargetPlatform == TargetPlatform.android ||
-        defaultTargetPlatform == TargetPlatform.iOS;
-    final pool = isMobile && sources.length > 24 ? sources.take(24).toList()
-        : sources;
+    final isMobile = useMobilePresentation;
 
     // 【v2.1.16 · 缩短「可用线路出现时间」】
     // 快车道从 3 条提到 5 条（手机端）：实测每条「搜索 + 取分集」约 1~2s，
@@ -424,9 +414,9 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
     // 【v2.2.0】手机端快车道 5 → 6：默认启用的线路正好 6 条，这样第一波就
     // 全部并发出发，不再有「第二批要等第一批」的额外等待；桌面端维持 3 条。
     final fastCount = isMobile ? 6 : RuleRegistry.fastLaneCount;
-    final fast = pool.take(fastCount).toList();
-    final rest = pool.skip(fastCount).toList();
-    _sourcePlanned = pool.length;
+    final fast = sources.take(fastCount).toList();
+    final rest = sources.skip(fastCount).toList();
+    _sourcePlanned = sources.length;
     kLog('[聚合] 共 ${sources.length} 条线路：快车道 ${fast.length} 条 '
         '(${fast.map((s) => s.name).join(",")})，补充 '
         '${rest.length} 条 (${rest.map((s) => s.name).join(",")})');
@@ -435,7 +425,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
     final fastPending = [for (final s in fast) _runOneSource(s, title)];
 
     // 补充车道：等快车道全部有结论后再发（避免抢带宽把首屏拖慢）
-    unawaited(() async {
+    final remaining = () async {
       await Future.wait(fastPending);
       if (!mounted) return;
       // 【v2.1.11 · 分批并发】
@@ -452,12 +442,14 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
         final batch = rest.sublist(i, end);
         await Future.wait([for (final s in batch) _runOneSource(s, title)]);
       }
-      if (mounted) setState(() => _sourceLoading = false);
+      if (!mounted) return;
+      setState(() => _sourceLoading = false);
       _sourcesRevision.value++;
       // 记录聚合完成时间，供「切回前台自动检测新一集」判断新鲜度
       _sourcesFetchedAt = DateTime.now();
       _recordFollowLatest();
-    }());
+    }();
+    unawaited(remaining);
 
     // 【E2E 自动化】等第一条可用线路出来就自动播放（测试专用）
     if (widget.autoPlay) {
@@ -466,7 +458,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
       var usable = _currentSource;
       if (usable == null || usable.bangumi.episodes.isEmpty) {
         // 快车道没出结果：等补充车道
-        await Future.wait([for (final s in rest) _runOneSource(s, title)]);
+        await remaining;
         if (!mounted) return;
         usable = _currentSource;
       }
@@ -1459,13 +1451,22 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
       _sources.values.toList()..sort(_sourceCompare);
 
   List<AggregatedSource> get _sourceMenuGroups => useMobilePresentation
-      ? orderPlaybackSources(_sources.values, (group) => group.source.name)
+      ? orderPlaybackSources(
+          _sources.values,
+          (group) => group.source.name,
+          ready: _usable,
+          mp4: (group) => isMp4PlaybackSource(group.source.name, [
+            for (final episode in group.bangumi.episodes) episode.pageUrl,
+            for (final road in group.bangumi.roads)
+              for (final episode in road.episodes) episode.pageUrl,
+          ]),
+        )
       : _sortedSources;
 
   /// 可播放的源（有线路且有剧集）
   List<AggregatedSource> get _playableSources {
-    final list = _sortedSources
-        .where((a) => a.error == null && a.bangumi.hasPlayableLine)
+    final list = _sourceMenuGroups
+        .where(_usable)
         .toList();
     // 用户选中的源排最前，方便「开始观看」直接用它的默认剧集
     final sel = _selectedSourceId;
@@ -2013,24 +2014,34 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
       Iterable<AggregatedSource> sources,
       double sort, {
       int? absolute,
+      bool includeOtherEpisodes = false,
     }) {
       final result = <PlayerAlternative>[];
       for (final source in sources) {
         final hit = _matchInAnyLine(source, sort, absolute: absolute);
-        if (hit == null) continue;
+        if (hit == null && !includeOtherEpisodes) continue;
+        final lines = _episodeAwareSources ? _playerLinesOf(source) : <PlayerLine>[];
+        final first = hit == null ? lines.firstOrNull?.episodes.firstOrNull : null;
+        if (hit == null && first == null) continue;
         result.add(PlayerAlternative(
           sourceName: source.source.name,
           rule: source.source.rule,
-          pageUrl: hit.episode.pageUrl,
-          episodeTitle: hit.episode.title,
-          episodeSort: _episodeAwareSources ? sort : hit.episode.sort.toDouble(),
-          lineIndex: hit.lineIndex,
-          lines: _episodeAwareSources ? _playerLinesOf(source) : const [],
+          pageUrl: hit?.episode.pageUrl ?? first!.pageUrl,
+          episodeTitle: hit?.episode.title ?? first!.title,
+          episodeSort: hit == null
+              ? first!.sort.toDouble()
+              : _episodeAwareSources ? sort : hit.episode.sort.toDouble(),
+          lineIndex: hit?.lineIndex ?? 0,
+          lines: lines,
         ));
       }
       return result;
     }
     final initialSort = se.sort.toDouble();
+    final entry = widget.resumeEntry;
+    final resume = entry != null &&
+        ((ep != null && ep.id == entry.epId) || initialSort == entry.epSort)
+        ? entry : null;
     final alts = alternativesFor(others, initialSort, absolute: ep?.ep);
 
     return MaterialPageRoute(
@@ -2045,12 +2056,18 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
         episodeDesc: ep?.displayName ?? '',
         bangumiEpisodes: _episodeMetadata,
         startLineIndex: lineIndex,
+        startPositionMs: resume?.positionMs ?? 0,
+        startDurationMs: resume?.durationMs ?? 0,
         alternatives: alts,
+        sourceUpdates: useMobilePresentation ? _sourcesRevision : null,
         alternativesForEpisode: _episodeAwareSources
             ? (sort) => alternativesFor(
-                [agg, ...others],
+                useMobilePresentation
+                    ? _sources.values.where(_usable)
+                    : [agg, ...others],
                 sort,
                 absolute: sort == initialSort ? ep?.ep : null,
+                includeOtherEpisodes: useMobilePresentation,
               )
             : null,
         lines: _playerLinesOf(agg),

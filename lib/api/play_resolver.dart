@@ -31,6 +31,8 @@ import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
 
 import 'kazumi_rules.dart';
+import 'playback_source_order.dart';
+import 'ad_removal.dart';
 import 'xfdm_web_playback.dart';
 import 'sefun_playback.dart';
 
@@ -285,15 +287,6 @@ const playbackAdUrlMarkers = [
 
 bool looksLikeAdUrl(String url) =>
     playbackAdUrlMarkers.any(url.toLowerCase().contains);
-
-void _traceRejectedMedia(String via, String page, String media) {
-  if (!PlaybackProbe.tracingAds) return;
-  PlaybackProbe.log(
-    'AD_REJECT',
-    'via=$via page=${PlaybackProbe.origin(page)} '
-    'media=${PlaybackProbe.origin(media)} rule=looksLikeAdUrl',
-  );
-}
 
 /// 从任意文本里扫出媒体地址（兜底用）
 List<String> scanMedia(String text) {
@@ -1054,12 +1047,27 @@ class PlayResolver {
     required this.webview,
     this.isCancelled,
     this.iosPlayback = false,
+    this.onAdRemoval,
     http.Client? httpClient,
   }) : _http = DirectHttpResolver(httpClient);
 
   final bool Function()? isCancelled;
   final bool iosPlayback;
+  final void Function(AdRemoval)? onAdRemoval;
   bool get _cancelled => isCancelled?.call() ?? false;
+
+  void _traceRejectedMedia(String via, String page, String media) {
+    if (!_cancelled && onAdRemoval != null) {
+      final host = Uri.tryParse(media)?.host ?? '';
+      if (host.isNotEmpty) onAdRemoval!(AdRemoval(host, const [], 0, rejectedMedia: 1));
+    }
+    if (!PlaybackProbe.tracingAds) return;
+    PlaybackProbe.log(
+      'AD_REJECT',
+      'via=$via page=${PlaybackProbe.origin(page)} '
+      'media=${PlaybackProbe.origin(media)} rule=looksLikeAdUrl',
+    );
+  }
 
   /// 按顺序解析候选页。iOS 共用一个超时预算，保留尝试原始播放页的时间。
   Future<ResolvedStream?> _raceWebviewCandidates(
@@ -1079,7 +1087,7 @@ class PlayResolver {
     // 表现就是「解析不稳定」+「两路声音叠加」。
     // 速度交给原生嗅探（请求层拦截），不靠并发抢时间。
     final shortBudget = iosPlayback ||
-        (!kIsWeb && Platform.isAndroid && candidates.any(isXfdmPlayPage));
+        (!kIsWeb && Platform.isAndroid);
     final watch = shortBudget ? (Stopwatch()..start()) : null;
     for (final (index, target) in candidates.indexed) {
       if (_cancelled || !webview.available) break;
@@ -1229,7 +1237,13 @@ class PlayResolver {
       refreshDownload: refreshDownload,
     );
     if (_cancelled) return const ResolvedStream(url: '');
-    return _sanitizeReferer(raw);
+    final stream = _sanitizeReferer(raw);
+    if (!stream.isEmpty) {
+      rememberPlaybackFormat(rule.name,
+          mp4: !stream.isHls &&
+              (stream.type.toLowerCase() == 'video/mp4' || isMp4MediaUrl(stream.url)));
+    }
+    return stream;
   }
 
   /// 【v2.2.0 · DM84 修复】这些视频 CDN 的防盗链是「禁止带 Referer」而不是「验证 Referer」。
