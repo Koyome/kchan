@@ -7,6 +7,7 @@ import 'dart:io' show HttpClient, HttpHeaders, Platform, Process;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import '../widgets/loading.dart';
+import '../widgets/player_timeline.dart';
 import 'package:flutter/services.dart';
 import 'package:webview_flutter/webview_flutter.dart' as wv;
 
@@ -1128,6 +1129,12 @@ class _PlayerPageState extends State<PlayerPage> {
     bool forceResolve = false,
   }) async {
     if ((_episodeAware || _isIos) && forceResolve) {
+      if (_isMobile && _stage == _Stage.playing) {
+        final player = _controller;
+        final duration = player?.duration.inMilliseconds ?? 0;
+        if (duration > 0) _pendingDurationMs = duration;
+        _queuedSeekMs = player?.position.inMilliseconds;
+      }
       _switchGen++;
       _autoRetried = false;
       _preflightRetried = false;
@@ -2079,7 +2086,15 @@ class _PlayerPageState extends State<PlayerPage> {
           'if(!m[i].paused)m[i].pause();}catch(e){}}}catch(e){}})();');
     } catch (_) {}
     if (!_isCurrent(gen)) return false;
-    setState(() => _stage = _Stage.playing);
+    if (_isMobile) _uiTimer?.cancel();
+    setState(() {
+      _stage = _Stage.playing;
+      if (_isMobile) _showUi = true;
+    });
+    if (_isMobile &&
+        (_landscape || MediaQuery.orientationOf(context) == Orientation.landscape)) {
+      _autoHideUi();
+    }
     kLog('[播放] 已切到播放态（视频控件开始挂载）'
         '${_playStartSw != null ? "，解析→起播共 ${_playStartSw!.elapsedMilliseconds}ms" : ""}');
     // 播放器已经接手，彻底把 WebView 清空
@@ -4123,9 +4138,11 @@ class _PlayerPageState extends State<PlayerPage> {
     // 原来视频占满全屏，解析时整屏都是「解析中」，用户既看不到选集也没法换集。
     final portrait = MediaQuery.orientationOf(context) == Orientation.portrait;
     // 【v2.1.12】全屏（横屏）时不使用「视频+选集」布局，避免选集和线路碍事
-    final stacked = _isMobile && portrait && !_landscape;
-    final pending = _isMobile && (_stage == _Stage.resolving || _stage == _Stage.failed);
-    _updateIosRangeVisibility(!stacked && _showUi && !_locked && _stage == _Stage.playing);
+    final stacked = useMobilePresentation && portrait && !_landscape;
+    final pending = useMobilePresentation && (_stage == _Stage.resolving || _stage == _Stage.failed);
+    final playing = _stage == _Stage.playing;
+    final showControls = pending || (_showUi && !_locked && playing);
+    _updateIosRangeVisibility(playing && !_locked && (stacked || _showUi));
 
     if (stacked) {
       return Scaffold(
@@ -4141,12 +4158,11 @@ class _PlayerPageState extends State<PlayerPage> {
                   color: Colors.black,
                   child: Stack(
                     children: [
-                      Positioned.fill(child: pending ? _pendingControls() : _body()),
+                      Positioned.fill(child: pending ? _playbackStatus(compact: true) : _body()),
                       if (_stage == _Stage.resolving && _isAndroid && _wvCtrl != null)
                         Positioned(right: 0, bottom: 0, child: _miniWebView()),
-                      // 【v2.1.12】播放中只保留三个按钮：暂停 / 弹幕 / 全屏
-                      if (_stage == _Stage.playing) _miniControls(),
-                      if (_locked) _lockBadge(),
+                      if (pending || playing) _miniControls(),
+                      if (_locked && !pending) _lockBadge(),
                       if (_hint != null) _hintOverlay(_hint!),
                     ],
                   ),
@@ -4163,9 +4179,8 @@ class _PlayerPageState extends State<PlayerPage> {
     final overlays = <Widget>[
         if (_stage == _Stage.resolving && _isAndroid && _wvCtrl != null)
           Positioned(right: 10, bottom: 10, child: _miniWebView()),
-        if (_showUi && !_locked && _stage == _Stage.playing) _topBar(),
-        if (_showUi && !_locked && _stage == _Stage.playing) _bottomBar(),
-        if (_locked) _lockBadge(),
+        if (showControls) _topBar(),
+        if (_locked && !pending) _lockBadge(),
         if (_volumeDragging) _volumeHint(),
         if (_brightnessDragging || _brightnessHud) _brightnessHint(),
         if (_stage == _Stage.manualFallback) _manualBar(),
@@ -4174,8 +4189,9 @@ class _PlayerPageState extends State<PlayerPage> {
     ];
     final video = Stack(
       children: [
-        Positioned.fill(child: pending ? _pendingControls() : _body()),
-        if (_isIos)
+        Positioned.fill(child: pending ? _playbackStatus() : _body()),
+        if (showControls) _bottomBar(),
+        if (useIosPresentation)
           Positioned.fill(
             child: SafeArea(top: false, child: Stack(children: overlays)),
           )
@@ -4195,7 +4211,7 @@ class _PlayerPageState extends State<PlayerPage> {
       },
       child: Scaffold(
       backgroundColor: Colors.black,
-      body: _isIos ? video : SafeArea(
+      body: useIosPresentation ? video : SafeArea(
         top: false,
         child: _isWindows
             ? Row(
@@ -4221,11 +4237,17 @@ class _PlayerPageState extends State<PlayerPage> {
     );
   }
 
-  /// 【v2.1.12】竖屏极简控制：暂停 / 弹幕 / 全屏（其他操作请全屏后使用）
+  VideoHandle? get _controlsPlayer => _stage == _Stage.playing ? _controller : null;
+
   Widget _miniControls() {
-    final c = _controller;
+    final c = _controlsPlayer;
     return Stack(
       children: [
+        Positioned(
+          top: MediaQuery.paddingOf(context).top + 6,
+          left: 4,
+          child: _miniBtn(Icons.arrow_back_rounded, _closePlayer, label: '返回'),
+        ),
         // 【v2.2.0】右上角超分入口：竖屏（非全屏）时顶部控制栏不显示，
         // 所以这里单独放一个，保证任何播放形态都能一键切换档位。
         if (_srSupported || _brightnessSupported)
@@ -4260,39 +4282,79 @@ class _PlayerPageState extends State<PlayerPage> {
             ),
           ),
         Positioned(
-          left: 4,
-          bottom: 4,
-          child: _miniBtn(
-            (c?.isPlaying ?? false)
-                ? Icons.pause_rounded
-                : Icons.play_arrow_rounded,
-            _togglePlayPause,
-          ),
-        ),
-        Positioned(
-          right: 4,
-          bottom: 4,
-          child: Row(
-            children: [
-              if (_isIos && _stage == _Stage.playing)
-                _miniBtn(Icons.cast, _openIosCast, solar: 'screencast', label: '投屏'),
-              _miniBtn(
-                _danmakuStyle.enabled
-                    ? Icons.subtitles_rounded
-                    : Icons.subtitles_off_rounded,
-                _toggleDanmaku,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.bottomCenter,
+                end: Alignment.topCenter,
+                colors: [Colors.black.withValues(alpha: .76), Colors.transparent],
               ),
-              _miniBtn(Icons.fullscreen_rounded, _toggleFullscreen,
-                solar: 'full-screen', label: '全屏'),
-            ],
+            ),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(8, 0, 8, 4),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _playerTimeline(),
+                  ListenableBuilder(
+                    listenable: Listenable.merge([c]),
+                    builder: (context, _) {
+                      final playing = c?.isPlaying ?? false;
+                      return Row(
+                        children: [
+                          _miniBtn(
+                            playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                            c == null ? null : _togglePlayPause,
+                            label: playing ? '暂停' : '播放',
+                          ),
+                          const Spacer(),
+                          if (_isIos)
+                            _miniBtn(
+                              Icons.cast,
+                              c == null ? null : _openIosCast,
+                              solar: 'screencast',
+                              label: '投屏',
+                            ),
+                          _miniBtn(
+                            _danmakuStyle.enabled
+                                ? Icons.subtitles_rounded
+                                : Icons.subtitles_off_rounded,
+                            _toggleDanmaku,
+                            label: '弹幕',
+                          ),
+                          _miniBtn(
+                            Icons.fullscreen_rounded,
+                            _toggleFullscreen,
+                            solar: 'full-screen',
+                            label: '全屏',
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+                ],
+              ),
+            ),
           ),
         ),
       ],
     );
   }
 
-  Widget _miniBtn(IconData icon, VoidCallback onTap, {String? solar, String? label}) => Padding(
-        padding: const EdgeInsets.all(4),
+  Widget _miniBtn(
+    IconData icon,
+    VoidCallback? onTap, {
+    String? solar,
+    required String label,
+  }) {
+    final color = onTap == null ? Colors.white38 : Colors.white;
+    return Padding(
+      padding: const EdgeInsets.all(4),
+      child: Tooltip(
+        message: label,
         child: Material(
           color: Colors.black.withValues(alpha: .42),
           shape: const CircleBorder(),
@@ -4302,15 +4364,14 @@ class _PlayerPageState extends State<PlayerPage> {
             child: Padding(
               padding: const EdgeInsets.all(7),
               child: solar == null
-                  ? Icon(icon, size: 20, color: Colors.white)
-                  : Semantics(
-                      label: label,
-                      child: SolarIcon(solar, fallback: icon, size: 20, color: Colors.white),
-                    ),
+                  ? Icon(icon, size: 20, color: color)
+                  : SolarIcon(solar, fallback: icon, size: 20, color: color),
             ),
           ),
         ),
-      );
+      ),
+    );
+  }
 
   /// 【v2.1.12】竖屏选集：4 列网格，整齐排列；右侧显示当前线路
   /// 【项5】选集区滚动控制器：集数多时自动把「当前集」滚到可见位置
@@ -4541,99 +4602,52 @@ class _PlayerPageState extends State<PlayerPage> {
     unawaited(_boot(freshAttempt: true, forceResolve: true));
   }
 
-  Widget _pendingControls() {
+  Widget _playbackStatus({bool compact = false}) {
     final failed = _stage == _Stage.failed;
-    final position = _switchPositionMs;
-    final duration = _pendingDurationMs;
-    const clockStyle = TextStyle(color: Colors.white70, fontSize: 11);
-    return SafeArea(
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 6),
-        child: Column(
-          children: [
-            Row(
-              children: [
-                IconButton(
-                  tooltip: '返回',
-                  onPressed: _closePlayer,
-                  icon: const Icon(Icons.arrow_back, color: Colors.white),
-                ),
-                Expanded(
-                  child: Text(
-                    _currentEpisodeTitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: Colors.white, fontSize: 13),
-                  ),
-                ),
-                IconButton(
-                  tooltip: '选集 / 切换线路',
-                  onPressed: _canChooseEpisodes || widget.browseSources != null ? _showEpisodeSheet : null,
-                  icon: Icon(Icons.view_list_rounded,
-                      color: _canChooseEpisodes || widget.browseSources != null ? Colors.white : Colors.white38),
-                ),
-                IconButton(
-                  tooltip: _landscape ? '退出全屏' : '全屏',
-                  onPressed: _toggleOrientation,
-                  icon: Icon(_landscape ? Icons.fullscreen_exit : Icons.fullscreen,
-                      color: Colors.white),
-                ),
-              ],
-            ),
-            Expanded(
-              child: Center(
-                child: SingleChildScrollView(
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                  child: Text(
-                    failed ? '解析失败 · ${_error ?? '请重试。'}' : _statusText,
+    final safe = MediaQuery.paddingOf(context);
+    return LayoutBuilder(
+      builder: (context, bounds) {
+        final top = safe.top + (compact ? 42.0 : 60.0);
+        final bottom = compact ? 76.0 : safe.bottom + 86.0;
+        final scale = ((bounds.maxHeight - 78) / (top + bottom)).clamp(0.0, 1.0);
+        return Padding(
+          padding: EdgeInsets.fromLTRB(
+            safe.left + 16, top * scale, safe.right + 16, bottom * scale,
+          ),
+          child: Center(
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (!failed) ...[
+                    const KLoadingMark(size: 24, color: Colors.white70, strokeWidth: 2),
+                    const SizedBox(height: 8),
+                  ],
+                  Text(
+                    failed ? (_error ?? '解析失败') : _statusText,
                     textAlign: TextAlign.center,
                     style: const TextStyle(color: Colors.white70, fontSize: 13),
                   ),
-                ),
-              ),
-            ),
-            if (failed)
-              Wrap(
-                alignment: WrapAlignment.center,
-                spacing: 8,
-                children: [
-                  TextButton(
-                    onPressed: _retryCurrentSource,
-                    child: const Text('重试', style: TextStyle(color: Colors.white)),
-                  ),
-                  FilledButton.tonal(
-                    onPressed: _showEpisodeSheet,
-                    child: const Text('加载其他线路'),
-                  ),
-                ],
-              ),
-            if (!failed) const LinearProgressIndicator(minHeight: 2),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8),
-              child: Row(
-                children: [
-                  Text(_fmt(Duration(milliseconds: position)), style: clockStyle),
-                  Expanded(
-                    child: SizedBox(
-                      height: 28,
-                      child: Slider(
-                        value: duration > 0 ? position.clamp(0, duration) / duration : 0,
-                        onChanged: duration > 0
-                            ? (value) => setState(() => _queuedSeekMs = (value * duration).round())
-                            : null,
-                        semanticFormatterCallback: (value) =>
-                            _fmt(Duration(milliseconds: (value * duration).round())),
-                      ),
+                  if (failed)
+                    OverflowBar(
+                      alignment: MainAxisAlignment.center,
+                      children: [
+                        TextButton(
+                          onPressed: _retryCurrentSource,
+                          child: const Text('重试', style: TextStyle(color: Colors.white)),
+                        ),
+                        TextButton(
+                          onPressed: _showEpisodeSheet,
+                          child: const Text('加载其他线路', style: TextStyle(color: Colors.white)),
+                        ),
+                      ],
                     ),
-                  ),
-                  Text(duration > 0 ? _fmt(Duration(milliseconds: duration)) : '–:––',
-                      style: clockStyle),
                 ],
               ),
             ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 
@@ -5178,6 +5192,7 @@ class _PlayerPageState extends State<PlayerPage> {
             IconButton(
               onPressed: _closePlayer,
               icon: const Icon(Icons.arrow_back, color: Colors.white, size: 22),
+              tooltip: '返回',
             ),
             Expanded(
               child: Column(
@@ -5221,15 +5236,15 @@ class _PlayerPageState extends State<PlayerPage> {
                 tooltip: '标记广告',
               ),
             // 【v2.2.0】投屏到电视（DLNA）
-            if (_isIos && _stage == _Stage.playing)
+            if (_isIos)
               IconButton(
-                onPressed: _openIosCast,
+                onPressed: _controlsPlayer == null ? null : _openIosCast,
                 icon: const IosSolarIcon('screencast', fallback: Icons.cast, size: 21),
                 tooltip: '投屏',
               ),
-            if (_episodeAware && _stage == _Stage.playing)
+            if (_episodeAware && (_isMobile || _stage == _Stage.playing))
               IconButton(
-                onPressed: _openCast,
+                onPressed: _controlsPlayer == null ? null : _openCast,
                 icon: SolarIcon(
                     'screencast',
                     fallback:
@@ -5240,7 +5255,7 @@ class _PlayerPageState extends State<PlayerPage> {
                     size: 20),
                 tooltip: '投屏到电视',
               ),
-            if (_danmakus.isNotEmpty)
+            if (_isMobile || _danmakus.isNotEmpty)
               IconButton(
                 // 【v2.0.0 修】原来改的是 `_danmakuVisible` —— 那是**另一个**
                 // 独立状态，只控制图标显隐，从不同步到 DanmakuLayer 真正读的
@@ -5460,17 +5475,55 @@ class _PlayerPageState extends State<PlayerPage> {
   Widget _playerIcon(String name, IconData fallback, double size) =>
       SolarIcon(name, fallback: fallback, size: size, color: Colors.white);
 
+  Widget _playerTimeline() {
+    final c = _controlsPlayer;
+    final generation = _switchGen;
+    return ListenableBuilder(
+      listenable: Listenable.merge([c, _cachedRanges]),
+      builder: (context, _) {
+        final mediaDuration = c?.duration ?? Duration.zero;
+        final hasMediaDuration = mediaDuration > Duration.zero;
+        final position = _queuedSeekMs != null || !hasMediaDuration
+            ? Duration(milliseconds: _switchPositionMs)
+            : c!.position;
+        return PlayerTimeline(
+          key: ValueKey(generation),
+          position: position,
+          duration: hasMediaDuration
+              ? mediaDuration
+              : Duration(milliseconds: _pendingDurationMs),
+          ranges: hasMediaDuration ? _cachedRanges.value : const [],
+          onSeek: c != null && !hasMediaDuration ? null : (target) {
+            if (!_isCurrent(generation)) return;
+            final current = _controlsPlayer;
+            if (current != null && current.duration > Duration.zero) {
+              PlaybackProbe.log('SEEK', 'user seek → ${target.inMilliseconds}ms');
+              _markSeek(user: true);
+              current.seekTo(target);
+            } else {
+              setState(() => _queuedSeekMs = target.inMilliseconds);
+            }
+          },
+        );
+      },
+    );
+  }
+
   Widget _bottomBar() {
-    final c = _controller;
-    if (c == null) return const SizedBox.shrink();
+    final c = _controlsPlayer;
+    final safe = MediaQuery.paddingOf(context);
+    final iosLayout = useIosPresentation;
     return Positioned(
       left: 0,
       right: 0,
       bottom: 0,
       child: Container(
-        padding: EdgeInsets.only(
-            left: 12, right: 12,
-            bottom: (_isIos ? 0 : MediaQuery.of(context).padding.bottom) + 12, top: 30),
+        padding: EdgeInsets.fromLTRB(
+          12 + (iosLayout ? safe.left : 0),
+          30,
+          12 + (iosLayout ? safe.right : 0),
+          iosLayout ? safe.bottom.clamp(4.0, double.infinity) : safe.bottom + 12,
+        ),
         decoration: BoxDecoration(
           gradient: LinearGradient(
               begin: Alignment.bottomCenter,
@@ -5478,183 +5531,162 @@ class _PlayerPageState extends State<PlayerPage> {
               colors: [Colors.black.withValues(alpha: .78), Colors.transparent]),
         ),
         child: ListenableBuilder(
-          listenable: c,
+          listenable: Listenable.merge([c]),
           builder: (context, _) {
-            final v = c;
-            final pos = v.position;
-            final dur = v.duration;
+            final playing = c?.isPlaying ?? false;
+            final speed = c?.speed ?? Store.settings.playbackSpeed;
+            final transport = <Widget>[
+              IconButton(
+                onPressed: c == null ? null : () {
+                  _markSeek(user: true);
+                  c.seekTo(c.position - const Duration(seconds: 10));
+                },
+                icon: _playerIcon('rewind-10-seconds-back', Icons.replay_10, 24),
+                tooltip: '快退 10 秒 (←)',
+              ),
+              IconButton(
+                onPressed: c == null ? null : () => playing ? c.pause() : c.play(),
+                icon: _playerIcon(
+                  playing ? 'pause-circle' : 'play-circle',
+                  playing ? Icons.pause_circle_filled : Icons.play_circle_filled,
+                  40,
+                ),
+                tooltip: _isIos ? (playing ? '暂停' : '播放') : null,
+              ),
+              IconButton(
+                onPressed: c == null ? null : () {
+                  _markSeek(user: true);
+                  c.seekTo(c.position + const Duration(seconds: 10));
+                },
+                icon: _playerIcon('rewind-10-seconds-forward', Icons.forward_10, 24),
+                tooltip: '快进 10 秒 (→)',
+              ),
+              // 【v2.2.0】重新解析本集：从顶栏挪到快进旁边（用户要求）
+              IconButton(
+                onPressed: _stage == _Stage.playing
+                    ? () => _boot(
+                        overridePageUrl: _pageUrl,
+                        overrideRule: _rule,
+                        freshAttempt: true,
+                        forceResolve: true)
+                    : null,
+                icon: _playerIcon('refresh', Icons.refresh, 22),
+                tooltip: '重新解析本集',
+              ),
+            ];
+            final options = <Widget>[
+              // 上一集 / 下一集（Kazumi 同款快捷切集）
+              if (_currentEpisodes.isNotEmpty)
+                IconButton(
+                  onPressed: () => _jumpEpisode(-1),
+                  icon: const Icon(Icons.skip_previous, color: Colors.white, size: 22),
+                  tooltip: '上一集 (P)',
+                ),
+              if (_currentEpisodes.isNotEmpty)
+                IconButton(
+                  onPressed: () => _jumpEpisode(1),
+                  icon: const Icon(Icons.skip_next, color: Colors.white, size: 22),
+                  tooltip: '下一集 (N)',
+                ),
+              if (_canChooseEpisodes || widget.browseSources != null)
+                IconButton(
+                  onPressed: _showEpisodeSheet,
+                  icon: _playerIcon('playlist', Icons.view_list, 22),
+                  tooltip: '选集 / 切换线路',
+                ),
+              PopupMenuButton<double>(
+                initialValue: speed,
+                color: const Color(0xFF1B1B1E),
+                iconSize: 18,
+                padding: EdgeInsets.zero,
+                onSelected: _setSpeed,
+                itemBuilder: (_) => _speedPresets
+                    .map((s) => PopupMenuItem<double>(
+                          value: s,
+                          height: 34,
+                          child: Text('${s.toStringAsFixed(2).replaceAll(RegExp(r'0+$|\\.$'), '')}×',
+                              style: TextStyle(
+                                  color: s == speed
+                                      ? K.accent
+                                      : Colors.white,
+                                  fontSize: 13)),
+                        ))
+                    .toList(),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                  child: Text('${speed.toStringAsFixed(1)}×',
+                      style: const TextStyle(
+                          color: Colors.white, fontFamily: K.monoFamily, fontFamilyFallback: K.monoFallback, fontSize: 13)),
+                ),
+              ),
+              // 画面比例（原始 / 16:9 / 4:3 / 铺满）
+              IconButton(
+                onPressed: _cycleFitMode,
+                icon: const Icon(Icons.aspect_ratio, color: Colors.white, size: 20),
+                tooltip: ['原始', '16:9', '4:3', '铺满'][_fitMode],
+              ),
+              // 锁屏（防误触）
+              // 【v1.9.5 · 关键交互补齐】全屏按钮
+              //
+              // 之前全屏**只能用 F 键**，界面上没有按钮 —— 用户不知道，
+              // 于是反馈「依旧不是全屏观看的 / 不会做就去照搬 Kazumi」。
+              // Kazumi 桌面端一直有全屏按钮，这属于基本交互。
+              IconButton(
+                onPressed: _toggleFullscreen,
+                icon: _playerIcon(
+                  (_windowFullscreen || _landscape || _webviewFullscreen)
+                      ? 'quit-full-screen' : 'full-screen',
+                  _windowFullscreen || _landscape || _webviewFullscreen
+                      ? Icons.fullscreen_exit
+                      : Icons.fullscreen,
+                  22,
+                ),
+                tooltip: (_windowFullscreen || _landscape || _webviewFullscreen)
+                    ? '退出全屏 (F/Esc)'
+                    : '全屏 (F)',
+              ),
+              IconButton(
+                onPressed: c == null ? null : () => setState(() => _locked = true),
+                icon: const Icon(Icons.lock_open_outlined, color: Colors.white, size: 20),
+                tooltip: '锁定',
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                decoration: BoxDecoration(
+                  border: Border.all(color: Colors.white24, width: .8),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: Text(_rule?.name ?? 'HLS',
+                    style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 9.5,
+                        fontFamily: K.monoFamily, fontFamilyFallback: K.monoFallback,
+                        letterSpacing: .6)),
+              ),
+            ];
             return Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Row(
-                  children: [
-                    Text(_fmt(pos),
-                        style: const TextStyle(
-                            color: Colors.white70, fontSize: 11, fontFamily: K.monoFamily, fontFamilyFallback: K.monoFallback)),
-                    Expanded(
-                      // 【v2.1.16 · 进度条缓存可视化 + 拖动顺滑】
-                      //
-                      // 旧实现是 Material `Slider`：拖动时每一帧都 `c.seekTo()`，
-                      // 一次拖动等于给 mpv 发几十个 seek → 播放器反复清缓冲，
-                      // 表现就是「拖一下卡一下」。
-                      //
-                      // 新控件：
-                      //   · 拖动过程只更新本地预览（不碰播放器）；
-                      //   · 松手才发**一次** seek；
-                      //   · 底下多画一层「已缓存区间」（磁盘分片 + mpv 窗口）；
-                      //   · 只有这个控件 setState，不会带着整页重建。
-                      child: ValueListenableBuilder<
-                          List<({int startMs, int endMs})>>(
-                        valueListenable: _cachedRanges,
-                        builder: (context, ranges, _) => _CachedProgressBar(
-                          position: pos,
-                          duration: dur,
-                          ranges: ranges,
-                          accent: K.accent,
-                          onSeek: (target) {
-                            PlaybackProbe.log(
-                                'SEEK', 'user seek → ${target.inMilliseconds}ms');
-                            _markSeek(user: true);
-                            c.seekTo(target);
-                          },
+                _playerTimeline(),
+                if (useMobilePresentation)
+                  LayoutBuilder(
+                    builder: (context, bounds) => SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(minWidth: bounds.maxWidth),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Row(mainAxisSize: MainAxisSize.min, children: transport),
+                            Row(mainAxisSize: MainAxisSize.min, children: options),
+                          ],
                         ),
                       ),
                     ),
-                    Text(_fmt(dur),
-                        style: const TextStyle(
-                            color: Colors.white70, fontSize: 11, fontFamily: K.monoFamily, fontFamilyFallback: K.monoFallback)),
-                  ],
-                ),
-                Row(
-                  children: [
-                    IconButton(
-                      onPressed: () {
-            _markSeek(user: true);
-            c.seekTo(pos - const Duration(seconds: 10));
-          },
-                      icon: _playerIcon('rewind-10-seconds-back', Icons.replay_10, 24),
-                      tooltip: '快退 10 秒 (←)',
-                    ),
-                    IconButton(
-                      onPressed: () => v.isPlaying ? c.pause() : c.play(),
-                      icon: _playerIcon(
-                        v.isPlaying ? 'pause-circle' : 'play-circle',
-                        v.isPlaying ? Icons.pause_circle_filled : Icons.play_circle_filled,
-                        40,
-                      ),
-                      tooltip: _isIos ? (v.isPlaying ? '暂停' : '播放') : null,
-                    ),
-                    IconButton(
-                      onPressed: () {
-            _markSeek(user: true);
-            c.seekTo(pos + const Duration(seconds: 10));
-          },
-                      icon: _playerIcon('rewind-10-seconds-forward', Icons.forward_10, 24),
-                      tooltip: '快进 10 秒 (→)',
-                    ),
-                    // 【v2.2.0】重新解析本集：从顶栏挪到快进旁边（用户要求）
-                    IconButton(
-                      onPressed: _stage == _Stage.playing
-                          ? () => _boot(
-                              overridePageUrl: _pageUrl,
-                              overrideRule: _rule,
-                              freshAttempt: true,
-                              forceResolve: true)
-                          : null,
-                      icon: _playerIcon('refresh', Icons.refresh, 22),
-                      tooltip: '重新解析本集',
-                    ),
-                    const Spacer(),
-                    // 上一集 / 下一集（Kazumi 同款快捷切集）
-                    if (_currentEpisodes.isNotEmpty)
-                      IconButton(
-                        onPressed: () => _jumpEpisode(-1),
-                        icon: const Icon(Icons.skip_previous, color: Colors.white, size: 22),
-                        tooltip: '上一集 (P)',
-                      ),
-                    if (_currentEpisodes.isNotEmpty)
-                      IconButton(
-                        onPressed: () => _jumpEpisode(1),
-                        icon: const Icon(Icons.skip_next, color: Colors.white, size: 22),
-                        tooltip: '下一集 (N)',
-                      ),
-                    if (_canChooseEpisodes)
-                      IconButton(
-                        onPressed: _showEpisodeSheet,
-                        icon: _playerIcon('playlist', Icons.view_list, 22),
-                        tooltip: '选集 / 切换线路',
-                      ),
-                    PopupMenuButton<double>(
-                      initialValue: v.speed,
-                      color: const Color(0xFF1B1B1E),
-                      iconSize: 18,
-                      padding: EdgeInsets.zero,
-                      onSelected: _setSpeed,
-                      itemBuilder: (_) => _speedPresets
-                          .map((s) => PopupMenuItem<double>(
-                                value: s,
-                                height: 34,
-                                child: Text('${s.toStringAsFixed(2).replaceAll(RegExp(r'0+$|\\.$'), '')}×',
-                                    style: TextStyle(
-                                        color: s == v.speed
-                                            ? K.accent
-                                            : Colors.white,
-                                        fontSize: 13)),
-                              ))
-                          .toList(),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                        child: Text('${v.speed.toStringAsFixed(1)}×',
-                            style: const TextStyle(
-                                color: Colors.white, fontFamily: K.monoFamily, fontFamilyFallback: K.monoFallback, fontSize: 13)),
-                      ),
-                    ),
-                    // 画面比例（原始 / 16:9 / 4:3 / 铺满）
-                    IconButton(
-                      onPressed: _cycleFitMode,
-                      icon: const Icon(Icons.aspect_ratio, color: Colors.white, size: 20),
-                      tooltip: ['原始', '16:9', '4:3', '铺满'][_fitMode],
-                    ),
-                    // 锁屏（防误触）
-                    // 【v1.9.5 · 关键交互补齐】全屏按钮
-                    //
-                    // 之前全屏**只能用 F 键**，界面上没有按钮 —— 用户不知道，
-                    // 于是反馈「依旧不是全屏观看的 / 不会做就去照搬 Kazumi」。
-                    // Kazumi 桌面端一直有全屏按钮，这属于基本交互。
-                    IconButton(
-                      onPressed: _toggleFullscreen,
-                      icon: _playerIcon(
-                        (_windowFullscreen || _landscape || _webviewFullscreen)
-                            ? 'quit-full-screen' : 'full-screen',
-                        _windowFullscreen || _landscape || _webviewFullscreen
-                            ? Icons.fullscreen_exit
-                            : Icons.fullscreen,
-                        22,
-                      ),
-                      tooltip: (_windowFullscreen || _landscape || _webviewFullscreen)
-                          ? '退出全屏 (F/Esc)'
-                          : '全屏 (F)',
-                    ),
-                    IconButton(
-                      onPressed: () => setState(() => _locked = true),
-                      icon: const Icon(Icons.lock_open_outlined, color: Colors.white, size: 20),
-                      tooltip: '锁定',
-                    ),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-                      decoration: BoxDecoration(
-                        border: Border.all(color: Colors.white24, width: .8),
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                      child: Text(_rule?.name ?? 'HLS',
-                          style: const TextStyle(
-                              color: Colors.white70,
-                              fontSize: 9.5,
-                              fontFamily: K.monoFamily, fontFamilyFallback: K.monoFallback,
-                              letterSpacing: .6)),
-                    ),
-                  ],
-                ),
+                  )
+                else
+                  Row(children: [...transport, const Spacer(), ...options]),
               ],
             );
           },
@@ -6110,223 +6142,5 @@ class _EpisodeTile extends StatelessWidget {
         ),
       ),
     );
-  }
-}
-
-// ═══════════════════════ 【v2.1.16】带缓存层的进度条 ═══════════════════════
-//
-// 用户要求：「本地缓存视频的播放进度条需增加缓存进度展示，用深浅色分层区分
-// 已播放进度与已缓存区间，拖动交互保持顺滑」。
-//
-// 三层颜色（由下到上）：
-//   · 轨道      —— 未缓存，白色 16%
-//   · 已缓存    —— 磁盘分片 + mpv 窗口，白色 34%（浅）
-//   · 已播放    —— accent 朱红（深）
-//
-// 交互：拖动中只改本地预览（不 seek），松手再发一次 seek。
-// 这样一次拖动 = 一次 seek，而不是像 Slider 那样几十次。
-class _CachedProgressBar extends StatefulWidget {
-  const _CachedProgressBar({
-    required this.position,
-    required this.duration,
-    required this.ranges,
-    required this.accent,
-    required this.onSeek,
-  });
-
-  final Duration position;
-  final Duration duration;
-  final List<({int startMs, int endMs})> ranges;
-  final Color accent;
-  final ValueChanged<Duration> onSeek;
-
-  @override
-  State<_CachedProgressBar> createState() => _CachedProgressBarState();
-}
-
-class _CachedProgressBarState extends State<_CachedProgressBar> {
-  /// 拖动中的预览位置（毫秒）；null = 没有在拖
-  double? _dragMs;
-  bool _dragging = false;
-
-  double get _durMs =>
-      widget.duration.inMilliseconds.toDouble().clamp(1.0, double.infinity);
-
-  double get _posMs =>
-      (_dragMs ?? widget.position.inMilliseconds.toDouble()).clamp(0.0, _durMs);
-
-  void _setDrag(double dx, double width) {
-    if (width <= 0) return;
-    final ms = (dx / width).clamp(0.0, 1.0) * _durMs;
-    setState(() => _dragMs = ms);
-  }
-
-  void _commit() {
-    final ms = _dragMs;
-    setState(() {
-      _dragMs = null;
-      _dragging = false;
-    });
-    if (ms == null) return;
-    widget.onSeek(Duration(milliseconds: ms.round()));
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return LayoutBuilder(
-      builder: (context, c) {
-        final width = c.maxWidth;
-        return GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTapDown: (d) {
-            _setDrag(d.localPosition.dx, width);
-            _commit();
-          },
-          onHorizontalDragStart: (d) {
-            setState(() => _dragging = true);
-            _setDrag(d.localPosition.dx, width);
-          },
-          onHorizontalDragUpdate: (d) => _setDrag(d.localPosition.dx, width),
-          onHorizontalDragEnd: (_) => _commit(),
-          onHorizontalDragCancel: _commit,
-          child: SizedBox(
-            height: 34,
-            width: width,
-            child: CustomPaint(
-              painter: _ProgressPainter(
-                positionMs: _posMs,
-                durationMs: _durMs,
-                ranges: widget.ranges,
-                accent: widget.accent,
-                dragging: _dragging,
-              ),
-            ),
-          ),
-        );
-      },
-    );
-  }
-}
-
-class _ProgressPainter extends CustomPainter {
-  _ProgressPainter({
-    required this.positionMs,
-    required this.durationMs,
-    required this.ranges,
-    required this.accent,
-    required this.dragging,
-  });
-
-  final double positionMs;
-  final double durationMs;
-  final List<({int startMs, int endMs})> ranges;
-  final Color accent;
-  final bool dragging;
-
-  static const double _barH = 3.0;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final w = size.width;
-    final h = size.height;
-    final cy = h / 2;
-    final track = RRect.fromRectAndRadius(
-      Rect.fromLTWH(0, cy - _barH / 2, w, _barH),
-      const Radius.circular(2),
-    );
-
-    // ① 轨道
-    canvas.drawRRect(
-        track, Paint()..color = Colors.white.withValues(alpha: .12));
-
-    double x(double ms) => (ms / durationMs).clamp(0.0, 1.0) * w;
-
-    // ② 已缓存区间（浅色）
-    final cachePaint = Paint()..color = Colors.white.withValues(alpha: .42);
-    for (final r in ranges) {
-      final a = x(r.startMs.toDouble());
-      final b = x(r.endMs.toDouble());
-      if (b - a < 0.6) continue;
-      canvas.save();
-      canvas.clipRRect(track);
-      canvas.drawRect(Rect.fromLTRB(a, cy - _barH / 2, b, cy + _barH / 2), cachePaint);
-      canvas.restore();
-    }
-
-    // ③ 已播放（accent）
-    final playedW = (positionMs / durationMs).clamp(0.0, 1.0) * w;
-    if (playedW > 0) {
-      canvas.save();
-      canvas.clipRRect(track);
-      canvas.drawRect(
-        Rect.fromLTRB(0, cy - _barH / 2, playedW, cy + _barH / 2),
-        Paint()..color = accent,
-      );
-      canvas.restore();
-    }
-
-    // ④ 滑块
-    final thumbR = dragging ? 7.5 : 5.5;
-    canvas.drawCircle(
-      Offset(playedW, cy),
-      thumbR,
-      Paint()..color = accent,
-    );
-    canvas.drawCircle(
-      Offset(playedW, cy),
-      thumbR,
-      Paint()
-        ..color = Colors.white.withValues(alpha: .9)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.4,
-    );
-
-    // ⑤ 拖动时在滑块上方显示目标时间
-    if (dragging) {
-      final label = _fmtMs(positionMs);
-      final tp = TextPainter(
-        text: TextSpan(
-          text: label,
-          style: const TextStyle(
-              color: Colors.white, fontSize: 11, fontWeight: FontWeight.w600),
-        ),
-        textDirection: TextDirection.ltr,
-      )..layout();
-      final lx = (playedW - tp.width / 2).clamp(0.0, w - tp.width);
-      final ly = (cy - 12 - tp.height).clamp(0.0, h);
-      final bg = RRect.fromRectAndRadius(
-        Rect.fromLTWH(lx - 6, ly - 2, tp.width + 12, tp.height + 4),
-        const Radius.circular(5),
-      );
-      canvas.drawRRect(bg, Paint()..color = Colors.black.withValues(alpha: .72));
-      tp.paint(canvas, Offset(lx, ly));
-    }
-  }
-
-  static String _fmtMs(double ms) {
-    final total = (ms / 1000).round();
-    final h = total ~/ 3600;
-    final m = (total % 3600) ~/ 60;
-    final s = total % 60;
-    String two(int v) => v.toString().padLeft(2, '0');
-    return h > 0 ? '$h:${two(m)}:${two(s)}' : '${two(m)}:${two(s)}';
-  }
-
-  @override
-  bool shouldRepaint(covariant _ProgressPainter old) =>
-      old.positionMs != positionMs ||
-      old.durationMs != durationMs ||
-      old.dragging != dragging ||
-      !_sameRanges(old.ranges, ranges);
-
-  static bool _sameRanges(
-      List<({int startMs, int endMs})> a, List<({int startMs, int endMs})> b) {
-    if (a.length != b.length) return false;
-    for (var i = 0; i < a.length; i++) {
-      if (a[i].startMs != b[i].startMs || a[i].endMs != b[i].endMs) {
-        return false;
-      }
-    }
-    return true;
   }
 }
