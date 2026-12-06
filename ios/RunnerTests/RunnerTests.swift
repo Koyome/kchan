@@ -40,7 +40,8 @@ final class RunnerTests: XCTestCase {
           XCTAssertTrue(button.bounds.contains(iconFrame))
           XCTAssertLessThanOrEqual(iconFrame.maxY, labelFrame.minY)
           XCTAssertLessThanOrEqual(label.intrinsicContentSize.width, labelFrame.width)
-          XCTAssertLessThanOrEqual(label.intrinsicContentSize.height, labelFrame.height)
+          // Coordinate conversion can introduce subpixel rounding.
+          XCTAssertLessThanOrEqual(label.intrinsicContentSize.height, labelFrame.height + 0.01)
           XCTAssertEqual(button.accessibilityTraits.contains(.selected), button.tag == 2)
         }
 

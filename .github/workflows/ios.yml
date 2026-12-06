@@ -9,12 +9,17 @@ on:
         description: Test iOS tab layout on an iPhone simulator
         type: boolean
         default: false
+      simulator_only:
+        description: Run simulator verification without rebuilding the IPA
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   build-ios:
+    if: ${{ !inputs.simulator_only }}
     runs-on: macos-26
     timeout-minutes: 35
     env:
