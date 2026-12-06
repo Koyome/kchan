@@ -113,6 +113,7 @@ abstract class VideoHandle implements Listenable {
     String url, {
     Map<String, String> headers = const {},
     bool preferAvPlayer = false,
+    bool preferNativeMp4 = false,
     bool diskCachedHls = false,
     bool requireMediaKit = false,
     String? firstVideoSegment,
@@ -132,37 +133,53 @@ abstract class VideoHandle implements Listenable {
     // （Kazumi 的缓存机制就建立在 libmpv 上）。mpv 打不开的 CDN
     // 会在 `_init` 里 5 秒内判定失败，自动回落 fvp，不会卡住用户。
     final forceFvp = !requireMediaKit && Platform.environment['KCHAN_FORCE_FVP'] == '1';
-    if (forceFvp) {
-      kLog('[播放器] KCHAN_FORCE_FVP=1 → 强制使用 fvp 后端');
-    } else if (mediaKitReady && !(Platform.isIOS && preferAvPlayer)) {
-      final h = MediaKitHandle(url, headers, diskCachedHls: diskCachedHls);
+    Future<VideoHandle> openNative(Duration timeout) async {
+      final handle = FvpHandle(url, headers);
       try {
-        await h._init(firstVideoSegment: firstVideoSegment);
-        kLog('[播放器] 使用 media-kit(libmpv) 后端');
-        return h;
-      } catch (e) {
-        try {
-          await h.dispose();
-        } catch (_) {}
-        if (requireMediaKit) rethrow;
-        kLog('[播放器] media-kit 起播失败，回落 fvp: $e');
-      }
-    }
-    if (requireMediaKit) throw StateError('mpv 当前不可用');
-    final f = FvpHandle(url, headers);
-    if (Platform.isIOS || Platform.isAndroid || Platform.isWindows) {
-      try {
-        await f._init().timeout(const Duration(seconds: 15));
+        await handle._init().timeout(timeout);
       } catch (_) {
-        unawaited(f.dispose().catchError((Object error) {
+        unawaited(handle.dispose().catchError((Object error) {
           kLog('[播放器] 释放启动失败的后端：$error');
         }));
         rethrow;
       }
-    } else {
-      await f._init();
+      kLog('[播放器] 使用 video_player(${Platform.isIOS ? 'AVPlayer' : 'fvp'}) 后端');
+      return handle;
     }
-    kLog('[播放器] 使用 video_player(${Platform.isIOS ? 'AVPlayer' : 'fvp'}) 后端');
+
+    Object? nativeFailure;
+    if (Platform.isIOS && preferNativeMp4 && !preferAvPlayer &&
+        !forceFvp && !requireMediaKit && mediaKitReady) {
+      try {
+        return await openNative(const Duration(seconds: 8));
+      } catch (error) {
+        nativeFailure = error;
+        kLog('[播放器] AVPlayer 直链启动失败，尝试 media-kit');
+      }
+    }
+
+    if (forceFvp) {
+      kLog('[播放器] KCHAN_FORCE_FVP=1 → 强制使用 fvp 后端');
+    } else if (mediaKitReady && !(Platform.isIOS && preferAvPlayer)) {
+      final handle = MediaKitHandle(url, headers, diskCachedHls: diskCachedHls);
+      try {
+        await handle._init(firstVideoSegment: firstVideoSegment);
+        kLog('[播放器] 使用 media-kit(libmpv) 后端');
+        return handle;
+      } catch (error) {
+        try {
+          await handle.dispose();
+        } catch (_) {}
+        if (requireMediaKit || nativeFailure != null) rethrow;
+        kLog('[播放器] media-kit 起播失败，回落 fvp: $error');
+      }
+    }
+    if (requireMediaKit) throw StateError('mpv 当前不可用');
+    if (Platform.isIOS || Platform.isAndroid || Platform.isWindows) {
+      return openNative(const Duration(seconds: 15));
+    }
+    final f = FvpHandle(url, headers);
+    await f._init();
     return f;
   }
 }
@@ -951,9 +968,11 @@ class FvpHandle extends ChangeNotifier implements VideoHandle {
     try {
       await _c.pause();
     } catch (_) {}
-    try {
-      await _c.seekTo(Duration.zero);
-    } catch (_) {}
+    if (_c.value.position > Duration.zero) {
+      try {
+        await _c.seekTo(Duration.zero);
+      } catch (_) {}
+    }
     kLog('[播放器] fvp 已就绪（已暂停，等待界面切到播放态）');
   }
 

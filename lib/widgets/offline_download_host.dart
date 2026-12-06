@@ -92,6 +92,7 @@ class _OfflineDownloadHostState extends State<OfflineDownloadHost> {
       ).resolveEpisode(
         episodeUrl: request.page,
         rule: request.rule,
+        webviewTimeout: Duration(seconds: ios && isIosDirectPlaybackPage(request.page) ? 28 : 25),
         download: true,
         refreshDownload: stop.refreshSource,
       );

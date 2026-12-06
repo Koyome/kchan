@@ -114,7 +114,10 @@ const xfdmWebPlaybackScript = r'''
         else if (window.KChanMedia) KChanMedia.postMessage(JSON.stringify(value));
       };
       if (!response.ok) {
-        if (response.status !== 429) return;
+        if (response.status !== 429) {
+          post({xfdmStatus: response.status, page: location.href});
+          return;
+        }
         const retry = response.headers.get('Retry-After');
         let delay = Number(retry);
         if (!(delay > 0)) delay = (Date.parse(retry || '') - Date.now()) / 1000;
@@ -135,9 +138,11 @@ const xfdmWebPlaybackScript = r'''
         const data = JSON.parse(text);
         if (data.ok !== true || String(data.episode_id) !== episode[1] ||
             typeof data.url !== 'string' || !/^https?:\/\//i.test(data.url)) return;
-        const type = data.resolved_action !== 'fallback' &&
-            (data.resolved_action === 'hls' || data.master_playlist)
-            ? 'application/x-mpegURL' : 'video/mp4';
+        const url = new URL(data.url);
+        const fallback = data.resolved_action === 'fallback';
+        if (fallback && !/\.(mp4|m4v|m3u8)$/i.test(url.pathname)) return;
+        const type = (!fallback && (data.resolved_action === 'hls' || data.master_playlist)) ||
+            /\.m3u8$/i.test(url.pathname) ? 'application/x-mpegURL' : 'video/mp4';
         const expiry = Date.parse(data.expires_at);
         post({
           url: data.url, type: type, page: location.href, xfdmPlayback: true,

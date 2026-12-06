@@ -82,6 +82,7 @@ class ResolvedStream {
   final String type; // application/x-mpegURL | video/mp4
   final Map<String, String> headers;
   final int? expiresAtMs;
+  final bool urlIsCanonical;
 
   /// 来源说明（UI 上给用户看，便于判断是否走了兜底）
   final String via;
@@ -102,6 +103,7 @@ class ResolvedStream {
     this.type = 'video/mp4',
     this.headers = const {},
     this.expiresAtMs,
+    this.urlIsCanonical = false,
     this.via = '',
     this.manualPageUrl,
     this.adRanges = const [],
@@ -109,9 +111,12 @@ class ResolvedStream {
 
   bool get isHls =>
       type.toLowerCase().contains('mpegurl') ||
-      url.toLowerCase().contains('.m3u8');
+      (urlIsCanonical
+          ? Uri.tryParse(url)?.path.toLowerCase().endsWith('.m3u8') == true
+          : url.toLowerCase().contains('.m3u8'));
 
-  String get mediaUrl => expiresAtMs == null ? normalizeMediaUrl(url) : url;
+  String get mediaUrl =>
+      expiresAtMs == null && !urlIsCanonical ? normalizeMediaUrl(url) : url;
 
   String urlForRule(KazumiRule rule) => keepsMediaUrl(rule) ? url : mediaUrl;
 
@@ -131,6 +136,7 @@ Future<ResolvedStream> withAdRanges(ResolvedStream s, String referer) async {
     type: s.type,
     headers: s.headers,
     expiresAtMs: s.expiresAtMs,
+    urlIsCanonical: s.urlIsCanonical,
     via: s.via,
     manualPageUrl: s.manualPageUrl,
     adRanges: ranges,
@@ -333,6 +339,12 @@ String decodeVideoSource(String iframeUrl) {
 
 /// 判断某 URL 的 query 参数里是否藏有直链（decodeVideoSource 是否会有产出）
 bool hasNestedVideoSource(String url) => decodeVideoSource(url) != url;
+
+bool isMoonciPlaybackPage(String url) =>
+    const {'moonci.com', 'www.moonci.com'}.contains(Uri.tryParse(url)?.host);
+
+bool isIosDirectPlaybackPage(String url) =>
+    isMoonciPlaybackPage(url) || isSefunEpisode(url) || isXfdmPlayPage(url);
 
 bool keepsMediaUrl(KazumiRule rule) =>
     rule.usesApiChapter || rule.name.toLowerCase() == '7sefun';
@@ -1100,7 +1112,7 @@ class PlayResolver {
     final shortBudget = iosPlayback ||
         (!kIsWeb && Platform.isAndroid);
     final watch = shortBudget ? (Stopwatch()..start()) : null;
-    SourcePageException? pageFailure;
+    ResolveException? pageFailure;
     for (final (index, target) in candidates.indexed) {
       if (_cancelled || !webview.available) break;
       final limited = XfdmPlaybackRateLimit.activeFor(target);
@@ -1109,7 +1121,9 @@ class PlayResolver {
       if (budget <= Duration.zero) break;
       if (shortBudget && index < candidates.length - 1) {
         // Leave time to try the original page if the embedded player needs it.
-        budget = budget * 2 ~/ 3;
+        budget = iosPlayback && isMoonciPlaybackPage(target)
+            ? budget * 4 ~/ 5
+            : budget * 2 ~/ 3;
       }
       kLog('[Resolver] 解析候选: $target');
       try {
@@ -1135,6 +1149,9 @@ class PlayResolver {
         if (e is XfdmPlaybackRateLimit ||
             (e is ResolveException && iosPlayback && isSefunEpisode(target))) {
           rethrow;
+        }
+        if (e is ResolveException && iosPlayback && isIosDirectPlaybackPage(target)) {
+          pageFailure = e;
         }
         kLog('[Resolver] WebView 尝试失败 ($target): $e');
       }
@@ -1220,6 +1237,7 @@ class PlayResolver {
       url: hit.url,
       type: hit.type,
       expiresAtMs: hit.expiresAtMs,
+      urlIsCanonical: hit.urlIsCanonical,
       headers: {
         ...hit.headers,
         if (referer.isNotEmpty && !hit.headers.containsKey('Referer'))
@@ -1293,6 +1311,7 @@ class PlayResolver {
       type: s.type,
       headers: cleaned,
       expiresAtMs: s.expiresAtMs,
+    urlIsCanonical: s.urlIsCanonical,
       via: s.via,
       manualPageUrl: s.manualPageUrl,
       adRanges: s.adRanges,
@@ -1338,6 +1357,7 @@ class PlayResolver {
             'User-Agent': rule.userAgent.isNotEmpty ? rule.userAgent : _uaDesktop,
           },
           via: '分集接口直链',
+          urlIsCanonical: true,
         );
       }
     }
@@ -1618,6 +1638,7 @@ class PlayResolver {
           url: hit.url,
           type: hit.type,
           expiresAtMs: hit.expiresAtMs,
+      urlIsCanonical: hit.urlIsCanonical,
           headers: {
             ...hit.headers,
             // 解析器若已给出更精确的 Referer（如 jx 清单域名）就别覆盖

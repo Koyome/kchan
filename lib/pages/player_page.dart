@@ -1339,7 +1339,9 @@ class _PlayerPageState extends State<PlayerPage> {
       }
       return false;
     } catch (e) {
-      if (e is ResolveException && (sefun || e is SourcePageException) && _isCurrent(gen)) {
+      if (e is ResolveException &&
+          (isIosDirectPlaybackPage(pageUrl) || e is SourcePageException) &&
+          _isCurrent(gen)) {
         _sefunError = e.message;
         setState(() => _statusText = e.message);
       }
@@ -1369,6 +1371,7 @@ class _PlayerPageState extends State<PlayerPage> {
         type: stream.type,
         headers: stream.headers,
         expiresAtMs: stream.expiresAtMs,
+        urlIsCanonical: stream.urlIsCanonical,
       );
       kLog('[播放] ${rule.name} 解析成功 ${Uri.tryParse(info.url)?.host} '
           '(headers: ${stream.headers.keys.join(',')})');
@@ -1824,10 +1827,12 @@ class _PlayerPageState extends State<PlayerPage> {
     // 这里统一补上 UA（规则自带 UA 优先），与预检保持一致。
     if (!_isIos) _currentInfo = info;
     info = PlayInfo(
-      url: info.expiresAtMs == null && (_rule == null || !keepsMediaUrl(_rule!))
+      url: !info.urlIsCanonical && info.expiresAtMs == null &&
+              (_rule == null || !keepsMediaUrl(_rule!))
           ? normalizeMediaUrl(info.url) : info.url,
       type: info.type,
       expiresAtMs: info.expiresAtMs,
+      urlIsCanonical: info.urlIsCanonical,
       headers: {
         ...info.headers,
         if (!info.headers.keys
@@ -1937,7 +1942,9 @@ class _PlayerPageState extends State<PlayerPage> {
         proxyUrl = Uri.file(proxyUrl).toString();
       } catch (_) {}
     }
-    if (!widget.offline && !sefun &&
+    final nativeMp4 = _isIos && !widget.offline && info.urlIsCanonical &&
+        !info.isHls && info.type == 'video/mp4';
+    if (!widget.offline && !sefun && !nativeMp4 &&
         proxyUrl == info.url && Uri.tryParse(proxyUrl)?.scheme.startsWith('http') == true) {
       // 不走代理（如 .flv）：这时才需要自己跟随跳转
       final direct = await _followRedirects(info.url, info.headers);
@@ -1967,6 +1974,7 @@ class _PlayerPageState extends State<PlayerPage> {
         proxyUrl,
         headers: info.headers,
         preferAvPlayer: _iosAirPlay,
+        preferNativeMp4: nativeMp4,
         diskCachedHls: diskCachedHls,
         firstVideoSegment: firstVideoSegment,
       );
@@ -2005,13 +2013,15 @@ class _PlayerPageState extends State<PlayerPage> {
         }
         kLog('[缓存] 回退直连播放');
         _cacheHandle = MediaCacheHandle(playUrl: info.url, directUrl: info.url);
-        final direct = sefun ? info.url : await _followRedirects(info.url, info.headers);
+        final direct = sefun || nativeMp4
+            ? info.url : await _followRedirects(info.url, info.headers);
         if (!_isCurrent(gen)) return false;
         openedUrl = direct.isEmpty ? info.url : direct;
         controller = await VideoHandle.network(
           openedUrl,
           headers: info.headers,
           preferAvPlayer: _iosAirPlay,
+          preferNativeMp4: nativeMp4,
         );
       }
     }
@@ -2919,7 +2929,7 @@ class _PlayerPageState extends State<PlayerPage> {
         info.url,
         info.headers,
         isHls: info.isHls,
-        isMp4: _rule?.name == '7sefun' && info.type == 'video/mp4',
+        isMp4: _isIos && info.type == 'video/mp4',
         adLabel: adLabel,
       );
       if (handle.proxied || !requireFilteredHls) return handle;
@@ -3190,6 +3200,7 @@ class _PlayerPageState extends State<PlayerPage> {
         type: stream.type,
         headers: stream.headers,
         expiresAtMs: stream.expiresAtMs,
+        urlIsCanonical: stream.urlIsCanonical,
       );
       _preloaded[_episodeAware ? '${rule.name}|${next.pageUrl}' : next.pageUrl] = (
         info: info,
@@ -4418,7 +4429,9 @@ class _PlayerPageState extends State<PlayerPage> {
   int _webviewTimeoutSec(KazumiRule rule) {
     final mobile = _isAndroid || (!kIsWeb && Platform.isIOS);
     if (!mobile) return 22;
-    if (_isIos && isDirectVideoSource(rule.name)) return 16;
+    if (_isIos && isDirectVideoSource(rule.name)) {
+      return const {'moonci', 'moonic'}.contains(rule.name.toLowerCase()) ? 28 : 22;
+    }
     if (rule.name.toLowerCase().contains('sorani')) return 20;
     if (rule.name == '7sefun') return _isIos ? 26 : 15;
     if (rule.searchMode == 'api' && rule.chapterMode == 'api') return 16;

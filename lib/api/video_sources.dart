@@ -272,6 +272,7 @@ class PlayInfo {
   final String type; // video/mp4 | application/x-mpegURL
   final Map<String, String> headers;
   final int? expiresAtMs;
+  final bool urlIsCanonical;
 
   /// CDN 中途注入的**独立广告分片块**区间（毫秒）。
   /// 这些块是被两个 #EXT-X-DISCONTINUITY 夹住的独立内容（实测片段时长整齐划一），
@@ -283,11 +284,14 @@ class PlayInfo {
     this.type = 'video/mp4',
     this.headers = const {},
     this.expiresAtMs,
+    this.urlIsCanonical = false,
     this.adRanges = const [],
   });
 
   bool get isHls => type.toLowerCase().contains('mpegurl') ||
-      url.toLowerCase().contains('.m3u8');
+      (urlIsCanonical
+          ? Uri.tryParse(url)?.path.toLowerCase().endsWith('.m3u8') == true
+          : url.toLowerCase().contains('.m3u8'));
 }
 
 // ───────────────────────── 抽象接口 ─────────────────────────

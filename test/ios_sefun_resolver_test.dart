@@ -155,4 +155,87 @@ void main() {
     expect(stream.url, base.resolve('/episode').toString());
     expect(stream.headers['Referer'], sitePlayer);
   });
+
+  test(
+    'rejects a JSON error body and keeps the verified MoonCI redirect entry',
+    () async {
+      const moon = 'https://www.moonci.com/player/';
+      const from = 'https://www.moonci.com/anime/757/play/1-1.html';
+      const signed = '/signed?token=a%252Fb';
+      final requests = <String>[];
+      cdn.listen((request) async {
+        requests.add(request.uri.toString());
+        expect(request.headers.value('referer'), from);
+        if (request.uri.path == '/invalid') {
+          request.response.headers.contentType = ContentType.json;
+          request.response.write('{"code":401}');
+        } else if (request.uri.path == '/signed') {
+          request.response
+            ..statusCode = HttpStatus.found
+            ..headers.set(HttpHeaders.locationHeader, '/media');
+        } else {
+          request.response.headers.contentType = ContentType('video', 'mp4');
+          request.response.add(const [0, 0, 0, 8, 102, 116, 121, 112]);
+        }
+        await request.response.close();
+      });
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'cancel') return null;
+        expect(call.arguments['url'], moon);
+        expect(call.arguments['scanScript'], isEmpty);
+        return result(++loads == 1 ? '/invalid' : signed, playerReferer: from);
+      });
+
+      final stream = await IosWebViewResolver().resolve(moon, referer: from);
+      expect(loads, 2);
+      expect(requests, ['/invalid', signed, '/media']);
+      expect(stream.mediaUrl, base.resolve(signed).toString());
+      expect(stream.type, 'video/mp4');
+    },
+  );
+
+  test('probes without a Range when the CDN rejects a tiny range', () async {
+    final ranges = <String?>[];
+    cdn.listen((request) async {
+      final range = request.headers.value(HttpHeaders.rangeHeader);
+      ranges.add(range);
+      if (range != null) {
+        request.response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+      } else {
+        request.response.headers.contentType = ContentType.binary;
+        request.response.add(const [0, 0, 0, 8, 102, 116, 121, 112]);
+      }
+      await request.response.close();
+    });
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'cancel') return null;
+      loads++;
+      return result('/opaque');
+    });
+    final stream = await IosWebViewResolver().resolve(page);
+    expect(stream.type, 'video/mp4');
+    expect(ranges, ['bytes=0-63', null]);
+    expect(loads, 1);
+  });
+
+  test(
+    'uses a verified browser stream immediately and preserves its URL',
+    () async {
+      const signed = 'https://media.example.test/opaque?token=abc%252Fxyz';
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'cancel') return null;
+        loads++;
+        return {
+          'url': signed,
+          'type': 'video/mp4',
+          'verified': true,
+          'referer': referer,
+        };
+      });
+      final stream = await IosWebViewResolver().resolve(page);
+      expect(loads, 1);
+      expect(stream.mediaUrl, signed);
+      expect(stream.urlForRule(rule), signed);
+    },
+  );
 }

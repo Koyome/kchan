@@ -640,12 +640,14 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
     final destinations = mobile ? _androidDestinations : _destinations;
     final index = _index < pages.length ? _index : 0;
     final showGlassTabs = _useGlassTabs && MediaQuery.viewInsetsOf(context).bottom == 0;
-    final safeBottom = showGlassTabs ? MediaQuery.viewPaddingOf(context).bottom : 0.0;
+    final safe = MediaQuery.viewPaddingOf(context);
+    final tabTextSize = MediaQuery.textScalerOf(context).scale(13).clamp(13.0, 24.0).toDouble();
+    final tabHeight = 72.0 + tabTextSize - 13.0;
     return Scaffold(
       body: Stack(
         children: [
           Padding(
-            padding: EdgeInsets.only(bottom: showGlassTabs ? _IosGlassTabs.height + safeBottom : 0),
+            padding: EdgeInsets.only(bottom: showGlassTabs ? tabHeight + safe.bottom + 4 : 0),
             child: IndexedStack(
               index: index,
               children: mobile
@@ -666,16 +668,15 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
           _mountedGate(),
           if (showGlassTabs)
             Positioned(
-              left: 6,
-              right: 6,
-              bottom: safeBottom,
-              child: Center(
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 500),
-                  child: _IosGlassTabs(
-                    index: index,
-                    onSelect: (index) => _selectMobileTab(index, fromNative: true),
-                  ),
+              left: safe.left + 9,
+              right: safe.right + 9,
+              bottom: safe.bottom + 4,
+              child: SizedBox(
+                height: tabHeight,
+                child: _IosGlassTabs(
+                  index: index,
+                  textSize: tabTextSize,
+                  onSelect: (index) => _selectMobileTab(index, fromNative: true),
                 ),
               ),
             ),
@@ -792,11 +793,15 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
 class _IosGlassTabs extends StatefulWidget {
   static const viewType = 'me.koyome.kchan/ios_tabs';
   static const channel = MethodChannel(viewType);
-  static const height = 76.0;
 
-  const _IosGlassTabs({required this.index, required this.onSelect});
+  const _IosGlassTabs({
+    required this.index,
+    required this.textSize,
+    required this.onSelect,
+  });
 
   final int index;
+  final double textSize;
   final ValueChanged<int> onSelect;
 
   @override
@@ -808,6 +813,7 @@ class _IosGlassTabsState extends State<_IosGlassTabs> {
 
   Map<String, Object> get _appearance => {
     'index': widget.index,
+    'textSize': widget.textSize,
     'dark': Theme.of(context).brightness == Brightness.dark,
   };
 
@@ -830,7 +836,9 @@ class _IosGlassTabsState extends State<_IosGlassTabs> {
   @override
   void didUpdateWidget(covariant _IosGlassTabs oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.index != oldWidget.index) unawaited(_update());
+    if (widget.index != oldWidget.index || widget.textSize != oldWidget.textSize) {
+      unawaited(_update());
+    }
   }
 
   @override
@@ -840,10 +848,7 @@ class _IosGlassTabsState extends State<_IosGlassTabs> {
   }
 
   @override
-  Widget build(BuildContext context) => SizedBox(
-    width: double.infinity,
-    height: _IosGlassTabs.height,
-    child: UiKitView(
+  Widget build(BuildContext context) => UiKitView(
       viewType: _IosGlassTabs.viewType,
       creationParams: _appearance,
       creationParamsCodec: const StandardMessageCodec(),
@@ -857,6 +862,5 @@ class _IosGlassTabsState extends State<_IosGlassTabs> {
         });
         unawaited(_update());
       },
-    ),
   );
 }

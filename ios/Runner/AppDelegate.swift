@@ -256,75 +256,164 @@ private final class GlassTabFactory: NSObject, FlutterPlatformViewFactory {
 }
 
 @available(iOS 26.0, *)
-private final class GlassTabs: NSObject, FlutterPlatformView, UITabBarDelegate {
+private final class GlassTabs: NSObject, FlutterPlatformView {
   private let channel: FlutterMethodChannel
-  private let container: TabBarContainer
-  private let items: [UITabBarItem]
+  private let tabs: GlassTabBarView
 
   init(frame: CGRect, id: Int64, messenger: FlutterBinaryMessenger, args: Any?) {
-    container = TabBarContainer(frame: frame)
+    tabs = GlassTabBarView(frame: frame)
     channel = FlutterMethodChannel(name: "me.koyome.kchan/ios_tabs/\(id)",
                                    binaryMessenger: messenger)
-    let entries = [
-      ("推荐", "star", "star.fill"),
-      ("放送", "calendar", "calendar"),
-      ("搜索", "magnifyingglass", "magnifyingglass"),
-      ("我的", "person.crop.circle", "person.crop.circle.fill"),
-    ]
-    items = entries.enumerated().map { index, entry in
-      let item = UITabBarItem(title: entry.0, image: UIImage(systemName: entry.1),
-                             selectedImage: UIImage(systemName: entry.2))
-      item.tag = index
-      return item
-    }
     super.init()
-    container.bar.setItems(items, animated: false)
-    container.bar.delegate = self
-    update(args)
+    tabs.onSelect = { [weak self] index in
+      self?.channel.invokeMethod("select", arguments: index)
+    }
+    update(args, animated: false)
     channel.setMethodCallHandler { [weak self] call, result in
       guard call.method == "update" else { result(FlutterMethodNotImplemented); return }
-      self?.update(call.arguments)
+      self?.update(call.arguments, animated: true)
       result(nil)
     }
   }
 
   deinit { channel.setMethodCallHandler(nil) }
 
-  func view() -> UIView { container }
+  func view() -> UIView { tabs }
 
-  func tabBar(_ tabBar: UITabBar, didSelect item: UITabBarItem) {
-    channel.invokeMethod("select", arguments: item.tag)
-  }
-
-  private func update(_ args: Any?) {
-    guard let args = args as? [String: Any],
-          let selected = args["index"] as? Int, items.indices.contains(selected) else { return }
-    container.overrideUserInterfaceStyle = args["dark"] as? Bool == true ? .dark : .light
-    if container.bar.selectedItem !== items[selected] {
-      container.bar.selectedItem = items[selected]
-    }
+  private func update(_ args: Any?, animated: Bool) {
+    guard let args = args as? [String: Any], let index = args["index"] as? Int else { return }
+    tabs.overrideUserInterfaceStyle = args["dark"] as? Bool == true ? .dark : .light
+    tabs.update(index: index, textSize: args["textSize"] as? Double ?? 13,
+                animated: animated)
   }
 }
 
 @available(iOS 26.0, *)
-private final class TabBarContainer: UIView {
-  let bar = UITabBar(frame: .zero)
+final class GlassTabBarView: UIView {
+  private static let entries = [
+    ("推荐", "star", "star.fill"),
+    ("放送", "calendar", "calendar"),
+    ("搜索", "magnifyingglass", "magnifyingglass"),
+    ("我的", "person.crop.circle", "person.crop.circle.fill"),
+  ]
+  private let glass = UIVisualEffectView()
+  private let selection = UIView()
+  private let feedback = UISelectionFeedbackGenerator()
+  private var selected = 0
+  private let tabs: [GlassTabItem]
+  var onSelect: ((Int) -> Void)?
 
   override init(frame: CGRect) {
+    tabs = Self.entries.enumerated().map { index, entry in
+      let item = GlassTabItem(title: entry.0)
+      item.tag = index
+      item.accessibilityIdentifier = "kchan-tab-\(index)"
+      return item
+    }
     super.init(frame: frame)
-    backgroundColor = .clear
-    addSubview(bar)
+    let effect = UIGlassEffect(style: .regular)
+    effect.isInteractive = true
+    glass.effect = effect
+    glass.layer.cornerCurve = .continuous
+    glass.clipsToBounds = true
+    addSubview(glass)
+
+    selection.backgroundColor = UIColor.label.withAlphaComponent(0.10)
+    selection.layer.cornerCurve = .continuous
+    selection.isUserInteractionEnabled = false
+    glass.contentView.addSubview(selection)
+    for tab in tabs {
+      glass.contentView.addSubview(tab)
+      tab.addTarget(self, action: #selector(didTap(_:)), for: .touchUpInside)
+    }
+    update(index: 0, textSize: 13, animated: false)
   }
 
   required init?(coder: NSCoder) { return nil }
 
   override func layoutSubviews() {
     super.layoutSubviews()
-    let fitted = bar.sizeThatFits(CGSize(width: bounds.width, height: bounds.height))
-    let height = min(fitted.height, bounds.height - 6)
-    guard height > 0 else { return }
-    bar.frame = CGRect(x: 0, y: bounds.height - height - 3,
-                       width: bounds.width, height: height)
+    glass.frame = bounds
+    glass.layer.cornerRadius = bounds.height / 2
+    let items = bounds.insetBy(dx: 5, dy: 4)
+    let width = items.width / CGFloat(tabs.count)
+    for (index, tab) in tabs.enumerated() {
+      tab.frame = CGRect(x: items.minX + CGFloat(index) * width, y: items.minY,
+                         width: width, height: items.height)
+    }
+    selection.frame = tabs[selected].frame.insetBy(dx: 2, dy: 1)
+    selection.layer.cornerRadius = selection.bounds.height / 2
+  }
+
+  func update(index: Int, textSize: Double, animated: Bool) {
+    guard tabs.indices.contains(index) else { return }
+    let changed = selected != index
+    selected = index
+    for (position, tab) in tabs.enumerated() {
+      let entry = Self.entries[position]
+      tab.update(symbol: position == index ? entry.2 : entry.1,
+                 selected: position == index, textSize: CGFloat(textSize))
+    }
+    setNeedsLayout()
+    if changed && animated && !UIAccessibility.isReduceMotionEnabled {
+      UIView.animate(withDuration: 0.24, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
+        self.layoutIfNeeded()
+      }
+    }
+  }
+
+  @objc private func didTap(_ tab: UIButton) {
+    guard tab.tag != selected else { return }
+    feedback.selectionChanged()
+    update(index: tab.tag, textSize: Double(tabs[selected].textSize), animated: true)
+    onSelect?(tab.tag)
+  }
+}
+
+private final class GlassTabItem: UIButton {
+  private let image = UIImageView()
+  private let caption = UILabel()
+  var textSize: CGFloat { caption.font.pointSize }
+
+  init(title: String) {
+    super.init(frame: .zero)
+    accessibilityLabel = title
+    isAccessibilityElement = true
+    image.isAccessibilityElement = false
+    caption.isAccessibilityElement = false
+    image.contentMode = .scaleAspectFit
+    caption.text = title
+    caption.numberOfLines = 1
+    caption.adjustsFontSizeToFitWidth = true
+    caption.minimumScaleFactor = 0.85
+    caption.textAlignment = .center
+    let content = UIStackView(arrangedSubviews: [image, caption])
+    content.axis = .vertical
+    content.alignment = .center
+    content.spacing = 3
+    content.isUserInteractionEnabled = false
+    content.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(content)
+    NSLayoutConstraint.activate([
+      content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 3),
+      content.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -3),
+      content.centerYAnchor.constraint(equalTo: centerYAnchor),
+      image.widthAnchor.constraint(equalToConstant: 22),
+      image.heightAnchor.constraint(equalToConstant: 22),
+      caption.widthAnchor.constraint(equalTo: content.widthAnchor),
+    ])
+  }
+
+  required init?(coder: NSCoder) { return nil }
+
+  func update(symbol: String, selected: Bool, textSize: CGFloat) {
+    let color: UIColor = selected ? .label : .secondaryLabel
+    image.image = UIImage(systemName: symbol,
+      withConfiguration: UIImage.SymbolConfiguration(pointSize: 20, weight: .medium))
+    image.tintColor = color
+    caption.font = .systemFont(ofSize: textSize, weight: selected ? .semibold : .medium)
+    caption.textColor = color
+    accessibilityTraits = selected ? [.button, .selected] : .button
   }
 }
 
@@ -439,11 +528,16 @@ private final class GlassButton: NSObject, FlutterPlatformView {
 private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
   private static let channels = ["KChanM3U8", "KChanMedia", "KChanScan"]
   private static let sefunHosts = ["www.7sefun.top", "7sefun.top"]
+  private static let moonciHosts = ["www.moonci.com", "moonci.com"]
   let id: Int
   private let scan: String
   private let adUrlMarkers: [String]
   private let webView: WKWebView
-  private var startsOnXfdm = false
+  private var xfdmPath: String?
+  private var startsOnMoonci = false
+  private var pendingMedia: DispatchWorkItem?
+  private var pendingVideoElement = false
+  private var pageHTTPError: (source: String, status: Int)?
   private var startsOnSefun = false
   private var sefunNavigationOrigin: URL?
   private var userAgent = ""
@@ -478,7 +572,8 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
   }
 
   func start(_ url: URL, referer: URL?, in parent: UIView, timeout: Int) {
-    startsOnXfdm = Self.isXfdmEpisode(url)
+    xfdmPath = Self.isXfdmEpisode(url) ? url.path : nil
+    startsOnMoonci = Self.moonciHosts.contains(url.host?.lowercased() ?? "")
     startsOnSefun = Self.sefunHosts.contains(url.host?.lowercased() ?? "") &&
       url.path.range(of: #"^/vodplay/\d+-\d+-\d+\.html$"#, options: .regularExpression) != nil
     parent.insertSubview(webView, at: 0)
@@ -492,7 +587,13 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
       }
     }
     let deadline = DispatchWorkItem { [weak self] in
-      self?.finish(FlutterError(code: "timeout", message: "WKWebView 解析超时", details: nil))
+      guard let self else { return }
+      if let error = self.pageHTTPError {
+        self.finish(FlutterError(code: "source_http_error",
+          message: "\(error.source) 播放页返回 HTTP \(error.status)", details: nil))
+      } else {
+        self.finish(FlutterError(code: "timeout", message: "播放页暂未返回视频流", details: nil))
+      }
     }
     self.deadline = deadline
     DispatchQueue.main.asyncAfter(deadline: .now() + Double(timeout) / 1000, execute: deadline)
@@ -503,6 +604,7 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
     self.reply = nil
     timer?.invalidate()
     deadline?.cancel()
+    pendingMedia?.cancel()
     webView.stopLoading()
     webView.pauseAllMediaPlayback()
     webView.navigationDelegate = nil
@@ -580,7 +682,7 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
        !startsOnSefun || sefunNavigationOrigin != nil,
        let url = http.url, hls || mediaType == "video/mp4", acceptsMedia(url, hls: hls) {
       decisionHandler(.cancel)
-      report(url, referer: startsOnSefun ? sefunNavigationOrigin : webView.url, hls: hls)
+      report(url, referer: startsOnSefun ? sefunNavigationOrigin : webView.url, hls: hls, verified: true)
     } else if response.isForMainFrame, let http = response.response as? HTTPURLResponse,
               let url = http.url, Self.isXfdmEpisode(url), http.statusCode >= 400 {
       decisionHandler(.cancel)
@@ -593,18 +695,23 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
         finish(FlutterError(code: code, message: "播放页返回 HTTP \(http.statusCode)",
                             details: nil))
       }
-    } else if response.isForMainFrame, let http = response.response as? HTTPURLResponse,
-              http.statusCode >= 400,
-              ["moonci.com", "www.moonci.com"].contains(http.url?.host?.lowercased() ?? "") {
-      decisionHandler(.cancel)
-      finish(FlutterError(code: "source_http_error", message: "MoonCI 返回 HTTP \(http.statusCode)",
-                          details: nil))
-    } else if startsOnSefun, let http = response.response as? HTTPURLResponse,
-              http.statusCode >= 400,
-              (response.isForMainFrame || playerOrigin != nil) {
-      decisionHandler(.cancel)
-      finish(FlutterError(code: http.statusCode >= 500 ? "navigation_failed" : "source_http_error",
-                          message: "七色番播放页返回 HTTP \(http.statusCode)", details: nil))
+    } else if let http = response.response as? HTTPURLResponse,
+              let host = http.url?.host?.lowercased(),
+              (response.isForMainFrame && Self.moonciHosts.contains(host)) ||
+                (startsOnSefun && (response.isForMainFrame || playerOrigin != nil)) {
+      let source = startsOnSefun ? "七色番" : "MoonCI"
+      if http.statusCode == 403 && response.canShowMIMEType && mediaType == "text/html" {
+        // The site's page can complete its own normal navigation after this response.
+        pageHTTPError = (source, http.statusCode)
+        decisionHandler(.allow)
+      } else if http.statusCode >= 400 {
+        decisionHandler(.cancel)
+        finish(FlutterError(code: http.statusCode >= 500 ? "navigation_failed" : "source_http_error",
+                            message: "\(source) 播放页返回 HTTP \(http.statusCode)", details: nil))
+      } else {
+        if (200..<300).contains(http.statusCode) { pageHTTPError = nil }
+        decisionHandler(.allow)
+      }
     } else {
       decisionHandler(.allow)
     }
@@ -613,7 +720,7 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
   func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
     let url = action.request.url
-    if startsOnXfdm, action.targetFrame?.isMainFrame == true,
+    if xfdmPath != nil, action.targetFrame?.isMainFrame == true,
        url?.host?.lowercased() == "tiktok.naooo.vip" {
       decisionHandler(.cancel)
       return
@@ -646,12 +753,17 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
         guard message.frameInfo.securityOrigin.host.lowercased() == "next.xifanacg.com",
               let playerPage = networkURL(media["page"] as? String),
               Self.isXfdmEpisode(playerPage),
-              let frameURL, frameURL.host == playerPage.host,
-              frameURL.path == playerPage.path,
-              !startsOnXfdm || webView.url?.path == playerPage.path else { return }
-        if media["xfdmStatus"] as? Int == 429 {
-          sourceThrottled(page: playerPage, retryAfter: media["retryAfter"] as? Int,
-                          playbackApi: true)
+              (frame.isMainFrame && xfdmPath == playerPage.path) ||
+                (frameURL?.host == playerPage.host && frameURL?.path == playerPage.path &&
+                 (xfdmPath == nil || xfdmPath == playerPage.path)) else { return }
+        if let status = media["xfdmStatus"] as? Int, status >= 400 {
+          if status == 429 {
+            sourceThrottled(page: playerPage, retryAfter: media["retryAfter"] as? Int,
+                            playbackApi: true)
+          } else {
+            finish(FlutterError(code: "source_http_error",
+                message: "稀饭播放接口返回 HTTP \(status)", details: nil))
+          }
           return
         }
         referer = playerPage
@@ -660,7 +772,9 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
          let url = networkURL(media["url"] as? String, relativeTo: referer),
          type.contains("mpegurl") || type == "video/mp4" {
         report(url, referer: referer, hls: type.contains("mpegurl"),
-               expiresAtMs: xfdm ? media["expiresAtMs"] as? Int : nil)
+               verified: media["verified"] as? Bool == true,
+               videoElement: media["videoElement"] as? Bool == true,
+               issued: xfdm, expiresAtMs: xfdm ? media["expiresAtMs"] as? Int : nil)
       }
       return
     }
@@ -699,15 +813,26 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
   }
 
   @discardableResult private func report(_ url: URL, referer: URL?, hls: Bool,
-                                         expiresAtMs: Int? = nil) -> Bool {
+                                         verified: Bool = false, videoElement: Bool = false,
+                                         issued: Bool = false, expiresAtMs: Int? = nil) -> Bool {
     guard acceptsMedia(url, hls: hls) else { return false }
     var result: [String: Any] = [
       "url": url.absoluteString, "referer": referer?.absoluteString ?? "",
       "hls": hls, "type": hls ? "application/x-mpegURL" : "video/mp4",
-      "userAgent": userAgent
+      "userAgent": userAgent, "verified": verified
     ]
     if let expiresAtMs { result["expiresAtMs"] = expiresAtMs }
-    finish(result)
+    if (startsOnMoonci || startsOnSefun || xfdmPath != nil) && !verified && !issued {
+      if pendingMedia != nil && (pendingVideoElement || !videoElement) { return true }
+      pendingMedia?.cancel()
+      pendingVideoElement = videoElement
+      let candidate = result
+      let job = DispatchWorkItem { [weak self] in self?.finish(candidate) }
+      pendingMedia = job
+      DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(850), execute: job)
+    } else {
+      finish(result)
+    }
     return true
   }
 }

@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      verify_simulator:
+        description: Test iOS tab layout on an iPhone simulator
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -67,3 +72,57 @@ jobs:
             Kchan-iOS-*_no_sign.ipa.sha256
           if-no-files-found: error
           retention-days: 30
+
+  verify-ios-ui:
+    if: inputs.verify_simulator
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.47.7'
+          cache: true
+      - name: Verify the iOS tab bar and capture the app
+        shell: bash
+        run: |
+          set -euo pipefail
+          device=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          runtimes = json.load(sys.stdin)["devices"]
+          for runtime, devices in sorted(runtimes.items(), reverse=True):
+              if ".iOS-26-" not in runtime:
+                  continue
+              for item in devices:
+                  if item["isAvailable"] and item["name"].startswith("iPhone"):
+                      print(item["udid"])
+                      sys.exit(0)
+          sys.exit("An iPhone simulator running iOS 26 is required")
+          ')
+          xcrun simctl boot "$device"
+          flutter pub get --enforce-lockfile
+          flutter build ios --debug --simulator --config-only --no-pub
+          (cd ios && pod install)
+          xcrun simctl bootstatus "$device" -b
+          xcodebuild test -workspace ios/Runner.xcworkspace -scheme Runner \
+            -destination "platform=iOS Simulator,id=$device" \
+            -derivedDataPath "$RUNNER_TEMP/kchan-ios-ui" \
+            -parallel-testing-enabled NO -only-testing:RunnerTests \
+            CODE_SIGNING_ALLOWED=NO
+          app="$RUNNER_TEMP/kchan-ios-ui/Build/Products/Debug-iphonesimulator/Runner.app"
+          xcrun simctl status_bar "$device" override --time "9:41" --batteryState unplugged --batteryLevel 100
+          xcrun simctl install "$device" "$app"
+          xcrun simctl launch "$device" me.koyome.kchan
+          sleep 10
+          xcrun simctl io "$device" screenshot ios-tab-bar.png
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Kchan-iOS-tab-bar
+          path: ios-tab-bar.png
+          if-no-files-found: error
+          retention-days: 7

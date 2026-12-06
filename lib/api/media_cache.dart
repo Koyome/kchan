@@ -463,7 +463,7 @@ class MediaCache {
     // 实测有源的播放列表地址完全不带后缀（`.../index?sign=...`），
     // 旧逻辑会直接跳过代理 → 广告整段照播。
     // 现在由调用方把「解析结果类型是 HLS」告诉我们，一起作为判据。
-    final playlistish = isHls || _looksPlaylist(url);
+    final playlistish = isHls || (!isMp4 && _looksPlaylist(url));
     // 【v2.1.16】mp4 直链也接管：这类源（7sefun / DM84 等）换线路、
     // 重新进入都要从头下载，是「很卡、没缓存」的主要来源。
     if (!playlistish && !isMp4 && !_looksMp4(url)) {

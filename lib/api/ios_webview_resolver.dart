@@ -22,7 +22,7 @@ import 'xfdm_web_playback.dart';
 /// also prevents PlayResolver from loading further candidates after a switch.
 class IosWebViewResolver implements WebViewResolver {
   static const _channel = MethodChannel('me.koyome.kchan/ios_resolver');
-  static const _sefunProbeWindow = Duration(seconds: 4);
+  static const _mediaProbeWindow = Duration(seconds: 4);
   static int _nextRequest = 0;
   int? _request;
   HttpClient? _mediaProbe;
@@ -42,24 +42,30 @@ class IosWebViewResolver implements WebViewResolver {
       final limited = XfdmPlaybackRateLimit.activeFor(url);
       if (limited != null) throw limited;
     }
-    final sefun = isSefunEpisode(url);
+    final direct = isIosDirectPlaybackPage(url);
     final watch = Stopwatch()..start();
     Future<ResolvedStream> attempt(Duration budget) async {
-      final loadBudget = sefun && budget > _sefunProbeWindow * 2
-          ? budget - _sefunProbeWindow
+      final loadBudget = direct && budget > const Duration(seconds: 8)
+          ? budget - const Duration(seconds: 2)
           : budget;
-      final stream = await _resolveOnce(url, referer, legacy, loadBudget);
-      if (!sefun) return stream;
-      return _checkSefunMedia(stream, timeout - watch.elapsed);
+      final (stream, verified) = await _resolveOnce(
+        url,
+        referer,
+        legacy,
+        loadBudget,
+      );
+      if (!direct || verified) return stream;
+      final left = timeout - watch.elapsed;
+      return _checkDirectMedia(stream, left);
     }
 
     try {
       try {
         return await attempt(timeout);
       } on PlatformException catch (error) {
-        if (sefun) {
+        if (direct) {
           kLog(
-            '[7sefun] 首次解析未命中 ${error.code} '
+            '[iOS 直链] ${Uri.tryParse(url)?.host} ${error.code} '
             '(${watch.elapsedMilliseconds}ms)',
           );
         }
@@ -70,10 +76,11 @@ class IosWebViewResolver implements WebViewResolver {
               'terminated',
               'expired',
             }.contains(error.code) ||
-            (sefun &&
+            (direct &&
+                !isXfdmPlayPage(url) &&
                 const {
                   'sefun_player_error',
-                  'sefun_media_error',
+                  'direct_media_error',
                 }.contains(error.code));
         if (_closed || remaining < const Duration(seconds: 2) || !retryable) {
           rethrow;
@@ -81,7 +88,7 @@ class IosWebViewResolver implements WebViewResolver {
         return await attempt(remaining);
       }
     } on TimeoutException {
-      throw const ResolveException('WKWebView 解析超时');
+      throw const ResolveException('播放页暂未返回视频流');
     } on PlatformException catch (error) {
       final details = error.details;
       if (error.code == 'source_throttled' && details is Map) {
@@ -101,25 +108,25 @@ class IosWebViewResolver implements WebViewResolver {
     }
   }
 
-  Future<ResolvedStream> _checkSefunMedia(
+  Future<ResolvedStream> _checkDirectMedia(
     ResolvedStream stream,
     Duration remaining,
   ) async {
     if (_closed || remaining <= Duration.zero) {
-      throw const ResolveException('七色番解析已结束');
+      throw const ResolveException('播放页解析已结束');
     }
-    final budget = remaining < _sefunProbeWindow
+    final budget = remaining < _mediaProbeWindow
         ? remaining
-        : _sefunProbeWindow;
+        : _mediaProbeWindow;
     final client = HttpClient()..connectionTimeout = budget;
     _mediaProbe = client;
     try {
-      return await _probeSefunMedia(client, stream).timeout(budget);
+      return await _probeDirectMedia(client, stream).timeout(budget);
     } on Exception catch (error) {
       if (error is PlatformException) rethrow;
       throw PlatformException(
-        code: 'sefun_media_error',
-        message: '七色番媒体服务器暂时无法连接',
+        code: 'direct_media_error',
+        message: '媒体服务器暂时无法连接',
       );
     } finally {
       if (identical(_mediaProbe, client)) _mediaProbe = null;
@@ -127,28 +134,36 @@ class IosWebViewResolver implements WebViewResolver {
     }
   }
 
-  static Future<ResolvedStream> _probeSefunMedia(
+  static Future<ResolvedStream> _probeDirectMedia(
     HttpClient client,
     ResolvedStream stream,
   ) async {
     final original = Uri.parse(stream.url);
     if (looksLikeAdUrl(stream.url)) {
       throw PlatformException(
-        code: 'sefun_media_error',
-        message: '七色番暂未返回正片地址',
+        code: 'direct_media_error',
+        message: '播放页暂未返回正片地址',
       );
     }
-    final request = await client.getUrl(original);
-    stream.headers.forEach((name, value) => request.headers.set(name, value));
-    request.headers.set(HttpHeaders.rangeHeader, 'bytes=0-63');
-    final response = await request.close();
+    Future<HttpClientResponse> fetch({required bool withRange}) async {
+      final request = await client.getUrl(original);
+      stream.headers.forEach(request.headers.set);
+      if (withRange) request.headers.set(HttpHeaders.rangeHeader, 'bytes=0-63');
+      return request.close();
+    }
+
+    var response = await fetch(withRange: true);
+    if (response.statusCode == HttpStatus.requestedRangeNotSatisfiable) {
+      await response.listen(null).cancel();
+      response = await fetch(withRange: false);
+    }
     final status = response.statusCode;
     if (status != HttpStatus.ok && status != HttpStatus.partialContent) {
       throw PlatformException(
         code: status == HttpStatus.tooManyRequests
             ? 'source_http_error'
-            : 'sefun_media_error',
-        message: '七色番媒体服务器返回 HTTP $status',
+            : 'direct_media_error',
+        message: '媒体服务器返回 HTTP $status',
       );
     }
 
@@ -158,8 +173,8 @@ class IosWebViewResolver implements WebViewResolver {
     );
     if (looksLikeAdUrl(selected.toString())) {
       throw PlatformException(
-        code: 'sefun_media_error',
-        message: '七色番暂未返回正片地址',
+        code: 'direct_media_error',
+        message: '播放页暂未返回正片地址',
       );
     }
     final mime = response.headers.contentType?.mimeType.toLowerCase() ?? '';
@@ -177,12 +192,13 @@ class IosWebViewResolver implements WebViewResolver {
     }
     if (!hls && !mp4) {
       throw PlatformException(
-        code: 'sefun_media_error',
-        message: '七色番未返回可播放的媒体',
+        code: 'direct_media_error',
+        message: '媒体服务器未返回可播放的视频',
       );
     }
     return ResolvedStream(
-      url: selected.toString(),
+      url: stream.url,
+      urlIsCanonical: true,
       type: hls ? 'application/x-mpegURL' : 'video/mp4',
       headers: stream.headers,
       via: stream.via,
@@ -190,7 +206,7 @@ class IosWebViewResolver implements WebViewResolver {
     );
   }
 
-  Future<ResolvedStream> _resolveOnce(
+  Future<(ResolvedStream, bool)> _resolveOnce(
     String url,
     String referer,
     bool legacy,
@@ -212,6 +228,7 @@ class IosWebViewResolver implements WebViewResolver {
               if (sefun) sefunMediaScript,
               xfdmWebPlaybackScript,
               _mediaResponses,
+              _mediaElements,
               _muteBeforePlay,
               'if (!window.__kchanXfdm) {\n'
                   '${legacy ? legacyIframeScript : kazumiSniffScript}\n}',
@@ -220,7 +237,10 @@ class IosWebViewResolver implements WebViewResolver {
             ].join('\n'),
             // The generic scan clicks episode links on 7sefun, replacing the
             // requested episode before its embedded player can finish loading.
-            'scanScript': sefun ? '' : _scanScript,
+            'scanScript':
+                sefun || isMoonciPlaybackPage(url) || isXfdmPlayPage(url)
+                ? ''
+                : _scanScript,
           })
           .timeout(timeout + const Duration(seconds: 2));
       final media = result?['url'];
@@ -243,8 +263,9 @@ class IosWebViewResolver implements WebViewResolver {
         throw PlatformException(code: 'expired', message: '播放地址已过期');
       }
 
-      return ResolvedStream(
-        url: uri.toString(),
+      final stream = ResolvedStream(
+        url: media as String,
+        urlIsCanonical: true,
         type: hls ? 'application/x-mpegURL' : 'video/mp4',
         headers: {
           if (page is String && page.isNotEmpty) 'Referer': page,
@@ -253,6 +274,7 @@ class IosWebViewResolver implements WebViewResolver {
         via: 'WKWebView',
         expiresAtMs: expiry,
       );
+      return (stream, result?['verified'] == true);
     } finally {
       if (_request == request) _request = null;
       await _cancelRequest(request);
@@ -285,7 +307,7 @@ class IosWebViewResolver implements WebViewResolver {
     const type = contentType.split(';', 1)[0].trim().toLowerCase();
     if (type.endsWith('/mpegurl') || type.endsWith('/x-mpegurl') ||
         type === 'application/vnd.apple.mpegurl' || type === 'video/mp4') {
-      KChanMedia.postMessage({url: url, type: type});
+      KChanMedia.postMessage({url: url, type: type, verified: true});
     }
   }
   const fetch = window.fetch;
@@ -294,23 +316,70 @@ class IosWebViewResolver implements WebViewResolver {
       const response = fetch.apply(this, args);
       response.then((result) => {
         try {
-          if (result.ok) report(result.url, result.headers.get('Content-Type'));
+          const original = typeof args[0] === 'string' ? args[0] : args[0]?.url;
+          const url = original ? new URL(original, location.href).href : result.url;
+          if (result.ok) report(url, result.headers.get('Content-Type'));
         } catch (_) {}
       }, () => {});
       return response;
     };
   }
+  const requests = new WeakMap();
+  const open = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function (...args) {
+    requests.set(this, String(args[1]));
+    return open.apply(this, args);
+  };
   const send = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.send = function (...args) {
     this.addEventListener('load', () => {
       try {
         if (this.status >= 200 && this.status < 300) {
-          report(this.responseURL, this.getResponseHeader('Content-Type'));
+          const original = requests.get(this);
+          const url = original ? new URL(original, location.href).href : this.responseURL;
+          report(url, this.getResponseHeader('Content-Type'));
         }
       } catch (_) {}
     }, {once: true});
     return send.apply(this, args);
   };
+})();
+''';
+
+  static const _mediaElements = r'''
+(() => {
+  if (window.__kchanSefun) return;
+  const sent = new WeakMap();
+  const report = (video) => {
+    if (!(video instanceof HTMLVideoElement)) return;
+    const raw = video.currentSrc || video.getAttribute('src') ||
+        video.querySelector('source[src]')?.src;
+    if (!raw) return;
+    let url;
+    try { url = new URL(raw, location.href); } catch (_) { return; }
+    if (!/^https?:$/.test(url.protocol) || url.username || url.password) return;
+    const contentType = video.getAttribute('type') ||
+        video.querySelector('source[src]')?.type || '';
+    const hls = /mpegurl/i.test(contentType) || /\.m3u8$/i.test(url.pathname);
+    const verified = video.readyState >= HTMLMediaElement.HAVE_METADATA;
+    if (!verified && !hls && !/\.(mp4|m4v)$/i.test(url.pathname)) return;
+    const key = url.href + ':' + verified;
+    if (sent.get(video) === key) return;
+    sent.set(video, key);
+    KChanMedia.postMessage({
+      url: url.href, type: hls ? 'application/x-mpegURL' : 'video/mp4',
+      verified: verified, videoElement: true
+    });
+  };
+  for (const event of ['loadstart', 'loadedmetadata', 'loadeddata', 'playing']) {
+    document.addEventListener(event, (event) => report(event.target), true);
+  }
+  const scan = () => document.querySelectorAll('video').forEach(report);
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', scan, {once: true});
+  } else {
+    scan();
+  }
 })();
 ''';
 
