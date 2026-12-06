@@ -14,7 +14,6 @@ import 'danmaku_source.dart';
 import 'kazumi_rules.dart';
 import 'offline_media.dart';
 import 'play_resolver.dart';
-import 'sefun_playback.dart';
 import 'xfdm_web_playback.dart';
 
 class OfflineRequest {
@@ -431,12 +430,10 @@ class OfflineDownloads extends ChangeNotifier {
           );
           notifyListeners();
           pack = await media.save(
-            Uri.parse(
-              isSefunEpisode(next.request.page) ? stream.url : stream.mediaUrl,
-            ),
+            Uri.parse(stream.urlForRule(next.request.rule)),
             stream.headers,
             draft,
-            hls: stream.type.toLowerCase().contains('mpegurl'),
+            hls: stream.isHls,
           );
           break;
         } on OfflineMediaException catch (error) {

@@ -82,6 +82,47 @@ finish.ts
     );
   });
 
+  test('saves fMP4 with the original decoder setup across a removed insert', () async {
+    final hits = <String>[];
+    serve = (r) async {
+      hits.add(r.uri.path);
+      if (r.uri.path == '/index.m3u8') {
+        await _send(r, utf8.encode('''
+#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXT-X-MAP:URI="original-init.mp4"
+#EXTINF:6,
+begin1.m4s
+#EXTINF:6,
+begin2.m4s
+#EXT-X-MAP:URI="insert-init.mp4"
+#EXTINF:6,
+insert.m4s
+#EXT-X-MAP:URI="original-init.mp4"
+#EXTINF:6,
+finish1.m4s
+#EXTINF:6,
+finish2.m4s
+#EXT-X-ENDLIST
+'''));
+      } else {
+        await _send(r, utf8.encode(r.uri.path));
+      }
+    };
+    final pack = await OfflineMedia((_) {}).save(
+      base.resolve('index.m3u8'), const {}, storage, hls: true,
+    );
+    expect(pack.removedAds, 1);
+    expect(hits, unorderedEquals([
+      '/index.m3u8', '/original-init.mp4', '/begin1.m4s', '/begin2.m4s',
+      '/finish1.m4s', '/finish2.m4s',
+    ]));
+    final manifest = await File('${storage.path}/index.m3u8').readAsString();
+    expect('#EXT-X-MAP:'.allMatches(manifest), hasLength(2));
+    expect(manifest, isNot(contains('insert')));
+    expect('#EXTINF:'.allMatches(manifest), hasLength(4));
+  });
+
   test('cuts a dated ad whose start and end align with segments', () async {
     final seen = <String>[];
     serve = (r) async {

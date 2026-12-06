@@ -1455,6 +1455,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
           _sources.values,
           (group) => group.source.name,
           ready: _usable,
+          episodeCount: (group) => group.bangumi.playableEpisodeCount,
           mp4: (group) => isMp4PlaybackSource(group.source.name, [
             for (final episode in group.bangumi.episodes) episode.pageUrl,
             for (final road in group.bangumi.roads)

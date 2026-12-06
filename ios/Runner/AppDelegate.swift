@@ -256,63 +256,30 @@ private final class GlassTabFactory: NSObject, FlutterPlatformViewFactory {
 }
 
 @available(iOS 26.0, *)
-private final class GlassTabs: NSObject, FlutterPlatformView {
-  private let background = UIVisualEffectView()
+private final class GlassTabs: NSObject, FlutterPlatformView, UITabBarDelegate {
   private let channel: FlutterMethodChannel
-  private let buttons: [UIButton]
-  private let container: UIView
+  private let container: TabBarContainer
+  private let items: [UITabBarItem]
 
   init(frame: CGRect, id: Int64, messenger: FlutterBinaryMessenger, args: Any?) {
-    container = UIView(frame: frame)
+    container = TabBarContainer(frame: frame)
     channel = FlutterMethodChannel(name: "me.koyome.kchan/ios_tabs/\(id)",
                                    binaryMessenger: messenger)
-    let entries = [("推荐", "star-angle"), ("放送", "calendar"), ("搜索", "magnifer"),
-                   ("我的", "user-circle")]
-    buttons = entries.enumerated().map { index, item in
-      let button = UIButton(type: .system)
-      var config = UIButton.Configuration.plain()
-      config.image = UIImage(named: "Solar-\(item.1)")?.withRenderingMode(.alwaysTemplate)
-      config.title = item.0
-      config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
-        var output = attrs
-        output.font = UIFontMetrics(forTextStyle: .caption2)
-          .scaledFont(for: .systemFont(ofSize: 12, weight: .semibold), maximumPointSize: 14)
-        return output
-      }
-      config.imagePlacement = .top
-      config.imagePadding = 3
-      config.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0)
-      button.configuration = config
-      button.tag = index
-      button.accessibilityLabel = item.0
-      button.accessibilityIdentifier = "kchan-tab-\(item.1)"
-      return button
+    let entries = [
+      ("推荐", "star", "star.fill"),
+      ("放送", "calendar", "calendar"),
+      ("搜索", "magnifyingglass", "magnifyingglass"),
+      ("我的", "person.crop.circle", "person.crop.circle.fill"),
+    ]
+    items = entries.enumerated().map { index, entry in
+      let item = UITabBarItem(title: entry.0, image: UIImage(systemName: entry.1),
+                             selectedImage: UIImage(systemName: entry.2))
+      item.tag = index
+      return item
     }
     super.init()
-    container.backgroundColor = .clear
-    background.translatesAutoresizingMaskIntoConstraints = false
-    background.layer.cornerRadius = 30
-    background.layer.cornerCurve = .continuous
-    background.clipsToBounds = true
-    let effect = UIGlassEffect(style: .regular)
-    effect.isInteractive = true
-    background.effect = effect
-    container.addSubview(background)
-    let row = UIStackView(arrangedSubviews: buttons)
-    row.distribution = .fillEqually
-    row.translatesAutoresizingMaskIntoConstraints = false
-    background.contentView.addSubview(row)
-    NSLayoutConstraint.activate([
-      background.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-      background.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-      background.topAnchor.constraint(equalTo: container.topAnchor),
-      background.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-      row.leadingAnchor.constraint(equalTo: background.contentView.leadingAnchor, constant: 5),
-      row.trailingAnchor.constraint(equalTo: background.contentView.trailingAnchor, constant: -5),
-      row.topAnchor.constraint(equalTo: background.contentView.topAnchor, constant: 5),
-      row.bottomAnchor.constraint(equalTo: background.contentView.bottomAnchor, constant: -5),
-    ])
-    buttons.forEach { $0.addTarget(self, action: #selector(selectTab(_:)), for: .touchUpInside) }
+    container.bar.setItems(items, animated: false)
+    container.bar.delegate = self
     update(args)
     channel.setMethodCallHandler { [weak self] call, result in
       guard call.method == "update" else { result(FlutterMethodNotImplemented); return }
@@ -325,22 +292,39 @@ private final class GlassTabs: NSObject, FlutterPlatformView {
 
   func view() -> UIView { container }
 
-  @objc private func selectTab(_ sender: UIButton) {
-    channel.invokeMethod("select", arguments: sender.tag)
+  func tabBar(_ tabBar: UITabBar, didSelect item: UITabBarItem) {
+    channel.invokeMethod("select", arguments: item.tag)
   }
 
   private func update(_ args: Any?) {
-    guard let args = args as? [String: Any], let selected = args["index"] as? Int else { return }
+    guard let args = args as? [String: Any],
+          let selected = args["index"] as? Int, items.indices.contains(selected) else { return }
     container.overrideUserInterfaceStyle = args["dark"] as? Bool == true ? .dark : .light
-    for button in buttons {
-      let active = button.tag == selected
-      var config = button.configuration
-      config?.baseForegroundColor = active ? .label : .secondaryLabel
-      config?.background.backgroundColor = active ? UIColor.label.withAlphaComponent(0.10) : .clear
-      config?.background.cornerRadius = 23
-      button.configuration = config
-      button.accessibilityTraits = active ? [.button, .selected] : [.button]
+    if container.bar.selectedItem !== items[selected] {
+      container.bar.selectedItem = items[selected]
     }
+  }
+}
+
+@available(iOS 26.0, *)
+private final class TabBarContainer: UIView {
+  let bar = UITabBar(frame: .zero)
+
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    backgroundColor = .clear
+    addSubview(bar)
+  }
+
+  required init?(coder: NSCoder) { return nil }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    let fitted = bar.sizeThatFits(CGSize(width: bounds.width, height: bounds.height))
+    let height = min(fitted.height, bounds.height - 6)
+    guard height > 0 else { return }
+    bar.frame = CGRect(x: 0, y: bounds.height - height - 3,
+                       width: bounds.width, height: height)
   }
 }
 
@@ -566,9 +550,14 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
     return URL(string: "https://\(host)/")
   }
 
-  private func sourceThrottled(_ retryAfter: Int?) {
-    let details = retryAfter.map { ["retryAfter": $0] }
-    finish(FlutterError(code: "source_throttled", message: "稀饭播放源站正在限流",
+  private func sourceThrottled(page: URL, retryAfter: Int?, playbackApi: Bool) {
+    var details: [String: Any] = [
+      "page": page.absoluteString,
+      "playbackApi": playbackApi,
+    ]
+    details["retryAfter"] = retryAfter
+    let label = playbackApi ? "稀饭播放接口" : "稀饭播放页"
+    finish(FlutterError(code: "source_throttled", message: "\(label)返回 HTTP 429",
                         details: details))
   }
 
@@ -596,14 +585,16 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
               let url = http.url, Self.isXfdmEpisode(url), http.statusCode >= 400 {
       decisionHandler(.cancel)
       if http.statusCode == 429 {
-        sourceThrottled(Self.retryAfter(http.value(forHTTPHeaderField: "Retry-After")))
+        sourceThrottled(page: url,
+                        retryAfter: Self.retryAfter(http.value(forHTTPHeaderField: "Retry-After")),
+                        playbackApi: false)
       } else {
         let code = http.statusCode >= 500 ? "navigation_failed" : "source_http_error"
         finish(FlutterError(code: code, message: "播放页返回 HTTP \(http.statusCode)",
                             details: nil))
       }
     } else if response.isForMainFrame, let http = response.response as? HTTPURLResponse,
-              http.statusCode >= 500,
+              http.statusCode >= 400,
               ["moonci.com", "www.moonci.com"].contains(http.url?.host?.lowercased() ?? "") {
       decisionHandler(.cancel)
       finish(FlutterError(code: "source_http_error", message: "MoonCI 返回 HTTP \(http.statusCode)",
@@ -654,9 +645,13 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
       if xfdm {
         guard message.frameInfo.securityOrigin.host.lowercased() == "next.xifanacg.com",
               let playerPage = networkURL(media["page"] as? String),
-              Self.isXfdmEpisode(playerPage) else { return }
+              Self.isXfdmEpisode(playerPage),
+              let frameURL, frameURL.host == playerPage.host,
+              frameURL.path == playerPage.path,
+              !startsOnXfdm || webView.url?.path == playerPage.path else { return }
         if media["xfdmStatus"] as? Int == 429 {
-          sourceThrottled(media["retryAfter"] as? Int)
+          sourceThrottled(page: playerPage, retryAfter: media["retryAfter"] as? Int,
+                          playbackApi: true)
           return
         }
         referer = playerPage

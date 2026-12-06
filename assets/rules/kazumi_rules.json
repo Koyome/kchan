@@ -1791,7 +1791,7 @@
     "api": "8",
     "type": "anime",
     "name": "TvTFun",
-    "version": "1.1",
+    "version": "1.2",
     "muliSources": true,
     "useWebview": true,
     "useNativePlayer": true,
@@ -1812,37 +1812,28 @@
     "searchApiConfig": {
       "request": {
         "method": "GET",
-        "url": "https://www.tvtfun.net/api/videos/search",
+        "url": "https://www.tvtfun.net/api/client/anime",
         "query": {
-          "q": "@keyword",
+          "keyword": "@keyword",
+          "page": 1,
           "pageSize": 5
         }
       },
-      "listPath": "$.data.videos[*]",
+      "listPath": "$.data.items[*]",
       "namePath": "$.name",
-      "sourcePath": "$.id"
+      "sourcePath": "$.slug"
     },
     "chapterApiConfig": {
       "request": {
         "method": "GET",
-        "url": "https://www.tvtfun.net/api/videos/@source"
+        "url": "https://www.tvtfun.net/api/client/anime/@source"
       },
       "format": "nested",
-      "roadsPath": "$.data.playSources[*]",
+      "roadsPath": "$.data.seasons[*]",
       "roadNamePath": "$.name",
       "episodesPath": "$.episodes[*]",
-      "episodeNamePath": "$.name",
-      "episodeUrlPath": "",
-      "variables": {
-        "slug": "$.data.slug"
-      },
-      "episodePage": {
-        "url": "https://www.tvtfun.net/video/@slug/play",
-        "query": {
-          "source": "@roadIndex",
-          "episode": "@episodeIndex"
-        }
-      }
+      "episodeNamePath": "$.number",
+      "episodeUrlPath": "$.watchPath"
     },
     "antiCrawlerConfig": {
       "enabled": false,

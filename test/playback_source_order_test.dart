@@ -49,6 +49,27 @@ void main() {
     ]);
   });
 
+  test('sorts by playable episode count within each probe result', () {
+    const sources = [
+      (name: '7sefun', ready: true, episodes: 12),
+      (name: 'moonci', ready: true, episodes: 13),
+      (name: 'xfdmnext', ready: true, episodes: 12),
+      (name: 'DM84', ready: false, episodes: 24),
+    ];
+    final ordered = orderPlaybackSources(
+      sources,
+      (item) => item.name,
+      ready: (item) => item.ready,
+      episodeCount: (item) => item.episodes,
+    );
+    expect(ordered.map((item) => item.name), [
+      'moonci',
+      '7sefun',
+      'xfdmnext',
+      'DM84',
+    ]);
+  });
+
   test('uses direct media paths and the format of resolved streams', () {
     expect(isMp4MediaUrl('https://media.example/video.MP4?name=hls'), isTrue);
     expect(

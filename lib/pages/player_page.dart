@@ -226,6 +226,17 @@ class PlayerLine {
     this.offlineLabel,
   });
 
+  static int episodeCount(
+    List<PlayerLine> lines, [
+    List<PlayerEpisodeOption> episodes = const [],
+  ]) => {
+    for (final episode in episodes)
+      if (episode.pageUrl.isNotEmpty) episode.sort,
+    for (final line in lines)
+      for (final episode in line.episodes)
+        if (episode.pageUrl.isNotEmpty) episode.sort,
+  }.length;
+
   static String downloadLabel(int index, String name) {
     final number = '线路 ${index + 1}';
     final trimmed = name.trim();
@@ -1118,7 +1129,7 @@ class _PlayerPageState extends State<PlayerPage> {
   /// 本次播放会话已尝试过的源（防重复；解析失败、播放失败都会累积，
   /// 供「自动跨源切换」按顺序找到下一个没试过的源）。
   final Set<String> _triedSources = {};
-  bool _sourceRateLimited = false;
+  XfdmPlaybackRateLimit? _sourceRateLimit;
   String? _sefunError;
   String? _adFilterError;
 
@@ -1147,7 +1158,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final generation = _switchGen;
     final pageUrl = overridePageUrl ?? _pageUrl;
     final rule = overrideRule ?? _rule;
-    _sourceRateLimited = false;
+    _sourceRateLimit = null;
     _sefunError = null;
     _adFilterError = null;
 
@@ -1210,7 +1221,7 @@ class _PlayerPageState extends State<PlayerPage> {
         (isDirectVideoSource(rule.name) || isXfdmPlayPage(pageUrl) ||
          isSefunEpisode(pageUrl));
     if (!ok && !_isMobile && mounted && !_autoRetried && !spaRule && !fastIosSource &&
-        !_sourceRateLimited) {
+        _sourceRateLimit == null) {
       _autoRetried = true;
       setState(() => _statusText = '解析失败，自动重试中…');
       await Future<void>.delayed(const Duration(milliseconds: 1500));
@@ -1323,12 +1334,12 @@ class _PlayerPageState extends State<PlayerPage> {
       );
     } on XfdmPlaybackRateLimit catch (error) {
       if (_isCurrent(gen)) {
-        _sourceRateLimited = true;
+        _sourceRateLimit = error;
         setState(() => _statusText = error.toString());
       }
       return false;
     } catch (e) {
-      if (sefun && e is ResolveException && _isCurrent(gen)) {
+      if (e is ResolveException && (sefun || e is SourcePageException) && _isCurrent(gen)) {
         _sefunError = e.message;
         setState(() => _statusText = e.message);
       }
@@ -1354,7 +1365,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
     if (!stream.isEmpty) {
       final info = PlayInfo(
-        url: sefun ? stream.url : stream.mediaUrl,
+        url: stream.urlForRule(rule),
         type: stream.type,
         headers: stream.headers,
         expiresAtMs: stream.expiresAtMs,
@@ -1520,7 +1531,7 @@ class _PlayerPageState extends State<PlayerPage> {
       unawaited(_stopResolverWebView());
       setState(() {
         _stage = _Stage.failed;
-        _error = _adFilterError ?? (_sourceRateLimited ? XfdmPlaybackRateLimit.active?.toString() : null) ?? _sefunError ??
+        _error = _adFilterError ?? _sourceRateLimit?.toString() ?? _sefunError ??
             (reason.isEmpty ? '当前线路未能加载本集。' : reason);
       });
       return;
@@ -1567,8 +1578,7 @@ class _PlayerPageState extends State<PlayerPage> {
     if (!_isCurrent(generation)) return;
     // 【v2.1.12】所有线路都试过仍失败：只显示失败视图，**不再**把用户丢进网页。
     // 「在浏览器打开」保留为失败视图里的一个按钮，由用户自己决定。
-    final sourceWait = _sourceRateLimited
-        ? XfdmPlaybackRateLimit.active?.toString() : null;
+    final sourceWait = _sourceRateLimit?.toString();
     final page = _pageUrl;
     final rule = _rule;
     final quickIosFailure = _isIos && page != null && rule != null &&
@@ -1814,7 +1824,8 @@ class _PlayerPageState extends State<PlayerPage> {
     // 这里统一补上 UA（规则自带 UA 优先），与预检保持一致。
     if (!_isIos) _currentInfo = info;
     info = PlayInfo(
-      url: info.expiresAtMs == null && !sefun ? normalizeMediaUrl(info.url) : info.url,
+      url: info.expiresAtMs == null && (_rule == null || !keepsMediaUrl(_rule!))
+          ? normalizeMediaUrl(info.url) : info.url,
       type: info.type,
       expiresAtMs: info.expiresAtMs,
       headers: {
@@ -3165,7 +3176,7 @@ class _PlayerPageState extends State<PlayerPage> {
         webviewTimeout: Duration(seconds: _webviewTimeoutSec(rule)),
       );
       if (stream.isEmpty || !_isCurrent(generation)) return;
-      final playUrl = stream.mediaUrl;
+      final playUrl = stream.urlForRule(rule);
 
       // 【v2.2.0】预载只做可播预检；广告已在代理层剔除，不再单独扫描。
       final ok = await _preflightPlayable(stream);
@@ -5424,6 +5435,8 @@ class _PlayerPageState extends State<PlayerPage> {
         ? orderPlaybackSources(
             _alternatives,
             (item) => item.sourceName,
+            ready: (item) => !_triedSources.contains(item.sourceName),
+            episodeCount: (item) => PlayerLine.episodeCount(item.availableLines),
             mp4: (item) => isMp4PlaybackSource(item.sourceName, [item.pageUrl]),
           )
         : _alternatives;
@@ -5819,6 +5832,9 @@ class _EpisodePanelState extends State<_EpisodePanel> {
             choices,
             (choice) => choice.$1,
             ready: (choice) => choice.$1 != widget.failedSource,
+            episodeCount: (choice) => choice.$2 == null
+                ? PlayerLine.episodeCount(widget.lines, widget.episodes)
+                : PlayerLine.episodeCount(choice.$2!.availableLines),
             mp4: (choice) => isMp4PlaybackSource(choice.$1, [
               if (choice.$2 case final alternative?) alternative.pageUrl,
               if (choice.$2 == null)

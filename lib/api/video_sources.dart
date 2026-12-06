@@ -232,6 +232,14 @@ class SourceBangumi {
     this.roads = const [],
   });
 
+  int get playableEpisodeCount => {
+    for (final episode in episodes)
+      if (episode.pageUrl.isNotEmpty) episode.sort,
+    for (final road in roads)
+      for (final episode in road.episodes)
+        if (episode.pageUrl.isNotEmpty) episode.sort,
+  }.length;
+
   /// 至少有一条线路含剧集
   bool get hasPlayableLine =>
       roads.any((r) => r.episodes.isNotEmpty) || episodes.isNotEmpty;

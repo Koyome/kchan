@@ -1,11 +1,17 @@
 typedef HlsAdRange = ({int startMs, int endMs});
 
 class HlsAdSignals {
-  const HlsAdSignals(this.lines, this.evidence, this.segmentCount);
+  const HlsAdSignals(
+    this.lines,
+    this.evidence,
+    this.segmentCount, {
+    this.unmappedAdBreak = false,
+  });
 
   final Set<int> lines;
   final Map<int, String> evidence;
   final int segmentCount;
+  final bool unmappedAdBreak;
 
   bool get removesAllMedia =>
       segmentCount > 0 && evidence.length == segmentCount;
@@ -27,6 +33,9 @@ typedef _Segment = ({
   bool discontinuity,
   bool cue,
   Uri? uri,
+  int? mapLine,
+  String? mapUri,
+  int? programDateLine,
 });
 
 final _adPath = RegExp(
@@ -47,6 +56,17 @@ final _cueElapsed = RegExp(
   r'(?:^|,)\s*(?:ElapsedTime|Elapsed)="?([\d.]+)"?(?:,|$)',
   caseSensitive: false,
 );
+
+final _attribute = RegExp(r'(?:^|,)\s*([A-Z0-9-]+)=("[^"]*"|[^,"]*)');
+final _adClass = RegExp(
+  r'(^|[._-])(ad|ads|advertisement|advertising|adbreak|preroll|midroll|postroll)([._-]|$)',
+  caseSensitive: false,
+);
+
+Map<String, String> _attributes(String value) => {
+  for (final entry in _attribute.allMatches(value))
+    entry[1]!: entry[2]!.replaceAll(RegExp(r'^"|"$'), '').trim(),
+};
 
 bool hasLinkedHlsTracks(List<String> lines) => lines.any((raw) {
   final line = raw.trim();
@@ -70,6 +90,7 @@ HlsAdSignals inspectHlsAdSignals(
   Iterable<HlsAdRange> ranges = const [],
   Set<int> knownLines = const {},
   Set<int> suspectedLines = const {},
+  Set<int> transportLines = const {},
 }) {
   final segments = <_Segment>[];
   final evidence = <int, String>{};
@@ -80,11 +101,47 @@ HlsAdSignals inspectHlsAdSignals(
   var discontinuity = false;
   var cueActive = false;
   double? cueEnd;
+  int? mapLine;
+  String? mapUri;
+  int? programOrigin;
+  int? programDateLine;
+  var conflictingClock = false;
+  final dated = <String, ({Map<String, String> attrs, List<int> tags})>{};
 
   for (final (index, raw) in lines.indexed) {
     final line = raw.trim();
     if (line == '#EXT-X-DISCONTINUITY') {
       discontinuity = true;
+    } else if (line.startsWith('#EXT-X-MAP:')) {
+      final attributes = _attributes(line.substring('#EXT-X-MAP:'.length));
+      final uri = attributes['URI'];
+      final reference = uri == null ? null : Uri.tryParse(uri);
+      final resolved = reference == null ? null : base.resolveUri(reference);
+      mapUri =
+          resolved == null || !const {'http', 'https'}.contains(resolved.scheme)
+          ? null
+          : '${resolved.origin}${resolved.path}|${attributes['BYTERANGE'] ?? ''}';
+      mapLine = index;
+    } else if (line.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
+      programDateLine = index;
+      final date = DateTime.tryParse(
+        line.substring('#EXT-X-PROGRAM-DATE-TIME:'.length),
+      );
+      if (date != null && date.isUtc) {
+        final clock = date.millisecondsSinceEpoch - time.round();
+        if (programOrigin != null && (clock - programOrigin).abs() > 250) {
+          conflictingClock = true;
+        }
+        programOrigin ??= clock;
+      }
+    } else if (line.startsWith('#EXT-X-DATERANGE:')) {
+      final attrs = _attributes(line.substring('#EXT-X-DATERANGE:'.length));
+      final id = attrs['ID'];
+      if (id != null && id.isNotEmpty) {
+        final entry = dated.putIfAbsent(id, () => (attrs: {}, tags: []));
+        entry.attrs.addAll(attrs);
+        entry.tags.add(index);
+      }
     } else if (line == '#EXT-X-CUE-OUT' || line.startsWith('#EXT-X-CUE-OUT:')) {
       cueActive = true;
       final value = line.contains(':')
@@ -139,25 +196,82 @@ HlsAdSignals inspectHlsAdSignals(
           discontinuity: discontinuity,
           cue: cueActive && (cueEnd == null || time.round() < cueEnd.round()),
           uri: rawUri == null ? null : base.resolveUri(rawUri),
+          mapLine: mapLine,
+          mapUri: mapUri,
+          programDateLine: programDateLine,
         ));
         time = end;
       }
       durationLine = -1;
       discontinuity = false;
+      programDateLine = null;
     }
   }
 
   void mark(_Segment segment, String reason) {
     evidence.putIfAbsent(segment.uriLine, () => reason);
-    dropped.addAll([segment.durationLine, segment.uriLine]);
+    dropped.addAll([
+      segment.durationLine,
+      segment.uriLine,
+      if (segment.programDateLine case final date?) date,
+    ]);
   }
 
+  var unmappedAdBreak = false;
+  final scheduled = <HlsAdRange>[];
+  for (final entry in dated.values) {
+    final attrs = entry.attrs;
+    final category = attrs['CLASS'] ?? '';
+    final interstitial = category == 'com.apple.hls.interstitial';
+    final advertised = _adClass.hasMatch(category);
+    if (interstitial ||
+        (advertised &&
+            (attrs.containsKey('X-ASSET-URI') ||
+                attrs.containsKey('X-ASSET-LIST')))) {
+      dropped.addAll(entry.tags);
+      continue;
+    }
+    if (!advertised || segments.isEmpty) continue;
+
+    final start = DateTime.tryParse(attrs['START-DATE'] ?? '');
+    final end = DateTime.tryParse(attrs['END-DATE'] ?? '');
+    final length = double.tryParse(
+      attrs['DURATION'] ?? attrs['PLANNED-DURATION'] ?? '',
+    );
+    if (start == null ||
+        !start.isUtc ||
+        conflictingClock ||
+        programOrigin == null ||
+        (end != null && !end.isUtc) ||
+        (end == null &&
+            (length == null ||
+                !length.isFinite ||
+                length <= 0 ||
+                length > 86400))) {
+      unmappedAdBreak = true;
+      continue;
+    }
+    final first = start.millisecondsSinceEpoch - programOrigin;
+    final last = end == null
+        ? first + (length! * 1000).round()
+        : end.millisecondsSinceEpoch - programOrigin;
+    if (last <= first) {
+      unmappedAdBreak = true;
+      continue;
+    }
+    dropped.addAll(entry.tags);
+    scheduled.add((startMs: first, endMs: last));
+  }
   for (final segment in segments) {
     final uri = segment.uri;
     if (knownLines.contains(segment.uriLine)) {
       mark(segment, '已识别的广告素材');
+    } else if (transportLines.contains(segment.uriLine)) {
+      mark(segment, '中插传输时间戳与正片不连续');
     } else if (suspectedLines.contains(segment.uriLine)) {
       mark(segment, '疑似广告素材');
+    } else if (overlapsHlsAd(scheduled, segment.startMs, segment.endMs)) {
+      mark(segment, '播放清单标记的广告时段');
     } else if (segment.cue ||
         overlapsHlsAd(ranges, segment.startMs, segment.endMs)) {
       mark(segment, '广告时段');
@@ -235,5 +349,40 @@ HlsAdSignals inspectHlsAdSignals(
     start = end;
   }
 
-  return HlsAdSignals(dropped, evidence, segments.length);
+  // A fragmented MP4 insertion can use the same URLs as the episode. Its
+  // initialization segment often changes only for the inserted run.
+  for (var start = 1; start < segments.length; start++) {
+    final current = segments[start].mapUri;
+    final before = segments[start - 1].mapUri;
+    if (before == null || current == null || before == current) continue;
+    var end = start + 1;
+    while (end < segments.length && segments[end].mapUri == current) {
+      end++;
+    }
+    if (end < segments.length &&
+        segments[end].mapUri == before &&
+        groupDuration(start, end) <= 90000 &&
+        segments[start].startMs >= 12000 &&
+        time - segments[end].startMs >= 12000) {
+      markGroup(start, end, '中插使用独立的初始化分片');
+    }
+    start = end - 1;
+  }
+  final retainedMaps = <int>{};
+  for (final segment in segments) {
+    final map = segment.mapLine;
+    if (map != null && !evidence.containsKey(segment.uriLine)) {
+      retainedMaps.add(map);
+    }
+  }
+  for (final segment in segments) {
+    final map = segment.mapLine;
+    if (map != null && !retainedMaps.contains(map)) dropped.add(map);
+  }
+  return HlsAdSignals(
+    dropped,
+    evidence,
+    segments.length,
+    unmappedAdBreak: unmappedAdBreak,
+  );
 }

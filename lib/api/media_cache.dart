@@ -50,6 +50,7 @@ import 'package:path_provider/path_provider.dart';
 
 import 'ad_detect.dart';
 import 'hls_ad_signals.dart';
+import 'hls_transport_ads.dart';
 import 'ad_probe.dart';
 import 'ad_trace_playlist.dart';
 import 'offline_media.dart' show OfflineMedia, OfflineMediaException;
@@ -82,6 +83,7 @@ class _Playlist {
   final Uri base;
   List<String> get lines => text.split(RegExp(r'\r?\n'));
   Future<AdVerification>? verified;
+  Future<Set<int>>? transportAds;
 }
 
 /// 播放列表里的一个分片（用于把「已缓存」换算成时间区间）
@@ -753,6 +755,9 @@ class MediaCache {
     final verification = filterEnabled
         ? (playlist.verified ??= verifiedAdLines(rawLines, playlist.base))
         : null;
+    final transport = filterEnabled
+        ? (playlist.transportAds ??= findHlsTransportAds(rawLines, playlist.base, t.headers))
+        : null;
     Set<int> probeAdSegs = const {};
     try {
       if (filterEnabled && canStripSegments) {
@@ -766,6 +771,7 @@ class MediaCache {
       t,
       rawLines,
       probeAdSegs: probeAdSegs,
+      transportLines: await transport ?? const {},
       verification: await verification ?? emptyAdVerification,
       canStripSegments: canStripSegments,
       absoluteUris: absoluteUris,
@@ -960,6 +966,7 @@ class MediaCache {
     _Target owner,
     List<String> rawLines, {
     Set<int>? probeAdSegs,
+    required Set<int> transportLines,
     required AdVerification verification,
     required bool canStripSegments,
     required bool absoluteUris,
@@ -1026,9 +1033,11 @@ class MediaCache {
             base,
             knownLines: verified,
             suspectedLines: suspect,
+            transportLines: transportLines,
           )
         : const HlsAdSignals({}, {}, 0);
-    if (signals.evidence.isNotEmpty && (!canStripSegments || signals.removesAllMedia)) {
+    if (signals.unmappedAdBreak ||
+        (signals.evidence.isNotEmpty && (!canStripSegments || signals.removesAllMedia))) {
       throw const HlsAdFilterException('检测到广告，但此清单无法安全剔除广告分片');
     }
     final toDrop = <int>{
@@ -1145,9 +1154,6 @@ class MediaCache {
         if (l.trim().isNotEmpty) {
           if (l.trimLeft().startsWith('#EXT-X-STREAM-INF:')) variantUri = true;
           l = _rewriteUriAttr(l, base, owner: owner);
-          if (l.startsWith('#EXT-X-ENDLIST')) {
-            _playlistFetchedAt[owner.id] = DateTime.now().add(const Duration(minutes: 5));
-          }
         }
         out.add(l);
         continue;
@@ -2054,8 +2060,10 @@ class MediaCache {
               base,
               knownLines: verified.removed,
               suspectedLines: verified.candidates,
+              transportLines: await findHlsTransportAds(lines, base, headers),
             )
           : const HlsAdSignals({}, {}, 0);
+      if (signals.unmappedAdBreak) return 0;
       final urls = <String>[];
       for (final (i, raw) in lines.indexed) {
         final line = raw.trim();

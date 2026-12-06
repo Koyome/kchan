@@ -17,9 +17,33 @@ import 'package:kchan/api/ios_webview_resolver.dart';
 import 'package:kchan/api/kazumi_rules.dart';
 import 'package:kchan/api/play_resolver.dart';
 import 'package:kchan/api/resolve_gate.dart';
-import 'package:kchan/api/xfdm_web_playback.dart';
 
 void main() {
+  test('hands a direct chapter API URL to playback and download intact', () async {
+    final client = MockClient((_) async => throw StateError('Unexpected HTTP request'));
+    addTearDown(client.close);
+    final resolver = PlayResolver(
+      webview: const UnsupportedWebViewResolver('fixture'),
+      httpClient: client,
+    );
+    const rule = KazumiRule(
+      name: 'giriGiriLove',
+      baseURL: 'https://ani.girigirilove.com/',
+      chapterMode: RuleMode.api,
+    );
+    for (final (path, hls) in [('movie.mp4', false), ('list.m3u8', true)]) {
+      final url = 'https://media.test/$path?token=a%252Fb';
+      for (final download in [false, true]) {
+        final stream = await resolver.resolveEpisode(
+          episodeUrl: url, rule: rule, download: download,
+        );
+        expect(stream.urlForRule(rule), url);
+        expect(stream.isHls, hls);
+        expect(stream.headers['Referer'], rule.baseURL);
+      }
+    }
+  });
+
   group('AppleCMS / MacPlayer 形态', () {
     // 这是最常见的番剧站播放页形态：地址被 percent-encode 后放在
     // player_aaaa 的 url 字段里，纯 HTTP 直接就能解出来（最快路径）。
@@ -190,7 +214,8 @@ void main() {
       ).resolveEpisode(episodeUrl: moonPage, rule: moon);
 
       expect(requests, [Uri.parse(moonPage)]);
-      expect(webview.calls.single.url, selected);
+      expect(Uri.parse(webview.calls.single.url).path, '/player/');
+      expect(Uri.parse(webview.calls.single.url).queryParameters['url'], selected);
       expect(webview.calls.single.referer, moonPage);
       expect(result.url, stream.url);
     });
@@ -376,54 +401,45 @@ void main() {
     expect(result.mediaUrl, media);
   });
 
-  testWidgets('零等待处理限流并避免 MoonCI 外页与稀饭重复请求', (tester) async {
+  testWidgets('MoonCI keeps its own player when its configuration references Xfdm',
+      (tester) async {
     const channel = MethodChannel('me.koyome.kchan/ios_resolver');
-    const moonPage = 'https://www.moonci.com/anime/3287/play/1-1.html';
-    const nextPage = 'https://next.xifanacg.com/anime/3432/play/203775';
+    const moonPage = 'https://www.moonci.com/anime/757/play/1-1.html';
+    const nextPage = 'https://next.xifanacg.com/anime/2726/play/39613?source=X_1';
     final messenger = tester.binding.defaultBinaryMessenger;
-    final opened = <String>[];
+    final opened = <Uri>[];
     messenger.setMockMethodCallHandler(channel, (call) async {
       if (call.method == 'cancel') return null;
-      opened.add((call.arguments as Map)['url'] as String);
-      throw PlatformException(
-        code: 'source_throttled',
-        details: {'retryAfter': 1},
-      );
+      opened.add(Uri.parse((call.arguments as Map)['url'] as String));
+      return {
+        'url': 'https://media.test/moonci.mp4',
+        'referer': 'https://www.moonci.com/player/',
+        'type': 'video/mp4',
+      };
     });
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
-    addTearDown(() {
-      final remaining = XfdmPlaybackRateLimit.active?.remaining;
-      if (remaining != null) return Future<void>.delayed(remaining);
-    });
-    final client = MockClient(
-      (_) async => http.Response('<iframe src="$nextPage"></iframe>', 200),
-    );
+    final client = MockClient((_) async => http.Response(
+      '<script>var player_aaaa={"from":"X_1","url":"$nextPage","url_next":"/anime/757/play/1-2.html"};</script>', 200,
+    ));
     addTearDown(client.close);
-    final webview = IosWebViewResolver();
     final resolver = PlayResolver(
-      webview: webview,
+      webview: IosWebViewResolver(),
       iosPlayback: true,
       httpClient: client,
     );
-    final watch = Stopwatch()..start();
 
-    await expectLater(
-      resolver.resolveEpisode(
-        episodeUrl: moonPage,
-        rule: const KazumiRule(
-          api: '9',
-          name: 'moonci',
-          baseURL: 'https://www.moonci.com/',
-        ),
+    final stream = await resolver.resolveEpisode(
+      episodeUrl: moonPage,
+      rule: const KazumiRule(
+        api: '9',
+        name: 'moonci',
+        baseURL: 'https://www.moonci.com/',
       ),
-      throwsA(isA<XfdmPlaybackRateLimit>()),
     );
-    await expectLater(
-      webview.resolve(nextPage),
-      throwsA(isA<XfdmPlaybackRateLimit>()),
-    );
-    expect(opened, [nextPage]);
-    expect(watch.elapsed, lessThan(const Duration(seconds: 1)));
+    expect(stream.url, 'https://media.test/moonci.mp4');
+    expect(opened.single.host, 'www.moonci.com');
+    expect(opened.single.path, '/player/');
+    expect(opened.single.queryParameters['url'], nextPage);
   });
 }
 

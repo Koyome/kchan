@@ -7,31 +7,64 @@ bool isXfdmPlayPage(String url) {
       RegExp(r'^/anime/\d+/play/\d+/?$').hasMatch(page.path);
 }
 
+/// A 429 from the observed player or its playback endpoint.
 class XfdmPlaybackRateLimit implements Exception {
-  const XfdmPlaybackRateLimit(this.remaining);
+  const XfdmPlaybackRateLimit(this.retryAt, {required this.playbackApi});
 
-  static DateTime? _retryAt;
-  final Duration remaining;
+  static final _episodeLimits = <String, XfdmPlaybackRateLimit>{};
+  static XfdmPlaybackRateLimit? _serverLimit;
+  final DateTime retryAt;
+  final bool playbackApi;
 
-  static XfdmPlaybackRateLimit? get active {
-    final remaining = _retryAt?.difference(DateTime.now());
-    return remaining != null && remaining > Duration.zero
-        ? XfdmPlaybackRateLimit(remaining)
-        : null;
+  Duration get remaining => retryAt.difference(DateTime.now());
+
+  static String _episodeKey(String page) =>
+      Uri.parse(page).path.replaceFirst(RegExp(r'/$'), '');
+
+  static XfdmPlaybackRateLimit? activeFor(String page) {
+    if (!isXfdmPlayPage(page)) return null;
+    final now = DateTime.now();
+    _episodeLimits.removeWhere((_, limit) => !limit.retryAt.isAfter(now));
+    final episode = _episodeLimits[_episodeKey(page)];
+    final shared = _serverLimit;
+    if (shared == null || !shared.retryAt.isAfter(now)) return episode;
+    return episode != null && episode.retryAt.isAfter(shared.retryAt)
+        ? episode
+        : shared;
   }
 
-  static XfdmPlaybackRateLimit fromResponse(int? seconds) {
-    final now = DateTime.now();
-    final until = now.add(
-      Duration(seconds: seconds != null && seconds > 0 ? seconds : 60),
+  static XfdmPlaybackRateLimit fromResponse(
+    String page,
+    int? seconds, {
+    bool playbackApi = true,
+  }) {
+    final delay = seconds != null && seconds > 0 ? seconds : null;
+    final limit = XfdmPlaybackRateLimit(
+      DateTime.now().add(Duration(seconds: delay ?? 5)),
+      playbackApi: playbackApi,
     );
-    if (_retryAt == null || until.isAfter(_retryAt!)) _retryAt = until;
-    return XfdmPlaybackRateLimit(_retryAt!.difference(now));
+    final key = _episodeKey(page);
+    final episode = _episodeLimits[key];
+    if (episode == null || limit.retryAt.isAfter(episode.retryAt)) {
+      _episodeLimits[key] = limit;
+    }
+    if (playbackApi && delay != null) {
+      final shared = _serverLimit;
+      if (shared == null || limit.retryAt.isAfter(shared.retryAt)) {
+        _serverLimit = limit;
+      }
+    }
+    return activeFor(page) ?? limit;
   }
 
   @override
-  String toString() =>
-      '稀饭播放源站正在限流，请在 ${(remaining.inMilliseconds / 1000).ceil()} 秒后重试';
+  String toString() {
+    final endpoint = playbackApi ? '稀饭播放接口' : '稀饭播放页';
+    final seconds = (remaining.inMilliseconds / 1000).ceil();
+    return seconds > 0
+        ? '${endpoint}返回 HTTP 429，请在 $seconds 秒后重试'
+        : '${endpoint}返回 HTTP 429，请重试';
+  }
 }
 
 /// Observes the normal playback response in the same browser document.

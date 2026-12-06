@@ -8,6 +8,7 @@ import 'ad_detect.dart' show AdRange, verifiedAdLines,
     hlsInterstitialLines;
 import 'ad_removal.dart';
 import 'hls_ad_signals.dart';
+import 'hls_transport_ads.dart';
 
 typedef OfflineProgress = ({
   int bytes,
@@ -402,7 +403,11 @@ class OfflineMedia {
       ranges: _datedAdRanges(lines),
       knownLines: {...verified.removed, ...extra},
       suspectedLines: verified.candidates,
+      transportLines: await findHlsTransportAds(lines, base, _headers),
     );
+    if (signals.unmappedAdBreak) {
+      throw const OfflineMediaException('此线路的广告时段缺少可验证的起止时间');
+    }
     final dropped = <int>{
       ...verified.removed,
       ...extra,
@@ -439,7 +444,7 @@ class OfflineMedia {
             lines.any(
               (line) =>
                   line.startsWith('#EXT-X-KEY:') ||
-                  line.startsWith('#EXT-X-MAP:') ||
+                  (line.startsWith('#EXT-X-MAP:') && _attrs(line)['BYTERANGE'] != null) ||
                   line.startsWith('#EXT-X-BYTERANGE:'),
             ))) {
       throw const OfflineMediaException('此线路的广告与独立轨道或分片边界绑定，无法安全剔除');

@@ -35,6 +35,7 @@ List<T> orderPlaybackSources<T>(
   Iterable<T> sources,
   String Function(T) name, {
   bool Function(T)? ready,
+  int Function(T)? episodeCount,
   bool Function(T)? mp4,
 }) {
   final ranked =
@@ -44,6 +45,7 @@ List<T> orderPlaybackSources<T>(
             source: source,
             name: name(source),
             status: (ready?.call(source) ?? true) ? 0 : 1,
+            episodes: episodeCount?.call(source) ?? 0,
             rank: _menuRank(
               name(source),
               mp4?.call(source) ?? isMp4PlaybackSource(name(source)),
@@ -52,6 +54,8 @@ List<T> orderPlaybackSources<T>(
       ]..sort((a, b) {
         final status = a.status.compareTo(b.status);
         if (status != 0) return status;
+        final episodes = b.episodes.compareTo(a.episodes);
+        if (episodes != 0) return episodes;
         final rank = a.rank.compareTo(b.rank);
         return rank == 0 ? a.name.compareTo(b.name) : rank;
       });

@@ -23,6 +23,7 @@ import 'package:flutter/foundation.dart';
 
 import '../ad_detect.dart' show hlsInterstitialLines, verifiedAdLines;
 import '../hls_ad_signals.dart';
+import '../hls_transport_ads.dart';
 import '../../store/local_store.dart';
 import '../diag_log.dart' show kLog;
 
@@ -595,12 +596,14 @@ class CastMediaServer extends ChangeNotifier {
       base,
       knownLines: verification.removed,
       suspectedLines: verification.candidates,
+      transportLines: await findHlsTransportAds(lines, base, _headers),
     );
-    if (ads.evidence.isNotEmpty &&
-        (!_allowAdCuts || ads.removesAllMedia ||
-            !lines.contains('#EXT-X-ENDLIST') ||
-            lines.any((line) => line.startsWith('#EXT-X-BYTERANGE:') ||
-                (line.startsWith('#EXT-X-KEY:') && line != '#EXT-X-KEY:METHOD=NONE')))) {
+    if (ads.unmappedAdBreak ||
+        (ads.evidence.isNotEmpty &&
+         (!_allowAdCuts || ads.removesAllMedia ||
+          !lines.contains('#EXT-X-ENDLIST') ||
+          lines.any((line) => line.startsWith('#EXT-X-BYTERANGE:') ||
+              (line.startsWith('#EXT-X-KEY:') && line != '#EXT-X-KEY:METHOD=NONE'))))) {
       throw const HlsAdFilterException('检测到广告，但投屏清单无法剔除广告分片');
     }
     final removed = {...ads.lines, ...verification.removed, ...hlsInterstitialLines(lines)};

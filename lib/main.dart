@@ -605,11 +605,11 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
 
   static const _solarTabs = ['star-angle', 'calendar', 'magnifer', 'user-circle'];
 
-  void _selectMobileTab(int index) {
+  void _selectMobileTab(int index, {bool fromNative = false}) {
     if (index == _index) return;
     if (index == 2) _searchReturnIndex = _index;
     FocusManager.instance.primaryFocus?.unfocus();
-    unawaited(HapticFeedback.selectionClick());
+    if (!fromNative) unawaited(HapticFeedback.selectionClick());
     if (MediaQuery.disableAnimationsOf(context)) {
       _tabAnimation.value = 1;
     } else {
@@ -645,7 +645,7 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
       body: Stack(
         children: [
           Padding(
-            padding: EdgeInsets.only(bottom: showGlassTabs ? 72 + safeBottom : 0),
+            padding: EdgeInsets.only(bottom: showGlassTabs ? _IosGlassTabs.height + safeBottom : 0),
             child: IndexedStack(
               index: index,
               children: mobile
@@ -666,15 +666,15 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
           _mountedGate(),
           if (showGlassTabs)
             Positioned(
-              left: 16,
-              right: 16,
-              bottom: safeBottom + 6,
+              left: 6,
+              right: 6,
+              bottom: safeBottom,
               child: Center(
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 500),
                   child: _IosGlassTabs(
                     index: index,
-                    onSelect: _selectMobileTab,
+                    onSelect: (index) => _selectMobileTab(index, fromNative: true),
                   ),
                 ),
               ),
@@ -792,6 +792,7 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
 class _IosGlassTabs extends StatefulWidget {
   static const viewType = 'me.koyome.kchan/ios_tabs';
   static const channel = MethodChannel(viewType);
+  static const height = 76.0;
 
   const _IosGlassTabs({required this.index, required this.onSelect});
 
@@ -841,7 +842,7 @@ class _IosGlassTabsState extends State<_IosGlassTabs> {
   @override
   Widget build(BuildContext context) => SizedBox(
     width: double.infinity,
-    height: 60,
+    height: _IosGlassTabs.height,
     child: UiKitView(
       viewType: _IosGlassTabs.viewType,
       creationParams: _appearance,

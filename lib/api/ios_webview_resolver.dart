@@ -39,7 +39,7 @@ class IosWebViewResolver implements WebViewResolver {
     Duration timeout = const Duration(seconds: 25),
   }) async {
     if (isXfdmPlayPage(url)) {
-      final limited = XfdmPlaybackRateLimit.active;
+      final limited = XfdmPlaybackRateLimit.activeFor(url);
       if (limited != null) throw limited;
     }
     final sefun = isSefunEpisode(url);
@@ -83,11 +83,19 @@ class IosWebViewResolver implements WebViewResolver {
     } on TimeoutException {
       throw const ResolveException('WKWebView 解析超时');
     } on PlatformException catch (error) {
-      if (error.code == 'source_throttled') {
-        final details = error.details;
-        throw XfdmPlaybackRateLimit.fromResponse(
-          details is Map ? (details['retryAfter'] as num?)?.toInt() : null,
-        );
+      final details = error.details;
+      if (error.code == 'source_throttled' && details is Map) {
+        final page = details['page'];
+        if (page is String && isXfdmPlayPage(page)) {
+          throw XfdmPlaybackRateLimit.fromResponse(
+            page,
+            (details['retryAfter'] as num?)?.toInt(),
+            playbackApi: details['playbackApi'] == true,
+          );
+        }
+      }
+      if (error.code == 'source_http_error') {
+        throw SourcePageException(error.message ?? '播放页返回错误');
       }
       throw ResolveException(error.message ?? 'WKWebView 解析失败');
     }

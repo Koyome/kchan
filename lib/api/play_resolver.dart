@@ -113,6 +113,8 @@ class ResolvedStream {
 
   String get mediaUrl => expiresAtMs == null ? normalizeMediaUrl(url) : url;
 
+  String urlForRule(KazumiRule rule) => keepsMediaUrl(rule) ? url : mediaUrl;
+
   bool get isEmpty => url.isEmpty;
 }
 
@@ -230,6 +232,10 @@ class ResolveException implements Exception {
   String toString() => detail.isEmpty ? message : '$message（$detail）';
 }
 
+class SourcePageException extends ResolveException {
+  const SourcePageException(super.message);
+}
+
 const _uaDesktop =
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
     '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
@@ -327,6 +333,9 @@ String decodeVideoSource(String iframeUrl) {
 
 /// 判断某 URL 的 query 参数里是否藏有直链（decodeVideoSource 是否会有产出）
 bool hasNestedVideoSource(String url) => decodeVideoSource(url) != url;
+
+bool keepsMediaUrl(KazumiRule rule) =>
+    rule.usesApiChapter || rule.name.toLowerCase() == '7sefun';
 
 bool isDirectVideoSource(String name) =>
     const {'moonci', 'moonic', 'xfdmnext'}.contains(name.toLowerCase());
@@ -718,36 +727,38 @@ class DirectHttpResolver {
     }
   }
 
-  /// 从播放页配置或同站播放器框架里定位稀饭的当前集。
-  static String? _findXfdmPlayer(String html, String pageUrl) {
-    if (html.isEmpty) return null;
-    final page = Uri.parse(pageUrl);
-    final configUrl = extractPlayerConfig(html)?['url'];
-    final embeds = html_parser.parse(html).querySelectorAll('iframe[src]');
-    for (final raw in [
-      if (configUrl is String) configUrl,
-      if (configUrl is String) decodePlayerUrl(configUrl),
-      for (final embed in embeds) embed.attributes['src']!,
-    ]) {
-      final reference = Uri.tryParse(raw.trim());
-      if (reference == null) continue;
-      final url = page.resolveUri(reference);
-      if (isXfdmPlayPage(url.toString())) return url.toString();
-      if (url.host == page.host &&
-          (url.path == '/player/' || url.path == '/player')) {
-        try {
-          final embedded = url.queryParameters['url'];
-          if (embedded == null) continue;
-          final target = url.resolve(embedded).toString();
-          if (isXfdmPlayPage(target)) return target;
-        } on FormatException {
-          continue;
-        } on ArgumentError {
-          continue;
-        }
-      }
+  /// MoonCI's X_1 config identifies a video to its own player.
+  static String? moonciPlayerUrl(String html, String pageUrl) {
+    final page = Uri.tryParse(pageUrl);
+    if (page == null ||
+        !const {'moonci.com', 'www.moonci.com'}.contains(page.host)) return null;
+    final frames = RegExp(r"""<iframe\b[^>]*\bsrc\s*=\s*["']([^"']+)["']""",
+        caseSensitive: false);
+    for (final frame in frames.allMatches(html)) {
+      final src = Uri.tryParse(frame[1]!);
+      if (src == null) continue;
+      final player = page.resolveUri(src);
+      if (player.origin == page.origin &&
+          (player.path == '/player/' || player.path == '/player') &&
+          player.queryParameters.containsKey('url')) return player.toString();
     }
-    return null;
+    final config = extractPlayerConfig(html);
+    if (config?['from']?.toString().toUpperCase() != 'X_1') return null;
+    final media = decodePlayerUrl(config?['url']?.toString() ?? '');
+    final uri = Uri.tryParse(media);
+    if (uri == null || !isXfdmPlayPage(media)) return null;
+    final next = decodePlayerUrl(config?['url_next']?.toString() ?? '');
+    final nextUri = Uri.tryParse(next);
+    final nextPage = nextUri == null || next.isEmpty
+        ? null : page.resolveUri(nextUri);
+    return page.replace(
+      path: '/player/',
+      queryParameters: {
+        'url': media,
+        if (nextPage != null && nextPage.origin == page.origin)
+          'next': nextPage.toString(),
+      },
+    ).toString();
   }
 
   /// 从播放页里找出 iframe 播放器地址（下一步交给 WebView）
@@ -1089,12 +1100,11 @@ class PlayResolver {
     final shortBudget = iosPlayback ||
         (!kIsWeb && Platform.isAndroid);
     final watch = shortBudget ? (Stopwatch()..start()) : null;
+    SourcePageException? pageFailure;
     for (final (index, target) in candidates.indexed) {
       if (_cancelled || !webview.available) break;
-      if (iosPlayback && isXfdmPlayPage(target)) {
-        final limited = XfdmPlaybackRateLimit.active;
-        if (limited != null) throw limited;
-      }
+      final limited = XfdmPlaybackRateLimit.activeFor(target);
+      if (limited != null) throw limited;
       var budget = watch == null ? timeout : timeout - watch.elapsed;
       if (budget <= Duration.zero) break;
       if (shortBudget && index < candidates.length - 1) {
@@ -1105,7 +1115,7 @@ class PlayResolver {
       try {
         final s = await webview.resolve(
           target,
-          referer: iosPlayback && episodePage != null && target != episodePage
+          referer: episodePage != null && target != episodePage
               ? episodePage
               : referer,
           legacy: legacy,
@@ -1119,6 +1129,8 @@ class PlayResolver {
           }
           return s;
         }
+      } on SourcePageException catch (e) {
+        pageFailure = e;
       } catch (e) {
         if (e is XfdmPlaybackRateLimit ||
             (e is ResolveException && iosPlayback && isSefunEpisode(target))) {
@@ -1127,6 +1139,7 @@ class PlayResolver {
         kLog('[Resolver] WebView 尝试失败 ($target): $e');
       }
     }
+    if (pageFailure != null && !_cancelled) throw pageFailure;
     return null;
   }
 
@@ -1302,8 +1315,32 @@ class PlayResolver {
     final legacy = rule.useLegacyParser || rule.api == '1';
     final fastPage = iosPlayback || (isDirectVideoSource(rule.name) &&
         (download || (!kIsWeb && Platform.isAndroid)));
-    final fastIosSource = iosPlayback && isDirectVideoSource(rule.name);
     kLog('[Resolver] 解析 ${rule.name} 的 $episodeUrl (legacy=$legacy)');
+
+    // Some chapter APIs return the signed media URL directly.
+    final direct = Uri.tryParse(episodeUrl);
+    if (rule.usesApiChapter && direct != null &&
+        const {'http', 'https'}.contains(direct.scheme) &&
+        direct.host.isNotEmpty && direct.userInfo.isEmpty &&
+        !looksLikeAdUrl(episodeUrl)) {
+      final path = direct.path.toLowerCase();
+      final type = path.endsWith('.m3u8')
+          ? 'application/x-mpegURL'
+          : path.endsWith('.mp4') || path.endsWith('.m4v')
+              ? 'video/mp4'
+              : path.endsWith('.webm') ? 'video/webm' : null;
+      if (type != null) {
+        return ResolvedStream(
+          url: episodeUrl,
+          type: type,
+          headers: {
+            if (referer.isNotEmpty) 'Referer': referer,
+            'User-Agent': rule.userAgent.isNotEmpty ? rule.userAgent : _uaDesktop,
+          },
+          via: '分集接口直链',
+        );
+      }
+    }
 
     // ── ⓪ legacy 源先试纯 HTTP：iframe 地址 query 里常藏明文直链（AGE 实测）──
     if (legacy) {
@@ -1355,18 +1392,22 @@ class PlayResolver {
     // 谁先有用谁的结果：直链命中直接返回，否则用 iframe 进 WebView。
     ResolvedStream? httpHit;
     String? iframeFound;
+    final moonci = const {'moonci', 'moonic'}.contains(rule.name.toLowerCase());
     final loadPageOnce = fastPage && rule.useWebview && !legacy;
     final pageHtml = loadPageOnce
         ? _http._loadIosPlayerPage(episodeUrl, referer,
-            timeout: Duration(milliseconds: fastIosSource ? 3500 : 5000),
+            timeout: Duration(milliseconds: moonci ? 3200 : 5000),
             cookie: rule.cookie)
         : null;
-    if (fastIosSource && pageHtml != null) {
+    if (moonci && pageHtml != null) {
       final html = await pageHtml.catchError((_) => '');
       if (_cancelled) return const ResolvedStream(url: '');
-      iframeFound = DirectHttpResolver._findXfdmPlayer(html, episodeUrl);
+      iframeFound = DirectHttpResolver.moonciPlayerUrl(html, episodeUrl);
+      if (iframeFound == null && html.isNotEmpty) {
+        httpHit = await _http.tryResolve(episodeUrl, referer, pageHtml: pageHtml);
+      }
     }
-    if (iframeFound == null) {
+    if (iframeFound == null && !moonci) {
       await Future.wait([
         _http
             .tryResolve(episodeUrl, referer, cookie: rule.cookie, pageHtml: pageHtml)
@@ -1403,7 +1444,7 @@ class PlayResolver {
 
     // ── ② 播放器 iframe（并行结果已在 iframeFound 里） ──
     String? iframeUrl = jxHint?.manualPageUrl ?? iframeFound;
-    if (iframeUrl != null && iframeUrl.isNotEmpty &&
+    if (!moonci && iframeUrl != null && iframeUrl.isNotEmpty &&
         !(fastPage && isXfdmPlayPage(iframeUrl)) &&
         !(loadPageOnce && iframeUrl == episodeUrl) && !refreshDownload) {
       kLog('[Resolver] 播放器 iframe（并行命中）: $iframeUrl');

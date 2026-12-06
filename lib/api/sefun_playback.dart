@@ -16,28 +16,53 @@ const sefunMediaScript = r'''
   window.__kchanSefun = true;
   const sourceOf = (video) => video.currentSrc || video.getAttribute('src') ||
       video.querySelector('source[src]')?.src;
-  const report = (video) => {
-    if (!(video instanceof HTMLVideoElement)) return;
-    const source = sourceOf(video);
+  const ios = window.webkit?.messageHandlers?.KChanMedia;
+  const post = (media) => {
+    if (ios) ios.postMessage(media);
+    else window.KChanMedia?.postMessage(JSON.stringify(media));
+  };
+  const reportUrl = (source, type) => {
     if (!source) return;
     let url;
     try { url = new URL(source, location.href); } catch (_) { return; }
     if (!/^https?:$/.test(url.protocol) || url.username || url.password) return;
-    const type = Array.from(video.querySelectorAll('source')).find(
-      (source) => source.src === url.href)?.type || video.getAttribute('type') || '';
     const hls = /\.m3u8$/i.test(url.pathname) || /mpegurl/i.test(type);
-    const media = {sefun: true, url: url.href, page: location.origin + '/',
-      type: hls ? 'application/x-mpegURL' : 'video/mp4'};
-    const ios = window.webkit?.messageHandlers?.KChanMedia;
-    if (ios) ios.postMessage(media);
-    else window.KChanMedia?.postMessage(JSON.stringify(media));
+    post({sefun: true, url: url.href, page: location.origin + '/',
+      type: hls ? 'application/x-mpegURL' : 'video/mp4'});
+  };
+  const report = (video) => {
+    if (!(video instanceof HTMLVideoElement)) return;
+    const source = sourceOf(video);
+    const type = Array.from(video.querySelectorAll('source')).find(
+      (node) => node.src === source)?.type || video.getAttribute('type') || '';
+    reportUrl(source, type);
+  };
+
+  // Blob-based HLS players never put their playlist URL in video.currentSrc.
+  const isMedia = (type) => /mpegurl|^video\/mp4/i.test(type || '');
+  const fetch = window.fetch;
+  window.fetch = function (...args) {
+    const request = fetch.apply(this, args);
+    request.then((response) => {
+      const type = response.headers.get('content-type');
+      if (response.ok && isMedia(type)) reportUrl(response.url, type);
+    }).catch(() => {});
+    return request;
+  };
+  const send = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.send = function (...args) {
+    this.addEventListener('load', () => {
+      const type = this.getResponseHeader('Content-Type');
+      if (this.status >= 200 && this.status < 300 && isMedia(type)) {
+        reportUrl(this.responseURL, type);
+      }
+    }, {once: true});
+    return send.apply(this, args);
   };
   for (const name of ['loadstart', 'loadedmetadata', 'playing']) {
     document.addEventListener(name, (event) => report(event.target), true);
   }
   document.querySelectorAll('video').forEach(report);
-  const ios = window.webkit?.messageHandlers?.KChanMedia;
-  if (!ios) return;
 
   // The player can create its video after the initial DOMContentLoaded scan.
   const started = new WeakMap();
@@ -56,7 +81,7 @@ const sefunMediaScript = r'''
     if (message.includes('资源解析失败请稍后刷新重试') ||
         message.includes('糟糕~解析失败')) {
       clearInterval(timer);
-      ios.postMessage({sefun: true, unavailable: true});
+      post({sefun: true, unavailable: true, page: location.origin + '/'});
     }
   }, 400);
 })();
