@@ -120,7 +120,6 @@ jobs:
             -parallel-testing-enabled NO -only-testing:RunnerTests \
             CODE_SIGNING_ALLOWED=NO
           app="$RUNNER_TEMP/kchan-ios-ui/Build/Products/Debug-iphonesimulator/Runner.app"
-          xcrun simctl status_bar "$device" override --time "9:41" --batteryState unplugged --batteryLevel 100
           xcrun simctl install "$device" "$app"
           xcrun simctl launch "$device" me.koyome.kchan
           sleep 10
