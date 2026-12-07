@@ -26,7 +26,7 @@ void main() {
     await waiting.then((started) => result = started);
 
     expect(result, isTrue);
-    expect(updates.hasListeners, isFalse);
+    expect(updates.isObserved, isFalse);
   });
 
   testWidgets('a stuck command is capped without delaying later playback', (
@@ -46,7 +46,7 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
     await waiting;
     expect(result, isFalse);
-    expect(updates.hasListeners, isFalse);
+    expect(updates.isObserved, isFalse);
   });
 
   test('a frozen next episode never passes the startup check', () {
@@ -147,5 +147,7 @@ void main() {
 }
 
 class _PlaybackUpdates extends ChangeNotifier {
+  bool get isObserved => hasListeners;
+
   void emit() => notifyListeners();
 }
