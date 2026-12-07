@@ -71,7 +71,7 @@ void main() {
       await tester.pump();
       expect(tabs, findsOneWidget);
       expect(find.byType(NavigationBar), findsNothing);
-      expect(tester.getRect(tabs), const Rect.fromLTRB(0, 738, 393, 834));
+      expect(tester.getRect(tabs), const Rect.fromLTRB(0, 726, 393, 834));
       expect(tester.getRect(pages).bottom, tester.getRect(tabs).top);
       final firstBarId = barId;
       expect(firstBarId, isNotNull);
@@ -123,7 +123,7 @@ void main() {
         bottom: 21,
       );
       await tester.pump();
-      expect(tester.getRect(tabs), const Rect.fromLTRB(44, 289, 800, 385));
+      expect(tester.getRect(tabs), const Rect.fromLTRB(44, 277, 800, 385));
       expect(tester.getRect(pages).bottom, tester.getRect(tabs).top);
       expect(tester.takeException(), isNull);
 

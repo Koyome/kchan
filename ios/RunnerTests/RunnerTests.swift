@@ -6,17 +6,19 @@ import XCTest
 final class RunnerTests: XCTestCase {
   @MainActor func testGlassTabIconsAndFullLabelsFitNarrowAndWideScreens() throws {
     guard #available(iOS 26.0, *) else { return }
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 844, height: 852))
+    let controller = UIViewController()
+    window.rootViewController = controller
+    window.isHidden = false
+    defer { window.isHidden = true }
     for width in [CGFloat(302), 393, 810] {
       for largeText in [false, true] {
-        let host = GlassTabBarView(frame: CGRect(x: 0, y: 0, width: width, height: 96))
+        let host = GlassTabBarView(frame: CGRect(x: 0, y: 726, width: width, height: 108))
         host.overrideUserInterfaceStyle = largeText ? .dark : .light
         host.traitOverrides.preferredContentSizeCategory =
           largeText ? .accessibilityExtraExtraExtraLarge : .large
-        let window = UIWindow(frame: host.bounds)
-        window.rootViewController = UIViewController()
-        window.rootViewController!.view.addSubview(host)
-        window.isHidden = false
-        defer { window.isHidden = true }
+        controller.view.addSubview(host)
+        defer { host.removeFromSuperview() }
         host.select(index: 2)
         window.layoutIfNeeded()
         host.layoutIfNeeded()

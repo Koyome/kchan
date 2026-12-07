@@ -795,7 +795,7 @@ class _IosGlassTabs extends StatefulWidget {
   static const viewType = 'me.koyome.kchan/ios_tabs';
   static const channel = MethodChannel(viewType);
   static const effectPadding = 16.0;
-  static const height = 64.0 + effectPadding * 2;
+  static const height = 108.0;
 
   const _IosGlassTabs({
     required this.index,
