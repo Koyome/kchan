@@ -53,6 +53,7 @@ void initPlayerBackend() {
 /// 统一的播放器句柄。player_page 只认它，不关心底层是 libmpv 还是 mdk。
 abstract class VideoHandle implements Listenable {
   bool get initialized;
+  bool get hasVideoOutput;
   bool get hasError;
   String? get errorText;
   bool get isPlaying;
@@ -116,6 +117,7 @@ abstract class VideoHandle implements Listenable {
     bool preferNativeMp4 = false,
     bool diskCachedHls = false,
     bool requireMediaKit = false,
+    bool requireNative = false,
     String? firstVideoSegment,
   }) async {
     // 【诊断】`KCHAN_FORCE_FVP=1` 强制走 fvp 后端。
@@ -146,6 +148,8 @@ abstract class VideoHandle implements Listenable {
       kLog('[播放器] 使用 video_player(${Platform.isIOS ? 'AVPlayer' : 'fvp'}) 后端');
       return handle;
     }
+
+    if (requireNative) return openNative(const Duration(seconds: 8));
 
     Object? nativeFailure;
     if (Platform.isIOS && preferNativeMp4 && !preferAvPlayer &&
@@ -215,6 +219,7 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
   DateTime? _firstVideoAt;
 
   bool _initialized = false;
+  bool _firstVideoOutput = false;
   bool _hasError = false;
   String? _errorText;
   bool _playing = false;
@@ -228,6 +233,8 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
 
   @override
   bool get initialized => _initialized;
+  @override
+  bool get hasVideoOutput => _firstVideoOutput && width > 0 && height > 0;
   @override
   bool get hasError => _hasError;
   @override
@@ -439,6 +446,16 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
         androidAttachSurfaceAfterVideoParameters: _isAndroid ? false : null,
       ),
     );
+    if (_isAndroid || Platform.isIOS) {
+      unawaited(_vc.waitUntilFirstFrameRendered.then<void>((_) {
+        if (_disposed) return;
+        _firstVideoOutput = true;
+        notifyListeners();
+      }, onError: (Object error) {
+        if (!_disposed) kLog('[播放器] 视频输出未就绪：$error');
+      }));
+    }
+
     if (_isAndroid) {
       await _bindAndroidSurfaceWithoutSeeking(firstVideoSegment);
       // Set seek/cache options before the demuxer reads its first segment.
@@ -928,6 +945,8 @@ class FvpHandle extends ChangeNotifier implements VideoHandle {
 
   @override
   bool get initialized => _c.value.isInitialized;
+  @override
+  bool get hasVideoOutput => initialized && width > 0 && height > 0;
   @override
   bool get hasError => _c.value.hasError;
   @override

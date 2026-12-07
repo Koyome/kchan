@@ -27,6 +27,7 @@ import '../api/episode_union.dart' show matchEpisodes, matchEpisodeTitles;
 import '../api/kazumi_rules.dart';
 import '../api/media_cache.dart';
 import '../api/offline_downloads.dart';
+import '../api/playback_motion.dart';
 import '../api/playback_probe.dart';
 import '../api/player_backend.dart';
 import '../api/play_resolver.dart';
@@ -292,7 +293,10 @@ class _PlayerPageState extends State<PlayerPage> {
   void _markSeek({bool user = false}) {
     _lastSeekAt = DateTime.now();
     _footprintRevision++;
-    if (user) _userSeekRevision++;
+    if (user) {
+      _userSeekRevision++;
+      _lastKnownPosMs = 0;
+    }
   }
 
   /// 当前生效的规则（换线路后会变）
@@ -321,6 +325,7 @@ class _PlayerPageState extends State<PlayerPage> {
   int? _queuedSeekMs;
   late int _pendingDurationMs = widget.startDurationMs;
   VideoHandle? _resumeController;
+  bool _playbackRequested = false;
 
   /// 最近一次已知的播放位置：流突然报错时拿它做续播（出错瞬间 position 可能是 0）
   int _lastKnownPosMs = 0;
@@ -530,7 +535,7 @@ class _PlayerPageState extends State<PlayerPage> {
   late final IosSystemPlayback? _iosSystemPlayback = _isIos
       ? IosSystemPlayback(widget.subject, _onIosSystemCommand, poster: widget.poster)
       : null;
-  bool _notificationNextPending = false;
+  bool _episodeJumpPending = false;
   IosWebViewResolver? _iosResolver;
   bool _iosAirPlay = false;
 
@@ -887,12 +892,31 @@ class _PlayerPageState extends State<PlayerPage> {
   void _togglePlayPause() {
     final c = _controller;
     if (c == null) return;
-    if (c.isPlaying) {
-      c.pause();
-      _showHint('已暂停');
-    } else {
-      c.play();
-      _showHint('播放中');
+    final play = !c.isPlaying || c.isCompleted;
+    final advancing = play && _willAdvanceFromEnd(c);
+    unawaited(_setPlaying(c, play));
+    if (!advancing) _showHint(play ? '播放中' : '已暂停');
+  }
+
+  bool _willAdvanceFromEnd(VideoHandle c) =>
+      _isMobile && c.isCompleted && _autoNextTimer?.isActive == true;
+
+  Future<void> _setPlaying(VideoHandle c, bool play) async {
+    if (_stage != _Stage.playing || !identical(_controller, c)) return;
+    if (play && _willAdvanceFromEnd(c)) {
+      await _jumpEpisode(1);
+      return;
+    }
+    if (play && c.isCompleted) _completedHandled = false;
+    _playbackRequested = play;
+    try {
+      if (play) {
+        await c.play();
+      } else {
+        await c.pause();
+      }
+    } catch (error) {
+      kLog('[播放] 播放控制失败：$error');
     }
   }
 
@@ -970,19 +994,12 @@ class _PlayerPageState extends State<PlayerPage> {
     try {
       switch (command) {
         case 'play':
-          await controller.play();
+          await _setPlaying(controller, true);
         case 'pause':
-          await controller.pause();
+          await _setPlaying(controller, false);
         case 'previous':
         case 'next':
-          if (_notificationNextPending) return;
-          _notificationNextPending = true;
-          _autoNextTimer?.cancel();
-          try {
-            await _jumpEpisode(command == 'previous' ? -1 : 1);
-          } finally {
-            _notificationNextPending = false;
-          }
+          await _jumpEpisode(command == 'previous' ? -1 : 1);
       }
     } catch (error) {
       kLog('[播放通知] 操作失败：$error');
@@ -1139,20 +1156,29 @@ class _PlayerPageState extends State<PlayerPage> {
     bool freshAttempt = false,
     bool forceResolve = false,
   }) async {
-    if ((_episodeAware || _isIos) && forceResolve) {
+    if ((_episodeAware || _isMobile) && forceResolve) {
       if (_isMobile && _stage == _Stage.playing) {
-        final player = _controller;
-        final duration = player?.duration.inMilliseconds ?? 0;
+        _saveProgress();
+        final duration = _controller?.duration.inMilliseconds ?? 0;
         if (duration > 0) _pendingDurationMs = duration;
-        _queuedSeekMs = player?.position.inMilliseconds;
+        _pendingResumeMs = _switchPositionMs;
       }
-      _switchGen++;
+      final generation = ++_switchGen;
       _autoRetried = false;
       _preflightRetried = false;
       _sameSourceRetried = false;
-      _resolveCache.remove('${overrideRule?.name ?? _rule?.name}|${overridePageUrl ?? _pageUrl}');
-      final generation = _switchGen;
-      await Future.wait<void>([_stopResolverWebView(), if (_isAndroid) AndroidSniffer.close()]);
+      _invalidateResolvedMedia(overrideRule ?? _rule, overridePageUrl ?? _pageUrl);
+      if (_isMobile) {
+        setState(() {
+          _stage = _Stage.resolving;
+          _statusText = '正在重试当前线路…';
+        });
+      }
+      await Future.wait<void>([
+        _stopResolverWebView(),
+        if (_isAndroid) AndroidSniffer.close(),
+        if (_isMobile) _releaseMobilePlayer(),
+      ]);
       if (!_isCurrent(generation)) return;
     }
     final generation = _switchGen;
@@ -1676,7 +1702,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _rule = rule;
       _pageUrl = pageUrl;
       _epTitle = epTitle;
-      if (_episodeAware) {
+      if (tracksSwitch) {
         _epId = targetEpisodeId ?? (_epSort == epSort ? _epId : 0);
       }
       if (alternative != null) {
@@ -1719,11 +1745,17 @@ class _PlayerPageState extends State<PlayerPage> {
     _edgeResolver = null;
     final ios = _iosResolver;
     _iosResolver = null;
-    if (ios != null) await ios.close();
     _androidResolver?.close();
     _androidResolver = null;
     final c = _wvCtrl;
     _wvCtrl = null;
+    if (ios != null) {
+      try {
+        await ios.close();
+      } catch (error) {
+        kLog('[播放] 关闭解析器失败：$error');
+      }
+    }
     if (c == null) return;
     if (mounted && !_disposed && _stage != _Stage.playing) {
       setState(() {});
@@ -1747,8 +1779,9 @@ class _PlayerPageState extends State<PlayerPage> {
     // 上层会把它当成「这条线路失败」→ 触发换源，用户看到的就是「切线路后乱跳」。
     final gen = _switchGen;
     final sw = Stopwatch()..start();
+    final tracksSwitch = _episodeAware || _isMobile;
     while (_playbackStarting &&
-        (_episodeAware ? _startingGeneration == gen : sw.elapsedMilliseconds < 5000)) {
+        (tracksSwitch ? _startingGeneration == gen : sw.elapsedMilliseconds < 5000)) {
       await Future<void>.delayed(const Duration(milliseconds: 50));
       if (!_isCurrent(gen)) return false;
     }
@@ -1761,7 +1794,7 @@ class _PlayerPageState extends State<PlayerPage> {
       if (_isCurrent(gen)) _adFilterError = error.message;
       return false;
     } finally {
-      if (!_episodeAware || _startingGeneration == gen) _playbackStarting = false;
+      if (!tracksSwitch || _startingGeneration == gen) _playbackStarting = false;
     }
   }
 
@@ -2026,24 +2059,34 @@ class _PlayerPageState extends State<PlayerPage> {
       }
     }
 
-    // 【v2.1.17】起播过程中用户又切了线路/换了集 → 这次结果作废，
-    // 否则「先发起、后到」的播放器会把新的盖掉（集数/进度错乱的主因）。
-    if (gen != _switchGen || _disposed || !mounted) {
-      kLog('[播放] 切换已发生（gen $gen→$_switchGen），丢弃这次起播结果');
-      try {
-        await controller.dispose();
-      } catch (_) {}
+    if (!_isCurrent(gen) || gen != _switchGen) {
+      await _disposePlayer(controller);
       return false;
     }
-    // 【v2.1.12】页面已经退出：立刻释放刚建好的播放器，
-    // 否则「界面没了、声音还在播」。
-    if (_disposed || !mounted) {
-      kLog('[播放] 页面已销毁，放弃本次起播并释放播放器');
-      try {
-        await controller.dispose();
-      } catch (_) {}
-      return false;
+    final resumeMs = _queuedSeekMs ??
+        (_pendingResumeMs > 0 ? _pendingResumeMs : _initialPositionMs);
+    if (_isMobile) {
+      if (!await _startMobileController(controller, gen, resumeMs)) {
+        if (!_isCurrent(gen) || _iosAirPlay ||
+            Platform.environment['KCHAN_FORCE_FVP'] == '1') {
+          return false;
+        }
+        final useNative = controller is MediaKitHandle;
+        if (!useNative && !mediaKitReady) return false;
+        kLog('[播放] 起播未确认，使用另一播放器打开同一地址');
+        controller = await VideoHandle.network(
+          openedUrl,
+          headers: info.headers,
+          requireMediaKit: !useNative,
+          requireNative: useNative,
+          diskCachedHls: diskCachedHls,
+          firstVideoSegment: diskCachedHls ? firstVideoSegment : null,
+        );
+        if (!await _startMobileController(controller, gen, resumeMs)) return false;
+      }
     }
+    if (!_isCurrent(gen)) return false;
+    _playbackRequested = _isMobile;
     _controller = controller;
     if (adTraceId != null) {
       final playlistId = _cacheHandle?.playlistId;
@@ -2079,34 +2122,17 @@ class _PlayerPageState extends State<PlayerPage> {
     // 两者都只影响渲染，失败绝不影响播放（内部已 try/catch）。
     unawaited(_applyPlaybackEnhancements(controller));
 
-    // ═══════════════════════════════════════════════════════════════════
-    // 【v2.1.12 · 真机实测修「声音先出来、画面还在解析中」】
-    //
-    // 播放器一建好就已经开始出声了，但旧代码要再走 80 行
-    // （跳广告/看门狗/弹幕/注册监听）才把界面切到播放态。
-    // 中间任何一步抛异常 → 被外层 catch 吞掉 → `_stage` 永远停在 resolving，
-    // 视频控件不挂载 → 没有 surface → 有声音没画面。
-    //
-    // 现在：控制器就绪即切态（界面立刻挂上视频控件），附加步骤全部降级为
-    // 「失败也不影响播放」。
-    // ═══════════════════════════════════════════════════════════════════
-    if (_disposed || !mounted) {
-      kLog('[播放] 页面已销毁，停止播放');
+    // The mobile surface is already attached and its clock has advanced.
+    if (!_isMobile) {
       try {
-        await controller.pause();
-        await controller.dispose();
+        await _wvCtrl?.runJavaScript(
+            '(function(){try{var m=document.querySelectorAll(\'video,audio\');'
+            'for(var i=0;i<m.length;i++){try{m[i].muted=true;m[i].volume=0;'
+            'if(!m[i].paused)m[i].pause();}catch(e){}}}catch(e){}})();')
+            .timeout(const Duration(milliseconds: 800));
       } catch (_) {}
-      return false;
     }
-    // 【v2.1.12】切态之前先**同步**把解析 WebView 静音，
-    // 不给「站点声音 + 播放器声音」重叠留任何窗口。
-    try {
-      await _wvCtrl?.runJavaScript(
-          '(function(){try{var m=document.querySelectorAll(\'video,audio\');'
-          'for(var i=0;i<m.length;i++){try{m[i].muted=true;m[i].volume=0;'
-          'if(!m[i].paused)m[i].pause();}catch(e){}}}catch(e){}})();');
-    } catch (_) {}
-    if (!_isCurrent(gen)) return false;
+    if (!mounted || !_isCurrent(gen)) return false;
     if (_isMobile) _uiTimer?.cancel();
     setState(() {
       _stage = _Stage.playing;
@@ -2116,7 +2142,7 @@ class _PlayerPageState extends State<PlayerPage> {
         (_landscape || MediaQuery.orientationOf(context) == Orientation.landscape)) {
       _autoHideUi();
     }
-    kLog('[播放] 已切到播放态（视频控件开始挂载）'
+    kLog('[播放] 已切到播放态'
         '${_playStartSw != null ? "，解析→起播共 ${_playStartSw!.elapsedMilliseconds}ms" : ""}');
     // 播放器已经接手，彻底把 WebView 清空
     unawaited(_stopResolverWebView());
@@ -2177,19 +2203,18 @@ class _PlayerPageState extends State<PlayerPage> {
     // 【v1.9.1】原先这里还会叠加规则里写死的前贴广告时长（DM84 的 16s），
     // 无条件把起播位置推到 16 秒，导致每集正片开头被吞。现已移除，
     // 仅保留用户自己的续播位置。
-    final resumeMs = _queuedSeekMs ??
-        (_pendingResumeMs > 0 ? _pendingResumeMs : _initialPositionMs);
+    final deferredSeekMs = _isMobile ? _queuedSeekMs : resumeMs;
     _queuedSeekMs = null;
     _pendingResumeMs = 0;
     if (adTraceId != null) {
       PlaybackProbe.log('AD_START', 'run=$adTraceId resumeMs=$resumeMs');
     }
-    if (resumeMs > (_isMobile ? 0 : 1000)) {
+    if (deferredSeekMs != null && deferredSeekMs > (_isMobile ? 0 : 1000)) {
       // 【v2.1.16】起播阶段的 seek 可能被 mpv 丢掉（此时 demuxer 还没就绪，
       // 尤其经过本地缓存代理后首次打开更慢）。实测：日志打了「续播 → 152s」，
       // 实际却从 0 开始播。这里改成「seek 后校验 + 最多补两次」。
       if (_isMobile) _resumeController = controller;
-      unawaited(_resumeTo(controller, resumeMs).whenComplete(() {
+      unawaited(_resumeTo(controller, deferredSeekMs).whenComplete(() {
         if (identical(_resumeController, controller)) {
           _resumeController = null;
           if (_isCurrent(gen) && identical(_controller, controller)) _saveProgress();
@@ -2197,30 +2222,19 @@ class _PlayerPageState extends State<PlayerPage> {
       }));
     }
 
-    // 起播沿用上次选择的倍速（v1.8.0）
-    final saved = Store.settings.playbackSpeed;
-    if (saved != 1.0) {
-      try {
-        await controller.setSpeed(saved);
-      } catch (_) {}
+    if (!_isMobile) {
+      await _applyStartSettings(controller);
+      if (!_isCurrent(gen)) return false;
+      await controller.play();
     }
-    try {
-      controller.setVolume(1.0);
-    } catch (_) {}
-
-    if (!_isCurrent(gen)) return false;
-    if (_isIos) {
-      await _iosSystemPlayback!.prepare(gen);
-      if (!_isCurrent(gen) || !identical(_controller, controller)) return false;
-    }
-    await controller.play();
     if (!_isCurrent(gen)) return false;
     _showPlaybackNotification(controller, gen);
     _syncIosSystemPlayback(controller);
     if (_isMobile) {
       final duration = controller.duration.inMilliseconds;
       if (duration > 0) _pendingDurationMs = duration;
-      recordHistory(positionMs: resumeMs, durationMs: _pendingDurationMs);
+      _lastKnownPosMs = controller.position.inMilliseconds;
+      recordHistory(positionMs: _lastKnownPosMs, durationMs: _pendingDurationMs);
     } else if (_isWindows) {
       recordHistory();
     }
@@ -2243,7 +2257,124 @@ class _PlayerPageState extends State<PlayerPage> {
     return true;
   }
 
+  Future<void> _applyStartSettings(VideoHandle c) async {
+    try {
+      c.setVolume(1.0);
+    } catch (_) {}
+    final speed = Store.settings.playbackSpeed;
+    if (speed != 1.0) {
+      try {
+        await c.setSpeed(speed).timeout(const Duration(seconds: 2));
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _disposePlayer(VideoHandle c) async {
+    try {
+      await c.dispose().timeout(const Duration(seconds: 6));
+    } catch (error) {
+      kLog('[播放] 释放播放器失败：$error');
+    }
+  }
+
+  Future<bool> _startMobileController(
+      VideoHandle c, int generation, int resumeMs) async {
+    if (!_isCurrent(generation)) {
+      await _disposePlayer(c);
+      return false;
+    }
+    bool ownsPlayer() => _isCurrent(generation) && identical(_controller, c);
+    final resolver = _wvCtrl;
+    _completedHandled = false;
+    _errorReported = false;
+    _lastSeekAt = null;
+    setState(() {
+      _controller = c;
+      _stage = _Stage.resolving;
+      _statusText = '正在加载视频画面…';
+    });
+    var confirmed = false;
+    try {
+      try {
+        await resolver?.runJavaScript(
+          'document.querySelectorAll("video,audio").forEach(m=>{m.muted=true;m.pause()})',
+        ).timeout(const Duration(milliseconds: 800));
+      } catch (_) {}
+      if (!ownsPlayer()) return false;
+      unawaited(_stopResolverWebView());
+      if (_isIos) {
+        await _iosSystemPlayback!.prepare(generation).timeout(
+          const Duration(seconds: 2), onTimeout: () {},
+        );
+      }
+      if (!ownsPlayer()) return false;
+      unawaited(_applyStartSettings(c));
+      final queued = _queuedSeekMs;
+      if (!await _playAndConfirm(c, generation, queued ?? resumeMs)) return false;
+      if (!ownsPlayer()) return false;
+      if (_queuedSeekMs == queued) _queuedSeekMs = null;
+      confirmed = true;
+      return true;
+    } catch (error) {
+      if (ownsPlayer()) kLog('[播放] 等待画面起播失败：$error');
+      return false;
+    } finally {
+      if (identical(_resumeController, c)) _resumeController = null;
+      if (!confirmed && identical(_controller, c)) {
+        _controller = null;
+        if (_isCurrent(generation)) {
+          _iosSystemPlayback?.suspend();
+          setState(() {});
+          kLog('[播放] 播放器未输出持续画面或进度，结束当前起播尝试');
+        }
+        await _disposePlayer(c);
+      }
+    }
+  }
+
+  Future<bool> _playAndConfirm(VideoHandle c, int generation, int targetMs) {
+    final motion = PlaybackStartCheck();
+    var pendingResume = targetMs > 0;
+    var resuming = false;
+
+    return waitForPlaybackSignal(
+      c,
+      () {
+        if (!_isCurrent(generation) || !identical(_controller, c) ||
+            c.hasError || c.isCompleted) return false;
+        final canAdvance = c.hasVideoOutput && c.isPlaying && !c.isBuffering;
+        if (pendingResume) {
+          if (resuming) return null;
+          final reportedDuration = c.duration.inMilliseconds;
+          final durationMs =
+              reportedDuration > 0 ? reportedDuration : _pendingDurationMs;
+          if (durationMs <= 0) {
+            // Live streams can advance without reporting a duration.
+            return motion.observe(c.position, canAdvance: canAdvance) ? true : null;
+          }
+          if (targetMs < durationMs) {
+            // Seek as soon as the video track is known, even before it advances.
+            if (!c.initialized || c.width <= 0 || c.height <= 0) return null;
+            resuming = true;
+            _resumeController = c;
+            unawaited(_resumeTo(c, targetMs).whenComplete(() {
+              motion.reset(c.position);
+              pendingResume = false;
+            }));
+            return null;
+          }
+          // History at EOF should start from the beginning.
+          pendingResume = false;
+        }
+        return motion.observe(c.position, canAdvance: canAdvance) ? true : null;
+      },
+      request: c.play,
+      timeout: const Duration(seconds: 12),
+    );
+  }
+
   void _listenToPlayback(VideoHandle controller) {
+    final generation = _switchGen;
     final traceRun = _adTracePlaybackId;
     var firstPositionLogged = false;
     final media = Uri.tryParse(_currentPlayUrl ?? '');
@@ -2258,10 +2389,10 @@ class _PlayerPageState extends State<PlayerPage> {
     );
     if (_isIos) _iosBuffering.value = controller.isBuffering && !controller.hasError;
     controller.addListener(() {
-      if (!mounted || !identical(_controller, controller)) return;
+      if (!_isCurrent(generation) || !identical(_controller, controller)) return;
       // 记录位置，供「断流重试」续播
       final lm = controller.position.inMilliseconds;
-      if (lm > 0) _lastKnownPosMs = lm;
+      if (lm > 0 && !controller.hasError) _lastKnownPosMs = lm;
       if (traceRun != null &&
           !firstPositionLogged &&
           lm > 0 &&
@@ -2324,15 +2455,13 @@ class _PlayerPageState extends State<PlayerPage> {
           // 解析到了地址但流不可播（403/超时/断流）：也走跨源自动切换。
           // 延迟 1.2s 再确认，排除瞬时缓冲抖动。
           Timer(const Duration(milliseconds: 1200), () {
-            if (!mounted || !controller.hasError ||
-                (_episodeAware && !identical(_controller, controller))) {
-              return;
+            if (controller.hasError) {
+              unawaited(_onPlaybackError(msg, controller, generation));
             }
-            _onPlaybackError(msg);
           });
         }
       }
-      if (controller.isCompleted) _onCompleted();
+      if (controller.isCompleted && !controller.hasError) _onCompleted(controller, generation);
     });
   }
 
@@ -2398,8 +2527,9 @@ class _PlayerPageState extends State<PlayerPage> {
   Future<void> _resumeTo(VideoHandle c, int resumeMs) async {
     final target = Duration(milliseconds: resumeMs);
     final revision = _userSeekRevision;
-    bool stillActive() => mounted &&
-        identical(_controller, c) &&
+    final generation = _switchGen;
+    bool stillActive() => _isCurrent(generation) &&
+        identical(_controller, c) && !c.hasError &&
         revision == _userSeekRevision;
     // 【v2.1.16】先等播放器真的就绪（mp4 要跳到尾部取 moov，实测 3~4 秒）；
     // 在此之前发的 seek 会被 mpv 丢掉 —— 这就是「续播没落位」的原因。
@@ -2416,14 +2546,25 @@ class _PlayerPageState extends State<PlayerPage> {
       if (!stillActive()) return;
       try {
         _markSeek();
-        await c.seekTo(target);
+        final seek = c.seekTo(target);
+        await (_isMobile ? seek.timeout(const Duration(seconds: 2)) : seek);
         kLog('[播放] 续播 → ${(resumeMs / 1000).toStringAsFixed(1)}s'
             '${attempt > 0 ? "（第 ${attempt + 1} 次尝试）" : ""}');
       } catch (_) {}
-      await Future<void>.delayed(const Duration(milliseconds: 1800));
-      if (!stillActive()) return;
-      // 已经落在目标附近（或被用户/广告跳过推得更远）→ 成功
-      if (c.position.inMilliseconds >= resumeMs - (_isMobile ? 0 : 4000)) return;
+      if (_isMobile) {
+        final landed = await waitForPlaybackSignal(
+          c,
+          () {
+            if (!stillActive()) return false;
+            return c.position >= target ? true : null;
+          },
+          timeout: const Duration(milliseconds: 1440),
+        );
+        if (landed || !stillActive()) return;
+      } else {
+        await Future<void>.delayed(const Duration(milliseconds: 1800));
+        if (!stillActive() || c.position.inMilliseconds >= resumeMs - 4000) return;
+      }
     }
     kLog('[播放] 续播未落位（当前 ${c.position.inSeconds}s），继续正常播放');
   }
@@ -2471,36 +2612,64 @@ class _PlayerPageState extends State<PlayerPage> {
 
   /// 播放中出错：**同一源先快速重试一次**（压测证实部分 CDN 间歇性 502/断流，
   /// 重试即可恢复；Kazumi 的处理也是刷新重试优先于换源），仍失败才换源。
-  Future<void> _onPlaybackError(String msg) async {
-    final generation = _switchGen;
-    // 【v2.1.19】播放失败说明这条直链不可用（签名过期 / CDN 拒绝）。
-    // 旧逻辑里「同源重试」会命中解析缓存，拿**同一条死链**再试一次 ——
-    // 实测 sorani 就是这样连试两次都 Failed to open。
-    // 这里先把缓存条目删掉，重试时强制重新解析。
-    if (_rule != null) {
-      _resolveCache.remove('${_rule!.name}|$_pageUrl');
+  void _invalidateResolvedMedia(KazumiRule? rule, String? pageUrl) {
+    if (rule == null || pageUrl == null) return;
+    final key = '${rule.name}|$pageUrl';
+    _resolveCache.remove(key);
+    _preloaded.remove(_episodeAware ? key : pageUrl);
+  }
+
+  Future<void> _releaseMobilePlayer() async {
+    final old = _controller;
+    _controller = null;
+    _resumeController = null;
+    _playbackRequested = false;
+    _completedHandled = false;
+    _errorReported = false;
+    _outWatchdog?.cancel();
+    _saveTimer?.cancel();
+    _rangeTimer?.cancel();
+    _autoNextTimer?.cancel();
+    _playbackNotification?.suspend();
+    _iosSystemPlayback?.suspend();
+    if (_keepScreenOn) {
+      _keepScreenOn = false;
+      _setKeepScreenOn(false);
     }
-    kLog('[播放] 播放失败，已清除解析缓存，重试将重新解析');
-    // 【v2.1.17】出错前记住播放位置：重试/换线路后要回到这里，
-    // 否则「看着看着断流 → 自动重试 → 从 0 开始」= 用户说的进度错乱。
-    final lastPos = _controller?.position.inMilliseconds ?? 0;
+    if (old != null) await _disposePlayer(old);
+  }
+
+  Future<void> _onPlaybackError(
+      String msg, VideoHandle failed, int failedGeneration) async {
+    if (!_isCurrent(failedGeneration) || !identical(_controller, failed) ||
+        _stage != _Stage.playing || failed.isCompleted) {
+      return;
+    }
+    _invalidateResolvedMedia(_rule, _pageUrl);
+
+    final lastPos = failed.position.inMilliseconds;
     final minimum = _isMobile ? 0 : 3000;
     final fallback = lastPos > minimum ? lastPos : _lastKnownPosMs;
-    if (_pendingResumeMs == 0 && fallback > minimum) {
-      _pendingResumeMs = fallback;
-    }
+    if (_pendingResumeMs == 0 && fallback > minimum) _pendingResumeMs = fallback;
     if (_isMobile) {
-      final duration = _controller?.duration.inMilliseconds ?? 0;
+      final duration = failed.duration.inMilliseconds;
       if (duration > 0) _pendingDurationMs = duration;
       if (lastPos > 0) _saveProgress();
     }
-    final old = _controller;
-    _playbackNotification?.suspend();
-    _iosSystemPlayback?.suspend();
-    if (_episodeAware) _controller = null;
-    await old?.dispose();
+    final generation = _isMobile ? ++_switchGen : failedGeneration;
+    if (_isMobile) {
+      setState(() {
+        _stage = _Stage.resolving;
+        _statusText = '播放中断，正在恢复…';
+      });
+      await _releaseMobilePlayer();
+    } else {
+      _playbackNotification?.suspend();
+      _iosSystemPlayback?.suspend();
+      _controller = null;
+      await _disposePlayer(failed);
+    }
     if (!_isCurrent(generation)) return;
-    _controller = null;
     if (!_sameSourceRetried && _rule != null && _pageUrl != null) {
       _sameSourceRetried = true;
       kLog('[播放] 同源重试（CDN 抖动场景）: ${_rule!.name}');
@@ -2551,11 +2720,29 @@ class _PlayerPageState extends State<PlayerPage> {
     _probeCount = 0;
     _lastWatchPos = null;
     if (_isIos) _resetSrDropSamples();
+    final controller = _controller;
+    final generation = _switchGen;
+    final stall = PlaybackStallCheck();
+    final clock = Stopwatch()..start();
     // 起播后先等一小段，避免把首帧前的正常状态当黑屏
     _outWatchdog = Timer.periodic(const Duration(seconds: 3), (_) async {
-      if (!mounted || !_canProbePlayerUi) return;
-      final c = _controller;
-      if (c == null) return;
+      final c = controller;
+      if (c == null || !_isCurrent(generation) || !identical(_controller, c) ||
+          !_canProbePlayerUi || _stage != _Stage.playing) return;
+      if (_isMobile) {
+        final life = _lifecycle.state;
+        final seeking = _lastSeekAt != null &&
+            DateTime.now().difference(_lastSeekAt!) < const Duration(seconds: 4);
+        final active = _playbackRequested && !_recovering && !_seekDragging &&
+            !seeking && !c.hasError && !c.isCompleted &&
+            (life == null || life == AppLifecycleState.resumed);
+        if (stall.observe(c.position, clock.elapsed, active: active)) {
+          kLog('[看门狗] 播放进度长时间未前进，重新解析当前线路');
+          await _onPlaybackError('播放进度停止', c, generation);
+          return;
+        }
+        if (!active) return;
+      }
       // 只在「正在播且未暂停」时判定；暂停时 fps 本来就可能是 0
       if (!c.isPlaying || c.hasError || c.isCompleted) {
         _deadStrikes = 0;
@@ -2601,6 +2788,8 @@ class _PlayerPageState extends State<PlayerPage> {
         if (!_isIos) _maybeDowngradeSr(fps);
         return;
       }
+
+      if (_isMobile) return;
 
       // fps == 0 且在播 → 可疑（但要「位置也没动」才累加，双条件防误判）
       final posKey = c.position.inMilliseconds;
@@ -3083,8 +3272,10 @@ class _PlayerPageState extends State<PlayerPage> {
   void _saveProgress() {
     if (_isMobile) unawaited(Store.watchFootprint.flush());
     final c = _controller;
-    if (c == null || !c.initialized || identical(_resumeController, c)) return;
+    if (c == null || !c.initialized || identical(_resumeController, c) ||
+        (_isMobile && _stage != _Stage.playing)) return;
     final pos = c.position.inMilliseconds;
+    if (_isMobile && pos == 0 && c.hasError) return;
     final dur = c.duration.inMilliseconds;
     if (_isIos) {
       final progress = (episode: _epSort, id: _epId, position: pos, duration: dur);
@@ -3233,12 +3424,11 @@ class _PlayerPageState extends State<PlayerPage> {
   /// 【v2.1.3】自动连播定时器（看完一集 → 自动下一集，可跨源）
   Timer? _autoNextTimer;
 
-  void _onCompleted() {
-    if (_completedHandled) return;
+  void _onCompleted(VideoHandle c, int generation) {
+    if (_completedHandled || (_isMobile && _stage != _Stage.playing)) return;
     _completedHandled = true;
     _saveProgress();
-    Store.progress.markWatched(widget.subject, _episodeAware ? _epSort : widget.episodeSort,
-        epId: _episodeAware ? _epId : widget.episodeId);
+    Store.progress.markWatched(widget.subject, _epSort, epId: _epId);
     if (!mounted) return;
     if (!Store.settings.autoNext || !_canSkipForSystem) _iosSystemPlayback?.finish();
     if (Store.settings.autoNext) {
@@ -3249,7 +3439,9 @@ class _PlayerPageState extends State<PlayerPage> {
       setState(() => _statusText = '已看完，即将自动播放下一集…');
       _autoNextTimer?.cancel();
       _autoNextTimer = Timer(const Duration(seconds: 3), () {
-        if (mounted) _jumpEpisode(1);
+        if (_isCurrent(generation) && identical(_controller, c) && c.isCompleted) {
+          _jumpEpisode(1);
+        }
       });
     }
   }
@@ -3860,6 +4052,18 @@ class _PlayerPageState extends State<PlayerPage> {
   ///      第 2 集、别的源已有第 3 集 —— 自动切过去播，用户无感。
   /// 全部找不到才提示「已经最后一集」。
   Future<void> _jumpEpisode(int delta) async {
+    if (_episodeJumpPending) return;
+    _episodeJumpPending = true;
+    _autoNextTimer?.cancel();
+    try {
+      await _jumpEpisodeInternal(delta);
+    } finally {
+      _episodeJumpPending = false;
+    }
+  }
+
+  Future<void> _jumpEpisodeInternal(int delta) async {
+    final generation = _switchGen;
     final eps = List<PlayerEpisodeOption>.of(_currentEpisodes)
       ..sort((a, b) => a.sort.compareTo(b.sort));
     final idx = eps.indexWhere((e) => e.sort == _epSort);
@@ -3896,7 +4100,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
     // ③ 跨源续播（详情页注入）
     final handled = await (widget.crossEpisode?.call(_epSort, delta) ?? Future.value(false));
-    if (handled) return;
+    if (handled || !_isCurrent(generation)) return;
 
     if (_controller?.isCompleted == true) _iosSystemPlayback?.finish();
     _showHint(delta > 0 ? '已经是最后一集' : '已经是第一集');
@@ -3991,7 +4195,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final episodeId = _isMobile
         ? _episodeIdFor(epSort, alternative?.lines ?? _lines)
         : (epSort == widget.episodeSort ? widget.episodeId : 0);
-    if (!_episodeAware) _epId = episodeId;
+    if (!_episodeAware && !_isMobile) _epId = episodeId;
     final reset = _resetForSwitch(rule, pageUrl, epTitle, epSort,
         targetEpisodeId: episodeId, alternative: alternative);
     final generation = _switchGen;
@@ -4016,13 +4220,15 @@ class _PlayerPageState extends State<PlayerPage> {
     final episodeId = _isMobile
         ? _episodeIdFor(ep.sort.toDouble(), _lines)
         : (ep.sort == widget.episodeSort ? widget.episodeId : 0);
-    if (!_episodeAware) _epId = episodeId;
+    if (!_episodeAware && !_isMobile) _epId = episodeId;
     final rule = _rule;
     if (rule == null) return;
     final pre = _preloaded.remove(_episodeAware ? '${rule.name}|${ep.pageUrl}' : ep.pageUrl);
+    final now = DateTime.now();
+    final expiry = pre?.info.expiresAtMs;
     final fresh = pre != null &&
-        DateTime.now().difference(pre.at) < _preloadTtl &&
-        _rule != null;
+        now.difference(pre.at) < _preloadTtl &&
+        (expiry == null || now.millisecondsSinceEpoch + 1500 < expiry);
     if (fresh) {
       kLog('[播放] 命中预解析直链，零等待切集');
       _triedSources.clear();
@@ -4180,7 +4386,7 @@ class _PlayerPageState extends State<PlayerPage> {
                   color: Colors.black,
                   child: Stack(
                     children: [
-                      Positioned.fill(child: pending ? _playbackStatus(compact: true) : _body()),
+                      Positioned.fill(child: _playerCanvas(pending, compact: true)),
                       if (_stage == _Stage.resolving && _isAndroid && _wvCtrl != null)
                         Positioned(right: 0, bottom: 0, child: _miniWebView()),
                       if (pending || playing) _miniControls(),
@@ -4211,7 +4417,7 @@ class _PlayerPageState extends State<PlayerPage> {
     ];
     final video = Stack(
       children: [
-        Positioned.fill(child: pending ? _playbackStatus() : _body()),
+        Positioned.fill(child: _playerCanvas(pending)),
         if (showControls) _bottomBar(),
         if (useIosPresentation)
           Positioned.fill(
@@ -4324,7 +4530,7 @@ class _PlayerPageState extends State<PlayerPage> {
                   ListenableBuilder(
                     listenable: Listenable.merge([c]),
                     builder: (context, _) {
-                      final playing = c?.isPlaying ?? false;
+                      final playing = c != null && c.isPlaying && !c.isCompleted;
                       return Row(
                         children: [
                           _miniBtn(
@@ -4619,11 +4825,9 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   void _retryCurrentSource() {
-    setState(() {
-      _stage = _Stage.resolving;
-      _statusText = '正在重试当前线路…';
-    });
-    unawaited(_boot(freshAttempt: true, forceResolve: true));
+    if (_stage == _Stage.failed) {
+      unawaited(_boot(freshAttempt: true, forceResolve: true));
+    }
   }
 
   Widget _playbackStatus({bool compact = false}) {
@@ -4675,9 +4879,20 @@ class _PlayerPageState extends State<PlayerPage> {
     );
   }
 
+  Widget _playerCanvas(bool pending, {bool compact = false}) {
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        if (!pending || (_stage == _Stage.resolving && _controller != null))
+          IgnorePointer(ignoring: pending, child: _body()),
+        if (pending) _playbackStatus(compact: compact),
+      ],
+    );
+  }
+
   Widget _body() {
     switch (_stage) {
-      case _Stage.resolving:
+      case _Stage.resolving when !_isMobile || _controller == null:
         return Center(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -4711,6 +4926,7 @@ class _PlayerPageState extends State<PlayerPage> {
           message: _error ?? '未知原因',
         );
 
+      case _Stage.resolving:
       case _Stage.playing:
         final c = _controller;
         // 【v2.1.12】不再用 `!c.initialized` 挡住整棵子树：
@@ -4718,7 +4934,7 @@ class _PlayerPageState extends State<PlayerPage> {
         // 未就绪时的「转圈」改成叠在视频上的一个小指示器。
         // 【仅 Android】视频控件必须先挂（mpv 需要 surface）；
         // 桌面保持原判断，未就绪直接转圈。
-        if (c == null || (!_isAndroid && !c.initialized)) {
+        if (c == null || (!_isMobile && !c.initialized)) {
           return Center(
             child: KLoadingMark(size: 34, color: _isAndroid ? Colors.white70 : K.accent, strokeWidth: 2),
           );
@@ -4740,7 +4956,7 @@ class _PlayerPageState extends State<PlayerPage> {
               ? null
               : () {
                   if (_isAndroid || (!kIsWeb && Platform.isIOS)) {
-                    c.isPlaying ? c.pause() : c.play();
+                    unawaited(_setPlaying(c, !c.isPlaying || c.isCompleted));
                   } else {
                     _toggleFullscreen();
                   }
@@ -4791,7 +5007,10 @@ class _PlayerPageState extends State<PlayerPage> {
           child: fitVideo(Stack(
                 fit: StackFit.expand,
                 children: [
-                  c.videoWidget(fit: _fitMode == 3 ? BoxFit.cover : BoxFit.contain),
+                  KeyedSubtree(
+                    key: ObjectKey(c),
+                    child: c.videoWidget(fit: _fitMode == 3 ? BoxFit.cover : BoxFit.contain),
+                  ),
                   // 【仅 Android】就绪前的小转圈：视频表面照挂，只是叠个提示。
                   if (_isAndroid) ListenableBuilder(
                     listenable: c,
@@ -5559,7 +5778,7 @@ class _PlayerPageState extends State<PlayerPage> {
         child: ListenableBuilder(
           listenable: Listenable.merge([c]),
           builder: (context, _) {
-            final playing = c?.isPlaying ?? false;
+            final playing = c != null && c.isPlaying && !c.isCompleted;
             final speed = c?.speed ?? Store.settings.playbackSpeed;
             final transport = <Widget>[
               IconButton(
@@ -5571,7 +5790,7 @@ class _PlayerPageState extends State<PlayerPage> {
                 tooltip: '快退 10 秒 (←)',
               ),
               IconButton(
-                onPressed: c == null ? null : () => playing ? c.pause() : c.play(),
+                onPressed: c == null ? null : () => _setPlaying(c, !playing),
                 icon: _playerIcon(
                   playing ? 'pause-circle' : 'play-circle',
                   playing ? Icons.pause_circle_filled : Icons.play_circle_filled,
