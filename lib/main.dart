@@ -4,6 +4,7 @@ import 'dart:io' show Directory, File, FileMode, Platform;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show EagerGestureRecognizer, OneSequenceGestureRecognizer;
 import 'package:flutter/services.dart'
     show HapticFeedback, LogicalKeyboardKey, MethodChannel, PlatformException,
         MissingPluginException, StandardMessageCodec, rootBundle;
@@ -639,15 +640,18 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
           ];
     final destinations = mobile ? _androidDestinations : _destinations;
     final index = _index < pages.length ? _index : 0;
-    final showGlassTabs = _useGlassTabs && MediaQuery.viewInsetsOf(context).bottom == 0;
+    final reserveGlassTabs = _useGlassTabs && MediaQuery.viewInsetsOf(context).bottom == 0;
+    final showGlassTabs = reserveGlassTabs && (ModalRoute.isCurrentOf(context) ?? true);
     final safe = MediaQuery.viewPaddingOf(context);
-    final tabTextSize = MediaQuery.textScalerOf(context).scale(13).clamp(13.0, 24.0).toDouble();
-    final tabHeight = 72.0 + tabTextSize - 13.0;
+    final tabBottom =
+        (safe.bottom - _IosGlassTabs.effectPadding).clamp(0.0, safe.bottom).toDouble();
     return Scaffold(
       body: Stack(
         children: [
           Padding(
-            padding: EdgeInsets.only(bottom: showGlassTabs ? tabHeight + safe.bottom + 4 : 0),
+            padding: EdgeInsets.only(
+              bottom: reserveGlassTabs ? _IosGlassTabs.height + tabBottom : 0,
+            ),
             child: IndexedStack(
               index: index,
               children: mobile
@@ -668,16 +672,13 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
           _mountedGate(),
           if (showGlassTabs)
             Positioned(
-              left: safe.left + 9,
-              right: safe.right + 9,
-              bottom: safe.bottom + 4,
-              child: SizedBox(
-                height: tabHeight,
-                child: _IosGlassTabs(
-                  index: index,
-                  textSize: tabTextSize,
-                  onSelect: (index) => _selectMobileTab(index, fromNative: true),
-                ),
+              left: safe.left,
+              right: safe.right,
+              bottom: tabBottom,
+              height: _IosGlassTabs.height,
+              child: _IosGlassTabs(
+                index: index,
+                onSelect: (index) => _selectMobileTab(index, fromNative: true),
               ),
             ),
         ],
@@ -793,15 +794,15 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
 class _IosGlassTabs extends StatefulWidget {
   static const viewType = 'me.koyome.kchan/ios_tabs';
   static const channel = MethodChannel(viewType);
+  static const effectPadding = 16.0;
+  static const height = 64.0 + effectPadding * 2;
 
   const _IosGlassTabs({
     required this.index,
-    required this.textSize,
     required this.onSelect,
   });
 
   final int index;
-  final double textSize;
   final ValueChanged<int> onSelect;
 
   @override
@@ -813,7 +814,6 @@ class _IosGlassTabsState extends State<_IosGlassTabs> {
 
   Map<String, Object> get _appearance => {
     'index': widget.index,
-    'textSize': widget.textSize,
     'dark': Theme.of(context).brightness == Brightness.dark,
   };
 
@@ -824,6 +824,8 @@ class _IosGlassTabsState extends State<_IosGlassTabs> {
       await channel.invokeMethod<void>('update', _appearance);
     } on MissingPluginException {
       // The platform view can be disposed while the keyboard is opening.
+    } on PlatformException {
+      // The next native view receives the current selection on creation.
     }
   }
 
@@ -836,7 +838,7 @@ class _IosGlassTabsState extends State<_IosGlassTabs> {
   @override
   void didUpdateWidget(covariant _IosGlassTabs oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.index != oldWidget.index || widget.textSize != oldWidget.textSize) {
+    if (widget.index != oldWidget.index) {
       unawaited(_update());
     }
   }
@@ -852,6 +854,9 @@ class _IosGlassTabsState extends State<_IosGlassTabs> {
       viewType: _IosGlassTabs.viewType,
       creationParams: _appearance,
       creationParamsCodec: const StandardMessageCodec(),
+      gestureRecognizers: const <Factory<OneSequenceGestureRecognizer>>{
+        Factory<EagerGestureRecognizer>(EagerGestureRecognizer.new),
+      },
       onPlatformViewCreated: (id) {
         if (!mounted) return;
         _channel = MethodChannel('${_IosGlassTabs.viewType}/$id')..setMethodCallHandler((call) async {

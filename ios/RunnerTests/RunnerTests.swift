@@ -4,58 +4,61 @@ import XCTest
 @testable import Runner
 
 final class RunnerTests: XCTestCase {
-  @MainActor func testGlassTabIconsAndFullLabelsFitNarrowAndWideScreens() {
+  @MainActor func testGlassTabIconsAndFullLabelsFitNarrowAndWideScreens() throws {
     guard #available(iOS 26.0, *) else { return }
-    for width in [CGFloat(302), 375, 810] {
-      for textSize in [13.0, 24.0] {
-        let bar = GlassTabBarView(frame: CGRect(x: 0, y: 0, width: width,
-                                                height: 72.0 + textSize - 13.0))
-        let window = UIWindow(frame: bar.bounds)
+    for width in [CGFloat(302), 393, 810] {
+      for largeText in [false, true] {
+        let host = GlassTabBarView(frame: CGRect(x: 0, y: 0, width: width, height: 96))
+        host.overrideUserInterfaceStyle = largeText ? .dark : .light
+        host.traitOverrides.preferredContentSizeCategory =
+          largeText ? .accessibilityExtraExtraExtraLarge : .large
+        let window = UIWindow(frame: host.bounds)
         window.rootViewController = UIViewController()
-        window.rootViewController!.view.addSubview(bar)
+        window.rootViewController!.view.addSubview(host)
         window.isHidden = false
-        bar.update(index: 2, textSize: textSize, animated: false)
+        defer { window.isHidden = true }
+        host.select(index: 2)
         window.layoutIfNeeded()
+        host.layoutIfNeeded()
+        let bar = try XCTUnwrap(host.subviews.compactMap { $0 as? UITabBar }.first)
         bar.layoutIfNeeded()
 
-        let buttons = descendants(bar).compactMap { $0 as? UIButton }
-          .filter { $0.accessibilityIdentifier?.hasPrefix("kchan-tab-") == true }
-          .sorted { $0.tag < $1.tag }
-        XCTAssertEqual(buttons.count, 4)
-        XCTAssertEqual(buttons.map(\.accessibilityLabel), ["推荐", "放送", "搜索", "我的"])
-        XCTAssertEqual(Set(buttons.map { Int($0.frame.width.rounded()) }).count, 1)
-        let expectedWidth = (width - 10) / 4
-        for button in buttons {
-          button.layoutIfNeeded()
-          XCTAssertEqual(button.bounds.width, expectedWidth, accuracy: 0.5)
-          XCTAssertGreaterThanOrEqual(button.bounds.height, 44)
-          guard let label = descendants(button).compactMap({ $0 as? UILabel }).first,
-                let icon = descendants(button).compactMap({ $0 as? UIImageView }).first else {
-            XCTFail("A tab is missing its icon or title")
-            continue
-          }
-          let labelFrame = label.convert(label.bounds, to: button)
-          let iconFrame = icon.convert(icon.bounds, to: button)
-          XCTAssertTrue(button.bounds.contains(labelFrame))
-          XCTAssertTrue(button.bounds.contains(iconFrame))
-          XCTAssertLessThanOrEqual(iconFrame.maxY, labelFrame.minY)
-          XCTAssertLessThanOrEqual(label.intrinsicContentSize.width, labelFrame.width)
-          // Coordinate conversion can introduce subpixel rounding.
-          XCTAssertLessThanOrEqual(label.intrinsicContentSize.height, labelFrame.height + 0.01)
-          XCTAssertEqual(button.accessibilityTraits.contains(.selected), button.tag == 2)
+        let titles = ["推荐", "放送", "搜索", "我的"]
+        let items = try XCTUnwrap(bar.items)
+        XCTAssertEqual(items.compactMap(\.title), titles)
+        XCTAssertTrue(items.allSatisfy { $0.image != nil && $0.selectedImage != nil })
+        XCTAssertEqual(bar.selectedItem?.tag, 2)
+        XCTAssertEqual(bar.bounds.width, width, accuracy: 0.5)
+        XCTAssertGreaterThanOrEqual(bar.frame.minY, 8)
+        XCTAssertGreaterThanOrEqual(host.bounds.maxY - bar.frame.maxY, 8)
+        XCTAssertGreaterThanOrEqual(bar.bounds.height, 44)
+
+        let visibleLabels = visibleDescendants(bar).compactMap { $0 as? UILabel }
+        var previous: CGRect?
+        for title in titles {
+          let label = try XCTUnwrap(visibleLabels.first { $0.text == title && !$0.bounds.isEmpty })
+          let frame = label.convert(label.bounds, to: host)
+          XCTAssertTrue(host.bounds.insetBy(dx: -0.5, dy: -0.5).contains(frame))
+          XCTAssertLessThanOrEqual(label.intrinsicContentSize.width, frame.width + 0.5)
+          XCTAssertLessThanOrEqual(label.intrinsicContentSize.height, frame.height + 0.5)
+          if let previous { XCTAssertLessThan(previous.maxX, frame.minX) }
+          previous = frame
         }
 
-        var selected: Int?
-        bar.onSelect = { selected = $0 }
-        buttons.last?.sendActions(for: .touchUpInside)
-        XCTAssertEqual(selected, 3)
-        XCTAssertTrue(buttons.last?.accessibilityTraits.contains(.selected) == true)
-        window.isHidden = true
+        var selections: [Int] = []
+        host.onSelect = { selections.append($0) }
+        host.select(index: 1)
+        host.select(index: 99)
+        XCTAssertEqual(bar.selectedItem?.tag, 1)
+        XCTAssertTrue(selections.isEmpty, "Programmatic updates must not echo to Flutter")
+        bar.delegate?.tabBar?(bar, didSelect: items[3])
+        XCTAssertEqual(selections, [3])
       }
     }
   }
 
-  @MainActor private func descendants(_ view: UIView) -> [UIView] {
-    view.subviews.flatMap { [$0] + descendants($0) }
+  @MainActor private func visibleDescendants(_ view: UIView) -> [UIView] {
+    view.subviews.filter { !$0.isHidden && $0.alpha > 0.01 }
+      .flatMap { [$0] + visibleDescendants($0) }
   }
 }

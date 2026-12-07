@@ -930,7 +930,8 @@ class EmptyHint extends StatelessWidget {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     return Center(
-      child: Padding(
+      child: SingleChildScrollView(
+        primary: false,
         padding: const EdgeInsets.all(36),
         child: Column(
           mainAxisSize: MainAxisSize.min,

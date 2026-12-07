@@ -268,10 +268,10 @@ private final class GlassTabs: NSObject, FlutterPlatformView {
     tabs.onSelect = { [weak self] index in
       self?.channel.invokeMethod("select", arguments: index)
     }
-    update(args, animated: false)
+    update(args)
     channel.setMethodCallHandler { [weak self] call, result in
       guard call.method == "update" else { result(FlutterMethodNotImplemented); return }
-      self?.update(call.arguments, animated: true)
+      self?.update(call.arguments)
       result(nil)
     }
   }
@@ -280,140 +280,60 @@ private final class GlassTabs: NSObject, FlutterPlatformView {
 
   func view() -> UIView { tabs }
 
-  private func update(_ args: Any?, animated: Bool) {
+  private func update(_ args: Any?) {
     guard let args = args as? [String: Any], let index = args["index"] as? Int else { return }
     tabs.overrideUserInterfaceStyle = args["dark"] as? Bool == true ? .dark : .light
-    tabs.update(index: index, textSize: args["textSize"] as? Double ?? 13,
-                animated: animated)
+    tabs.select(index: index)
   }
 }
 
 @available(iOS 26.0, *)
-final class GlassTabBarView: UIView {
+final class GlassTabBarView: UIView, UITabBarDelegate {
   private static let entries = [
     ("推荐", "star", "star.fill"),
     ("放送", "calendar", "calendar"),
     ("搜索", "magnifyingglass", "magnifyingglass"),
     ("我的", "person.crop.circle", "person.crop.circle.fill"),
   ]
-  private let glass = UIVisualEffectView()
-  private let selection = UIView()
-  private let feedback = UISelectionFeedbackGenerator()
-  private var selected = 0
-  private let tabs: [GlassTabItem]
+  private let tabBar = UITabBar()
   var onSelect: ((Int) -> Void)?
 
   override init(frame: CGRect) {
-    tabs = Self.entries.enumerated().map { index, entry in
-      let item = GlassTabItem(title: entry.0)
+    super.init(frame: frame)
+    isOpaque = false
+    backgroundColor = .clear
+
+    let items = Self.entries.enumerated().map { index, entry in
+      let item = UITabBarItem(title: entry.0, image: UIImage(systemName: entry.1),
+                             selectedImage: UIImage(systemName: entry.2))
       item.tag = index
       item.accessibilityIdentifier = "kchan-tab-\(index)"
       return item
     }
-    super.init(frame: frame)
-    let effect = UIGlassEffect(style: .regular)
-    effect.isInteractive = true
-    glass.effect = effect
-    glass.layer.cornerCurve = .continuous
-    glass.clipsToBounds = true
-    addSubview(glass)
-
-    selection.backgroundColor = UIColor.label.withAlphaComponent(0.10)
-    selection.layer.cornerCurve = .continuous
-    selection.isUserInteractionEnabled = false
-    glass.contentView.addSubview(selection)
-    for tab in tabs {
-      glass.contentView.addSubview(tab)
-      tab.addTarget(self, action: #selector(didTap(_:)), for: .touchUpInside)
-    }
-    update(index: 0, textSize: 13, animated: false)
-  }
-
-  required init?(coder: NSCoder) { return nil }
-
-  override func layoutSubviews() {
-    super.layoutSubviews()
-    glass.frame = bounds
-    glass.layer.cornerRadius = bounds.height / 2
-    let items = bounds.insetBy(dx: 5, dy: 4)
-    let width = items.width / CGFloat(tabs.count)
-    for (index, tab) in tabs.enumerated() {
-      tab.frame = CGRect(x: items.minX + CGFloat(index) * width, y: items.minY,
-                         width: width, height: items.height)
-    }
-    selection.frame = tabs[selected].frame.insetBy(dx: 2, dy: 1)
-    selection.layer.cornerRadius = selection.bounds.height / 2
-  }
-
-  func update(index: Int, textSize: Double, animated: Bool) {
-    guard tabs.indices.contains(index) else { return }
-    let changed = selected != index
-    selected = index
-    for (position, tab) in tabs.enumerated() {
-      let entry = Self.entries[position]
-      tab.update(symbol: position == index ? entry.2 : entry.1,
-                 selected: position == index, textSize: CGFloat(textSize))
-    }
-    setNeedsLayout()
-    if changed && animated && !UIAccessibility.isReduceMotionEnabled {
-      UIView.animate(withDuration: 0.24, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
-        self.layoutIfNeeded()
-      }
-    }
-  }
-
-  @objc private func didTap(_ tab: UIButton) {
-    guard tab.tag != selected else { return }
-    feedback.selectionChanged()
-    update(index: tab.tag, textSize: Double(tabs[selected].textSize), animated: true)
-    onSelect?(tab.tag)
-  }
-}
-
-private final class GlassTabItem: UIButton {
-  private let image = UIImageView()
-  private let caption = UILabel()
-  var textSize: CGFloat { caption.font.pointSize }
-
-  init(title: String) {
-    super.init(frame: .zero)
-    accessibilityLabel = title
-    isAccessibilityElement = true
-    image.isAccessibilityElement = false
-    caption.isAccessibilityElement = false
-    image.contentMode = .scaleAspectFit
-    caption.text = title
-    caption.numberOfLines = 1
-    caption.adjustsFontSizeToFitWidth = true
-    caption.minimumScaleFactor = 0.85
-    caption.textAlignment = .center
-    let content = UIStackView(arrangedSubviews: [image, caption])
-    content.axis = .vertical
-    content.alignment = .center
-    content.spacing = 3
-    content.isUserInteractionEnabled = false
-    content.translatesAutoresizingMaskIntoConstraints = false
-    addSubview(content)
+    tabBar.setItems(items, animated: false)
+    tabBar.itemPositioning = .fill
+    tabBar.delegate = self
+    tabBar.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(tabBar)
+    // UIKit keeps its own height. The surrounding slot leaves room for the lifted lens.
     NSLayoutConstraint.activate([
-      content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 3),
-      content.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -3),
-      content.centerYAnchor.constraint(equalTo: centerYAnchor),
-      image.widthAnchor.constraint(equalToConstant: 22),
-      image.heightAnchor.constraint(equalToConstant: 22),
-      caption.widthAnchor.constraint(equalTo: content.widthAnchor),
+      tabBar.leadingAnchor.constraint(equalTo: leadingAnchor),
+      tabBar.trailingAnchor.constraint(equalTo: trailingAnchor),
+      tabBar.centerYAnchor.constraint(equalTo: centerYAnchor),
     ])
+    select(index: 0)
   }
 
   required init?(coder: NSCoder) { return nil }
 
-  func update(symbol: String, selected: Bool, textSize: CGFloat) {
-    let color: UIColor = selected ? .label : .secondaryLabel
-    image.image = UIImage(systemName: symbol,
-      withConfiguration: UIImage.SymbolConfiguration(pointSize: 20, weight: .medium))
-    image.tintColor = color
-    caption.font = .systemFont(ofSize: textSize, weight: selected ? .semibold : .medium)
-    caption.textColor = color
-    accessibilityTraits = selected ? [.button, .selected] : .button
+  func select(index: Int) {
+    guard let items = tabBar.items, items.indices.contains(index),
+          tabBar.selectedItem !== items[index] else { return }
+    tabBar.selectedItem = items[index]
+  }
+
+  func tabBar(_ tabBar: UITabBar, didSelect item: UITabBarItem) {
+    onSelect?(item.tag)
   }
 }
 
