@@ -60,7 +60,7 @@ void main() {
           ..add(const [0, 0, 0, 8, 102, 116, 121, 112]);
         await request.response.close();
       });
-      const media = '/media?token=keep%252Fexact';
+      const media = '/ad/media?token=keep%252Fexact&preview=sample.m3u8';
       messenger.setMockMethodCallHandler(channel, (call) async {
         if (call.method == 'cancel') return null;
         expect(call.arguments['url'], page);
@@ -75,6 +75,7 @@ void main() {
       expect(requests, [media]);
       expect(stream.url, base.resolve(media).toString());
       expect(stream.type, 'video/mp4');
+      expect(stream.isHls, isFalse);
     },
   );
 

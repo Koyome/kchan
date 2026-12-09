@@ -140,7 +140,7 @@ class IosWebViewResolver implements WebViewResolver {
     ResolvedStream stream,
   ) async {
     final original = Uri.parse(stream.url);
-    if (looksLikeAdUrl(stream.url)) {
+    if (looksLikeAdUrl(stream.url, type: stream.type)) {
       throw PlatformException(
         code: 'direct_media_error',
         message: '播放页暂未返回正片地址',
@@ -172,12 +172,6 @@ class IosWebViewResolver implements WebViewResolver {
       original,
       (uri, redirect) => uri.resolveUri(redirect.location),
     );
-    if (looksLikeAdUrl(selected.toString())) {
-      throw PlatformException(
-        code: 'direct_media_error',
-        message: '播放页暂未返回正片地址',
-      );
-    }
     final mime = response.headers.contentType?.mimeType.toLowerCase() ?? '';
     String? type = mime.contains('mpegurl')
         ? 'application/x-mpegURL'
@@ -211,6 +205,12 @@ class IosWebViewResolver implements WebViewResolver {
       throw PlatformException(
         code: 'direct_media_error',
         message: '媒体服务器未返回可播放的视频',
+      );
+    }
+    if (looksLikeAdUrl(selected.toString(), type: type)) {
+      throw PlatformException(
+        code: 'direct_media_error',
+        message: '播放页暂未返回正片地址',
       );
     }
     final redirectedExpiry = DateTime.now().millisecondsSinceEpoch + 45000;
@@ -247,6 +247,7 @@ class IosWebViewResolver implements WebViewResolver {
             'referer': referer,
             'timeoutMs': timeout.inMilliseconds,
             'adUrlMarkers': playbackAdUrlMarkers,
+            'adHosts': playbackAdHosts,
             'startScript': [
               if (sefun) sefunMediaScript,
               xfdmWebPlaybackScript,

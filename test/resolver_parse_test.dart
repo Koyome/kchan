@@ -16,6 +16,7 @@ import 'package:http/testing.dart';
 import 'package:kchan/api/ios_webview_resolver.dart';
 import 'package:kchan/api/kazumi_rules.dart';
 import 'package:kchan/api/play_resolver.dart';
+import 'package:kchan/api/video_sources.dart';
 import 'package:kchan/api/resolve_gate.dart';
 
 void main() {
@@ -35,8 +36,11 @@ void main() {
         baseURL: 'https://ani.girigirilove.com/',
         chapterMode: RuleMode.api,
       );
-      for (final (path, hls) in [('movie.mp4', false), ('list.m3u8', true)]) {
-        final url = 'https://media.test/$path?token=a%252Fb';
+      for (final (path, hls) in [
+        ('ad/movie.MP4?preview=sample.m3u8&token=a%252Fb', false),
+        ('list.m3u8?file=movie.mp4&token=a%252Fb', true),
+      ]) {
+        final url = 'https://media.test/$path';
         for (final download in [false, true]) {
           final stream = await resolver.resolveEpisode(
             episodeUrl: url,
@@ -106,6 +110,23 @@ void main() {
   });
 
   group('广告过滤', () {
+    test('MP4 签名参数和目录不触发广告或 HLS 判定', () {
+      const url = 'https://media.test/ad/episode.mp4?url=https://cdn.test/index.m3u8';
+      expect(decodeVideoSource(url), url);
+      expect(looksLikeAdUrl(url), isFalse);
+      expect(const PlayInfo(url: url).isProgressiveMp4, isTrue);
+      expect(const PlayInfo(url: url).isHls, isFalse);
+
+      const opaque = 'https://media.test/clip?tag=advert&preview=sample.m3u8';
+      expect(looksLikeAdUrl(opaque, type: 'video/mp4'), isFalse);
+      expect(const ResolvedStream(url: opaque).isHls, isFalse);
+
+      // An actual manifest still follows HLS even at a disguised .mp4 path.
+      expect(const PlayInfo(url: url, type: hlsMediaType).isHls, isTrue);
+      expect(looksLikeAdUrl(url, type: hlsMediaType), isTrue);
+      expect(mediaTypeForUrl('https://media.test/proxy?url=episode.m3u8'), hlsMediaType);
+    });
+
     test('adkwai 广告 mp4 必须被判为广告', () {
       const ad = 'https://v1.adkwai.com/video/adVideoLp/2024/01.mp4';
       expect(looksLikeAdUrl(ad), isTrue, reason: '实测这类地址能播但播的是广告，必须拦掉');

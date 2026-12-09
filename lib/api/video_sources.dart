@@ -38,7 +38,8 @@ import 'package:http/io_client.dart';
 
 import 'kazumi_rules.dart';
 import 'diag_log.dart' show kLog;
-import 'play_resolver.dart' show gateAwareGet, jsGateHook, mediaTypeForPath;
+import 'play_resolver.dart'
+    show gateAwareGet, hlsMediaType, isProgressiveMp4Type, jsGateHook, mediaTypeForUrl;
 import 'source_groups.dart';
 import 'source_health.dart';
 
@@ -288,19 +289,10 @@ class PlayInfo {
     this.adRanges = const [],
   });
 
-  bool get isHls => type.toLowerCase().contains('mpegurl') ||
-      (urlIsCanonical
-          ? Uri.tryParse(url)?.path.toLowerCase().endsWith('.m3u8') == true
-          : url.toLowerCase().contains('.m3u8'));
+  bool get isHls => mediaTypeForUrl(url, type: type) == hlsMediaType;
 
-  bool get isProgressiveMp4 {
-    if (isHls) return false;
-    final address = Uri.tryParse(url);
-    final mime = type.split(';').first.trim().toLowerCase();
-    final pathType = address == null ? null : mediaTypeForPath(address);
-    final format = mime == 'video/mp4' ? (pathType ?? mime) : mime;
-    return const {'video/mp4', 'video/x-m4v', 'video/quicktime'}.contains(format);
-  }
+  bool get isProgressiveMp4 =>
+      isProgressiveMp4Type(mediaTypeForUrl(url, type: type));
 }
 
 // ───────────────────────── 抽象接口 ─────────────────────────
@@ -844,7 +836,7 @@ class RuleVideoSource implements VideoSource {
         final u = m.group(0)!;
         return PlayInfo(
           url: u,
-          type: u.contains('.m3u8') ? 'application/x-mpegURL' : 'video/mp4',
+          type: mediaTypeForUrl(u) ?? 'video/mp4',
           headers: {'User-Agent': _ua, if (rule.referer.isNotEmpty) 'Referer': rule.referer},
         );
       }

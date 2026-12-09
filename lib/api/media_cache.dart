@@ -55,6 +55,7 @@ import 'ad_probe.dart';
 import 'ad_trace_playlist.dart';
 import 'offline_media.dart' show OfflineMedia, OfflineMediaException;
 import 'diag_log.dart' show kLog;
+import 'play_resolver.dart' show hlsMediaType, mediaTypeForUrl;
 import '../store/local_store.dart';
 import 'ad_removal.dart';
 import 'playback_probe.dart';
@@ -630,12 +631,8 @@ class MediaCache {
     return u.contains('.mp4') || u.contains('.m4v') || u.contains('video/mp4');
   }
 
-  static bool _looksPlaylist(String url) {
-    final u = url.toLowerCase();
-    if (u.contains('.m3u8')) return true;
-    // 少数源把 m3u8 藏在 query 里（?url=xxx.m3u8 已在上面的 contains 命中）
-    return false;
-  }
+  static bool _looksPlaylist(String url) =>
+      mediaTypeForUrl(url) == hlsMediaType;
 
   static String _playlistPath(String id) => '/p/$id/index.m3u8';
 

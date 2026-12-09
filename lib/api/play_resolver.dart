@@ -109,11 +109,7 @@ class ResolvedStream {
     this.adRanges = const [],
   });
 
-  bool get isHls =>
-      type.toLowerCase().contains('mpegurl') ||
-      (urlIsCanonical
-          ? Uri.tryParse(url)?.path.toLowerCase().endsWith('.m3u8') == true
-          : url.toLowerCase().contains('.m3u8'));
+  bool get isHls => mediaTypeForUrl(url, type: type) == hlsMediaType;
 
   String get mediaUrl =>
       expiresAtMs == null && !urlIsCanonical ? normalizeMediaUrl(url) : url;
@@ -285,20 +281,29 @@ bool _isNoise(String u) {
   return false;
 }
 
-/// 这个地址是不是**广告视频**（而不是正片）。
-///
-/// 【v1.9.3 · 提升为模块级并同时用于两条路径】
-/// 原先是 `resolve()` 里的局部函数，**只对「纯 HTTP 命中」做了过滤**，
-/// WebView 命中的结果完全没过滤。实测后果（星际牛仔那一次）：
-///   正片地址还没嗅探到，先来的 `v1.adkwai.com/.../adVideoLp/....mp4`
-///   被当成命中直接返回并起播 → **用户看到的是广告**。
-/// 现在两条路径共用同一个判定。
+// A discovered MP4 can still be a page ad from a known ad network.
+const playbackAdHosts = [
+  'adkwai.com',
+  'admaster.com',
+  'admaster.com.cn',
+  'adsqrt.com',
+  'doubleclick.net',
+  'googlesyndication.com',
+];
+
 const playbackAdUrlMarkers = [
   'adkwai', 'advideo', 'ad-video', '/ad/', 'ggad', 'advert', 'admaster', '/ads/',
 ];
 
-bool looksLikeAdUrl(String url) =>
-    playbackAdUrlMarkers.any(url.toLowerCase().contains);
+bool looksLikeAdUrl(String url, {String? type}) {
+  if (isProgressiveMp4Type(mediaTypeForUrl(url, type: type))) {
+    final media = Uri.tryParse(url);
+    final host = media?.host.toLowerCase() ?? '';
+    return media?.path.toLowerCase().contains('/advideolp/') == true ||
+        playbackAdHosts.any((domain) => host == domain || host.endsWith('.$domain'));
+  }
+  return playbackAdUrlMarkers.any(url.toLowerCase().contains);
+}
 
 /// 从任意文本里扫出媒体地址（兜底用）
 List<String> scanMedia(String text) {
@@ -319,6 +324,8 @@ List<String> scanMedia(String text) {
 /// 规则：URL decode 后逐个检查 query 参数值，命中 `.m3u8`/`.mp4` 即取出；
 /// 没有命中则原样返回（调用方据此判断是否解出了东西）。
 String decodeVideoSource(String iframeUrl) {
+  final address = Uri.tryParse(iframeUrl);
+  if (address != null && mediaTypeForPath(address) != null) return iframeUrl;
   final decoded = Uri.decodeFull(iframeUrl);
   final re = RegExp(
     r'(https?://.*?\.m3u8)|(https?://.*?\.mp4)',
@@ -352,8 +359,10 @@ bool keepsMediaUrl(KazumiRule rule) =>
 bool isDirectVideoSource(String name) =>
     const {'moonci', 'moonic', 'xfdmnext'}.contains(name.toLowerCase());
 
+const hlsMediaType = 'application/x-mpegURL';
+
 String? mediaTypeForPath(Uri url) => switch (url.path.toLowerCase().split('.').last) {
-  'm3u8' => 'application/x-mpegURL',
+  'm3u8' => hlsMediaType,
   'mp4' || 'm4v' => 'video/mp4',
   'mov' => 'video/quicktime',
   'webm' => 'video/webm',
@@ -361,6 +370,29 @@ String? mediaTypeForPath(Uri url) => switch (url.path.toLowerCase().split('.').l
   'flv' => 'video/x-flv',
   _ => null,
 };
+
+String? mediaTypeForUrl(String url, {String? type}) {
+  final mime = type?.split(';').first.trim().toLowerCase();
+  if (mime?.contains('mpegurl') == true) return hlsMediaType;
+  final uri = Uri.tryParse(url);
+  final pathType = uri == null ? null : mediaTypeForPath(uri);
+  if (pathType == hlsMediaType) return pathType;
+  if (mime?.startsWith('video/') == true && mime != 'video/mp4') return mime;
+  if (pathType != null) return pathType;
+  if (mime == 'video/mp4') return mime;
+
+  // Older player URLs can carry the playlist address as a query parameter.
+  final lower = url.toLowerCase();
+  if (lower.contains('.m3u8') ||
+      lower.contains('mime=m3u8') ||
+      lower.contains('format=m3u8')) {
+    return hlsMediaType;
+  }
+  return null;
+}
+
+bool isProgressiveMp4Type(String? type) =>
+    const {'video/mp4', 'video/x-m4v', 'video/quicktime'}.contains(type);
 
 /// Media paths and signed query values can both contain an extra escape layer.
 String normalizeMediaUrl(String url) {
@@ -548,7 +580,7 @@ class DirectHttpResolver {
         if (u2.startsWith('http') && looksLikeMedia(u2) && !_isNoise(u2)) {
           return ResolvedStream(
             url: u2,
-            type: u2.contains('.m3u8') ? 'application/x-mpegURL' : 'video/mp4',
+            type: mediaTypeForUrl(u2) ?? 'video/mp4',
             headers: _headersFor(u2, referer),
             via: '二级播放页配置',
           );
@@ -563,7 +595,7 @@ class DirectHttpResolver {
       if (hits.isNotEmpty) {
         return ResolvedStream(
           url: hits.first,
-          type: hits.first.contains('.m3u8') ? 'application/x-mpegURL' : 'video/mp4',
+          type: mediaTypeForUrl(hits.first) ?? 'video/mp4',
           headers: _headersFor(hits.first, referer),
           via: '二级播放页直链',
         );
@@ -661,7 +693,7 @@ class DirectHttpResolver {
           if (looksLikeMedia(u)) {
             return ResolvedStream(
               url: u,
-              type: u.contains('.m3u8') ? 'application/x-mpegURL' : 'video/mp4',
+              type: mediaTypeForUrl(u) ?? 'video/mp4',
               headers: _headersFor(u, referer),
               via: isEnc
                   ? '播放页配置（加密流，播放器自动解密）'
@@ -716,7 +748,7 @@ class DirectHttpResolver {
       if (filtered.isNotEmpty) {
         return ResolvedStream(
           url: filtered.first,
-          type: filtered.first.contains('.m3u8') ? 'application/x-mpegURL' : 'video/mp4',
+          type: mediaTypeForUrl(filtered.first) ?? 'video/mp4',
           headers: _headersFor(filtered.first, referer),
           via: '页面内直链',
         );
@@ -727,7 +759,7 @@ class DirectHttpResolver {
       if (v != null && v.isNotEmpty && !_isNoise(v)) {
         return ResolvedStream(
           url: v,
-          type: v.contains('.m3u8') ? 'application/x-mpegURL' : 'video/mp4',
+          type: mediaTypeForUrl(v) ?? 'video/mp4',
           headers: _headersFor(v, referer),
           via: '页面变量',
         );
@@ -895,10 +927,12 @@ class DirectHttpResolver {
       });
       final m = RegExp(r"""Vurl["']?\s*[:=]\s*["']([^"']+)["']""").firstMatch(html);
       final u = m?.group(1)?.trim();
-      if (u != null && u.toLowerCase().contains('.m3u8')) return u;
-      // 兜底：页面里任意一条 m3u8
-      final m2 = RegExp(r"""https?://[^\s"'<>]+\.m3u8[^\s"'<>]*""").firstMatch(html);
-      return m2?.group(0);
+      if (u != null && mediaTypeForUrl(u) == hlsMediaType) return u;
+      // MP4 search parameters may mention a playlist.
+      for (final media in scanMedia(html)) {
+        if (mediaTypeForUrl(media) == hlsMediaType) return media;
+      }
+      return null;
     } catch (_) {
       return null;
     }
@@ -936,9 +970,7 @@ class DirectHttpResolver {
         if (decoded != src && looksLikeMedia(decoded) && !_isNoise(decoded)) {
           return ResolvedStream(
             url: decoded,
-            type: decoded.contains('.m3u8')
-                ? 'application/x-mpegURL'
-                : 'video/mp4',
+            type: mediaTypeForUrl(decoded) ?? 'video/mp4',
             headers: _headersFor(decoded, referer),
             via: 'legacy iframe 直链',
           );
@@ -957,9 +989,7 @@ class DirectHttpResolver {
         if (decoded != src && looksLikeMedia(decoded) && !_isNoise(decoded)) {
           return ResolvedStream(
             url: decoded,
-            type: decoded.contains('.m3u8')
-                ? 'application/x-mpegURL'
-                : 'video/mp4',
+            type: mediaTypeForUrl(decoded) ?? 'video/mp4',
             headers: _headersFor(decoded, referer),
             via: 'legacy JS 变量直链',
           );
@@ -1146,7 +1176,7 @@ class PlayResolver {
           timeout: budget,
         );
         if (!s.isEmpty) {
-          if (looksLikeAdUrl(s.url)) {
+          if (looksLikeAdUrl(s.url, type: s.type)) {
             _traceRejectedMedia('webview', target, s.url);
             onAd(s.url);
             continue;
@@ -1345,10 +1375,10 @@ class PlayResolver {
     final direct = Uri.tryParse(episodeUrl);
     if (rule.usesApiChapter && direct != null &&
         const {'http', 'https'}.contains(direct.scheme) &&
-        direct.host.isNotEmpty && direct.userInfo.isEmpty &&
-        !looksLikeAdUrl(episodeUrl)) {
+        direct.host.isNotEmpty && direct.userInfo.isEmpty) {
       final type = mediaTypeForPath(direct);
-      if (type != null) {
+      if (type != null &&
+          (isProgressiveMp4Type(type) || !looksLikeAdUrl(episodeUrl, type: type))) {
         return ResolvedStream(
           url: episodeUrl,
           type: type,
@@ -1367,7 +1397,7 @@ class PlayResolver {
       try {
         final hit = await _http.tryLegacyResolve(episodeUrl, referer, cookie: rule.cookie);
         if (hit != null && !hit.isEmpty && !refreshDownload) {
-          if (looksLikeAdUrl(hit.url)) {
+          if (looksLikeAdUrl(hit.url, type: hit.type)) {
             _traceRejectedMedia('legacy', episodeUrl, hit.url);
           } else {
             kLog('[Resolver] legacy HTTP 命中: ${hit.url}');
@@ -1447,7 +1477,7 @@ class PlayResolver {
     // 7sefun 都命中 v1.adkwai.com 的 .mp4）。这类地址能播但播的是广告，
     // 不能当命中 → 判为广告后继续走浏览器解析找真正的正片地址。
     if (httpHit != null && !httpHit!.isEmpty) {
-      if (looksLikeAdUrl(httpHit!.url)) {
+      if (looksLikeAdUrl(httpHit!.url, type: httpHit!.type)) {
         _traceRejectedMedia('http', episodeUrl, httpHit!.url);
         kLog('[Resolver] 纯HTTP命中的是广告地址，弃用: ${httpHit!.url}');
       } else if (!refreshDownload) {
@@ -1477,11 +1507,11 @@ class PlayResolver {
           pageHtml: _http._loadIosPlayerPage(iframeUrl, episodeUrl,
               timeout: const Duration(seconds: 2)),
         );
-        if (hit != null && !looksLikeAdUrl(hit.url)) return hit;
+        if (hit != null && !looksLikeAdUrl(hit.url, type: hit.type)) return hit;
       }
       final direct = loadPageOnce ? null : await _http.m3u8FromIframePage(iframeUrl, referer);
       if (direct != null &&
-          direct.toLowerCase().contains('.m3u8')) {
+          mediaTypeForUrl(direct) == hlsMediaType) {
         if (looksLikeAdUrl(direct)) {
           _traceRejectedMedia('iframe', iframeUrl, direct);
         } else {
@@ -1555,9 +1585,7 @@ class PlayResolver {
           kLog('[Resolver] 原生嗅探命中: $hit（${swNative.elapsedMilliseconds}ms）');
           return ResolvedStream(
             url: hit,
-            type: hit.toLowerCase().contains('.m3u8')
-                ? 'application/x-mpegURL'
-                : 'video/mp4',
+            type: mediaTypeForUrl(hit) ?? 'video/mp4',
             headers: {if (referer.isNotEmpty) 'Referer': referer},
             via: '原生嗅探',
             manualPageUrl: manual,

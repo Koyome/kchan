@@ -170,6 +170,9 @@ class AndroidWebViewResolver implements WebViewResolver {
       debugPrint('[WebView解析] $s');
     }
 
+    String? mediaType(String url) =>
+        hlsUrls.contains(url) ? hlsMediaType : mediaTypeForUrl(url);
+
     ResolvedStream? pickBest() {
       if (found.isEmpty) return null;
       final headers = forwardRequestHeaders
@@ -177,7 +180,7 @@ class AndroidWebViewResolver implements WebViewResolver {
           : const <String, String>{};
       if (preferHls) {
         for (final u in found) {
-          if (hlsUrls.contains(u) || u.toLowerCase().contains('.m3u8')) {
+          if (mediaType(u) == hlsMediaType) {
             return ResolvedStream(
               url: u,
               type: 'application/x-mpegURL',
@@ -188,15 +191,13 @@ class AndroidWebViewResolver implements WebViewResolver {
         }
       }
       final u = preferHls ? found.first : found.firstWhere(
-        (u) => !hlsUrls.contains(u) && !u.toLowerCase().contains('.m3u8'),
+        (u) => mediaType(u) != hlsMediaType,
         orElse: () => found.first,
       );
       return ResolvedStream(
         url: u,
         headers: headers,
-        type: hlsUrls.contains(u) || u.toLowerCase().contains('.m3u8')
-            ? 'application/x-mpegURL'
-            : 'video/mp4',
+        type: mediaType(u) ?? 'video/mp4',
         via: 'WebView 截获',
       );
     }
@@ -265,7 +266,8 @@ class AndroidWebViewResolver implements WebViewResolver {
         var full = absUrl(piece.trim(), base);
         final uri = Uri.tryParse(full);
         if (uri == null || !['http', 'https'].contains(uri.scheme) ||
-            uri.host.isEmpty || looksLikeAdUrl(full)) {
+            uri.host.isEmpty ||
+            looksLikeAdUrl(full, type: fromContentSniff ? hlsMediaType : null)) {
           continue;
         }
         if (fromContentSniff) {
@@ -382,7 +384,7 @@ class AndroidWebViewResolver implements WebViewResolver {
               if (page?.origin != expected.origin || page?.path != expected.path ||
                   media == null || !['http', 'https'].contains(media.scheme) ||
                   media.host.isEmpty || media.userInfo.isNotEmpty ||
-                  looksLikeAdUrl(media.toString()) || completer.isCompleted) return;
+                  looksLikeAdUrl(media.toString(), type: hit['type'] as String?) || completer.isCompleted) return;
               completer.complete(ResolvedStream(
                 url: media.toString(),
                 type: hit['type'] == 'application/x-mpegURL'
@@ -645,7 +647,8 @@ const String kazumiSniffScript = r'''
         if (u.indexOf('http') !== 0) {
           try { u = new URL(u, location.href).href; } catch(e){ continue; }
         }
-        reportM3U8(u);
+        if (/\.m3u8$/i.test(u.split(/[?#]/, 1)[0])) reportM3U8(u);
+        else reportUrl(u);
         hit++;
       }
     }catch(e){}

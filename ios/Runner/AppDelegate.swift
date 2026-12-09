@@ -169,7 +169,8 @@ import WebKit
     }
     resolver?.finish(FlutterError(code: "cancelled", message: "解析已取消", details: nil))
     let session = PlaybackWebView(id: id, script: script, scan: scan,
-                                  adUrlMarkers: args["adUrlMarkers"] as? [String] ?? []) { [weak self] value in
+                                  adUrlMarkers: args["adUrlMarkers"] as? [String] ?? [],
+                                  adHosts: args["adHosts"] as? [String] ?? []) { [weak self] value in
       if self?.resolver?.id == id { self?.resolver = nil }
       result(value)
     }
@@ -453,6 +454,7 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
   let id: Int
   private let scan: String
   private let adUrlMarkers: [String]
+  private let adHosts: [String]
   private let webView: WKWebView
   private var xfdmPath: String?
   private var startsOnMoonci = false
@@ -466,10 +468,12 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
   private var timer: Timer?
   private var deadline: DispatchWorkItem?
 
-  init(id: Int, script: String, scan: String, adUrlMarkers: [String], reply: @escaping FlutterResult) {
+  init(id: Int, script: String, scan: String, adUrlMarkers: [String], adHosts: [String],
+       reply: @escaping FlutterResult) {
     self.id = id
     self.scan = scan
     self.adUrlMarkers = adUrlMarkers
+    self.adHosts = adHosts
     self.reply = reply
     let configuration = WKWebViewConfiguration()
     configuration.allowsInlineMediaPlayback = true
@@ -604,7 +608,8 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
     if let playerOrigin { sefunNavigationOrigin = playerOrigin }
     if let http = response.response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
        !startsOnSefun || sefunNavigationOrigin != nil,
-       let url = http.url, hls || mediaType.hasPrefix("video/"), acceptsMedia(url, hls: hls) {
+       let url = http.url, hls || mediaType.hasPrefix("video/"),
+       acceptsMedia(url, hls: hls, mediaType: mediaType) {
       decisionHandler(.cancel)
       report(url, referer: startsOnSefun ? sefunNavigationOrigin : webView.url,
              hls: hls, mediaType: mediaType, verified: true)
@@ -730,7 +735,8 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
         .compactMap { networkURL($0.value, relativeTo: page) }
       for candidate in candidates {
         let path = candidate.path.lowercased()
-        if message.name == "KChanM3U8" || path.hasSuffix(".m3u8") || path.hasSuffix(".mp4") {
+        if message.name == "KChanM3U8" || path.hasSuffix(".m3u8") ||
+           [".mp4", ".m4v", ".mov"].contains(where: path.hasSuffix) {
           if report(candidate, referer: sefunReferer ?? page,
                     hls: message.name == "KChanM3U8" || path.hasSuffix(".m3u8")) { return }
         }
@@ -738,11 +744,19 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
     }
   }
 
-  private func acceptsMedia(_ url: URL, hls: Bool) -> Bool {
+  private func acceptsMedia(_ url: URL, hls: Bool, mediaType: String?) -> Bool {
     guard networkURL(url.absoluteString) != nil else { return false }
     let path = url.path.lowercased()
     guard hls || (!path.hasSuffix(".m4s") && url.lastPathComponent.lowercased() != "init.mp4")
     else { return false }
+    let isMP4 = !hls && !path.hasSuffix(".m3u8") &&
+      (["video/mp4", "video/x-m4v", "video/quicktime"].contains(mediaType ?? "") ||
+        [".mp4", ".m4v", ".mov"].contains(where: path.hasSuffix))
+    if isMP4 {
+      let host = url.host?.lowercased() ?? ""
+      return !path.contains("/advideolp/") &&
+        !adHosts.contains { host == $0 || host.hasSuffix("." + $0) }
+    }
     let address = url.absoluteString.lowercased()
     return !adUrlMarkers.contains(where: address.contains) &&
       !["/banner/", "/sponsor/"].contains(where: path.contains)
@@ -752,7 +766,7 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
                                          mediaType: String? = nil,
                                          verified: Bool = false, videoElement: Bool = false,
                                          issued: Bool = false, expiresAtMs: Int? = nil) -> Bool {
-    guard acceptsMedia(url, hls: hls) else { return false }
+    guard acceptsMedia(url, hls: hls, mediaType: mediaType) else { return false }
     var result: [String: Any] = [
       "url": url.absoluteString, "referer": referer?.absoluteString ?? "",
       "hls": hls, "type": hls ? "application/x-mpegURL" : (mediaType ?? "video/mp4"),

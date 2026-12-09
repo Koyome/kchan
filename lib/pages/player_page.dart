@@ -1214,7 +1214,10 @@ class _PlayerPageState extends State<PlayerPage> {
         (widget.offline || !_isMobile || rule == null || (pageUrl ?? '').isEmpty)) {
       var started = false;
       try {
-        started = await _startPlayback(PlayInfo(url: savedUrl));
+        started = await _startPlayback(PlayInfo(
+          url: savedUrl,
+          type: mediaTypeForUrl(savedUrl) ?? 'video/mp4',
+        ));
       } catch (_) {
         if (!_isMobile) rethrow;
       }
@@ -1842,7 +1845,10 @@ class _PlayerPageState extends State<PlayerPage> {
   PlayInfo? _currentInfo;
 
   Future<bool> _startPlaybackInternal(PlayInfo info, {required String via}) async {
-    if (!widget.offline && Store.settings.adFilterEnabled && looksLikeAdUrl(info.url)) {
+    if (!widget.offline &&
+        Store.settings.adFilterEnabled &&
+        !info.isProgressiveMp4 &&
+        looksLikeAdUrl(info.url, type: info.type)) {
       final host = Uri.tryParse(info.url)?.host ?? '';
       if (host.isNotEmpty) {
         Store.adRemovals.record(_adLabel, AdRemoval(host, const [], 0, rejectedMedia: 1));
@@ -3060,7 +3066,7 @@ class _PlayerPageState extends State<PlayerPage> {
         info.url,
         info.headers,
         isHls: info.isHls,
-        isMp4: _isIos && info.isProgressiveMp4,
+        isMp4: info.isProgressiveMp4,
         adLabel: adLabel,
       );
       if (handle.proxied || !requireFilteredHls) return handle;
@@ -4601,7 +4607,7 @@ class _PlayerPageState extends State<PlayerPage> {
       return MediaCache.instance.prewarmFile(
         handle.directUrl,
         headers,
-        isMp4: sefun,
+        isMp4: true,
         maxBytes: sefun ? MediaCache.capBytes : 400 * 1024 * 1024,
         maxSpeed: 1024 * 1024,
       );

@@ -292,10 +292,14 @@ container.mp4
           await _send(r, bytes.sublist(24));
         }
       };
+      final url = base.resolve('ad/direct.mp4?preview=sample.m3u8&token=a%252Fb');
+      final stream = ResolvedStream(url: url.toString());
+      expect(stream.isHls, isFalse);
       final progress = <OfflineProgress>[];
       final pack = await OfflineMedia(
         progress.add,
-      ).save(base.resolve('direct.mp4'), const {}, storage, hls: false);
+      ).save(url, const {}, storage, hls: stream.isHls);
+      expect(pack.removedAds, 0);
       expect(calls, 2);
       expect(progress.last.bytes, bytes.length);
       expect(progress.last.totalBytes, bytes.length);
@@ -645,7 +649,7 @@ missing.ts
       request,
       request.uri.path == '/media' ? movie : utf8.encode('broken'),
     );
-    final good = base.resolve('/media').toString();
+    final good = base.resolve('/media?preview=sample.m3u8&tag=advert').toString();
     final broken = base.resolve('/broken').toString();
 
     final first = await cache.prepare(good, const {}, isMp4: true);
