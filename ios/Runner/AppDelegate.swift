@@ -461,6 +461,8 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
   private var pageHTTPError: (source: String, status: Int)?
   private var startsOnSefun = false
   private var sefunNavigationOrigin: URL?
+  private var sefunEntry: URLRequest?
+  private var triedSefunLmm = false
   private var userAgent = ""
   private var reply: FlutterResult?
   private var timer: Timer?
@@ -501,6 +503,7 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
     var request = URLRequest(url: url)
     if startsOnSefun { request.cachePolicy = .reloadIgnoringLocalCacheData }
     if let referer { request.setValue(referer.absoluteString, forHTTPHeaderField: "Referer") }
+    if startsOnSefun { sefunEntry = request }
     webView.load(request)
     if !scan.isEmpty {
       timer = Timer.scheduledTimer(withTimeInterval: 1.25, repeats: true) { [weak self] _ in
@@ -556,7 +559,16 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
 
   private func navigationFailed(_ error: Error) {
     guard (error as NSError).code != NSURLErrorCancelled else { return }
+    if restoreSefunEntry() { return }
     finish(FlutterError(code: "navigation_failed", message: "播放页加载失败", details: nil))
+  }
+
+  private func restoreSefunEntry() -> Bool {
+    guard triedSefunLmm, !startsOnSefun, let entry = sefunEntry else { return false }
+    sefunEntry = nil
+    startsOnSefun = true
+    webView.load(entry)
+    return true
   }
 
   private static func isXfdmEpisode(_ url: URL) -> Bool {
@@ -598,6 +610,12 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
 
   func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
                decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+    if response.isForMainFrame, let http = response.response as? HTTPURLResponse,
+       http.statusCode >= 400, triedSefunLmm, !startsOnSefun, sefunEntry != nil {
+      decisionHandler(.cancel)
+      _ = restoreSefunEntry()
+      return
+    }
     let mediaType = response.response.mimeType?.lowercased() ?? ""
     let hls = mediaType.contains("mpegurl")
     let playerOrigin = startsOnSefun ? Self.sefunPlayerOrigin(response.response.url) : nil
@@ -663,6 +681,25 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
     let sefunReferer = startsOnSefun && origin.host.lowercased() == frameURL?.host?.lowercased()
       ? Self.sefunPlayerOrigin(frameURL) : nil
     if message.name == "KChanMedia", let media = message.body as? [String: Any] {
+      if startsOnSefun, !triedSefunLmm, frame.isMainFrame,
+         let requested = sefunEntry?.url, let frameURL,
+         origin.host.lowercased() == requested.host?.lowercased(),
+         frameURL.path == requested.path,
+         let player = networkURL(media["sefunLmm"] as? String),
+         player.scheme == "https", player.port == nil || player.port == 443,
+         player.host?.lowercased() == "www.lmm21.com",
+         Self.sefunPlayerOrigin(player) != nil {
+        triedSefunLmm = true
+        startsOnSefun = false
+        pageHTTPError = nil
+        pendingMedia?.cancel()
+        pendingMedia = nil
+        pendingVideoElement = false
+        var request = URLRequest(url: player)
+        request.setValue(frameURL.absoluteString, forHTTPHeaderField: "Referer")
+        webView.load(request)
+        return
+      }
       let xfdm = media["xfdmPlayback"] as? Bool == true || media["xfdmStatus"] != nil
       var referer = page
       if startsOnSefun {

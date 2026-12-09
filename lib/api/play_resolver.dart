@@ -1273,7 +1273,7 @@ class PlayResolver {
       refreshDownload: refreshDownload,
     );
     if (_cancelled) return const ResolvedStream(url: '');
-    final stream = _sanitizeReferer(raw);
+    final stream = sanitizeMediaReferer(raw);
     if (!stream.isEmpty) {
       rememberPlaybackFormat(rule.name,
           mp4: !stream.isHls &&
@@ -1293,7 +1293,7 @@ class PlayResolver {
   /// 但对这类「反 Referer」CDN 反而致命 —— mpv 拿到地址后 Failed to open，
   /// 然后触发同源重试 → 又解析 → 又 404 → 死循环。
   /// 这里在返回给播放器之前把 Referer 剥掉。
-  static ResolvedStream _sanitizeReferer(ResolvedStream s) {
+  static ResolvedStream sanitizeMediaReferer(ResolvedStream s) {
     if (s.isEmpty) return s;
     final host = Uri.tryParse(s.url)?.host.toLowerCase() ?? '';
     if (host.isEmpty) return s;
