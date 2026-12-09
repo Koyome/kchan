@@ -246,6 +246,27 @@ void main() {
   );
 
   test(
+    'keeps the verified Tencent video URL with its CDN-compatible headers',
+    () async {
+      const cdnUrl =
+          'https://groupvideo.photo.qq.com/media/episode?token=p%252Fq';
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'cancel') return null;
+        return {
+          'url': cdnUrl,
+          'type': 'video/mp4',
+          'verified': true,
+          'referer': referer,
+          'userAgent': 'fixture-browser',
+        };
+      });
+      final stream = await IosWebViewResolver().resolve(page);
+      expect(stream.mediaUrl, cdnUrl);
+      expect(stream.headers, {'User-Agent': 'fixture-browser'});
+    },
+  );
+
+  test(
     'keeps the actual non-HLS format and resolves MOV API results directly',
     () async {
       messenger.setMockMethodCallHandler(channel, (call) async {

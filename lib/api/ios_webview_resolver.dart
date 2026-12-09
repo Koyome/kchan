@@ -248,7 +248,7 @@ class IosWebViewResolver implements WebViewResolver {
             'timeoutMs': timeout.inMilliseconds,
             'adUrlMarkers': playbackAdUrlMarkers,
             'startScript': [
-              if (sefun) ...[_sefunDelegate, sefunMediaScript],
+              if (sefun) sefunMediaScript,
               xfdmWebPlaybackScript,
               _mediaResponses,
               _mediaElements,
@@ -310,30 +310,6 @@ class IosWebViewResolver implements WebViewResolver {
       await _cancelRequest(request);
     }
   }
-
-  // Some episodes publish a normal LMM player in their MacCMS configuration.
-  // Use the configuration already loaded by WebKit.
-  static const _sefunDelegate = r'''
-(() => {
-  if (window !== window.top ||
-      !['www.7sefun.top', '7sefun.top'].includes(location.hostname)) return;
-  document.addEventListener('DOMContentLoaded', () => {
-    const config = window.player_aaaa;
-    if (String(config?.from).toLowerCase() !== 'lmm' ||
-        typeof config.url !== 'string') return;
-    try {
-      const mode = String(config.encrypt || '0');
-      const raw = mode === '2' ? decodeURIComponent(atob(config.url))
-        : mode === '1' ? decodeURIComponent(config.url) : config.url;
-      const url = new URL(raw);
-      if (url.origin === 'https://www.lmm21.com' && !url.username && !url.password &&
-          /^\/play\/\d+_\d+_\d+\.html$/.test(url.pathname)) {
-        KChanMedia.postMessage({sefunLmm: url.href});
-      }
-    } catch (_) {}
-  }, {once: true});
-})();
-''';
 
   Future<void> close() async {
     _closed = true;
