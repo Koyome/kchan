@@ -450,7 +450,6 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
       unawaited(_vc.waitUntilFirstFrameRendered.then<void>((_) {
         if (_disposed) return;
         _firstVideoOutput = true;
-        notifyListeners();
       }, onError: (Object error) {
         if (!_disposed) kLog('[播放器] 视频输出未就绪：$error');
       }));
@@ -984,15 +983,17 @@ class FvpHandle extends ChangeNotifier implements VideoHandle {
     // 【v2.1.12 · 真机实测】fvp 有可能在初始化后就开始出声，
     // 而我们的界面此时还停在「解析中」—— 用户先听到声音、后看到画面。
     // 这里强制先停住，等界面切到播放态后由 UI 调 play()。
-    try {
-      await _c.pause();
-    } catch (_) {}
+    if (_c.value.isPlaying) {
+      try {
+        await _c.pause();
+      } catch (_) {}
+    }
     if (_c.value.position > Duration.zero) {
       try {
         await _c.seekTo(Duration.zero);
       } catch (_) {}
     }
-    kLog('[播放器] fvp 已就绪（已暂停，等待界面切到播放态）');
+    kLog('[播放器] video_player 已就绪');
   }
 
   @override

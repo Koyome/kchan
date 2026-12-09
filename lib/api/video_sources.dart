@@ -38,7 +38,7 @@ import 'package:http/io_client.dart';
 
 import 'kazumi_rules.dart';
 import 'diag_log.dart' show kLog;
-import 'play_resolver.dart' show gateAwareGet, jsGateHook;
+import 'play_resolver.dart' show gateAwareGet, jsGateHook, mediaTypeForPath;
 import 'source_groups.dart';
 import 'source_health.dart';
 
@@ -292,6 +292,15 @@ class PlayInfo {
       (urlIsCanonical
           ? Uri.tryParse(url)?.path.toLowerCase().endsWith('.m3u8') == true
           : url.toLowerCase().contains('.m3u8'));
+
+  bool get isProgressiveMp4 {
+    if (isHls) return false;
+    final address = Uri.tryParse(url);
+    final mime = type.split(';').first.trim().toLowerCase();
+    final pathType = address == null ? null : mediaTypeForPath(address);
+    final format = mime == 'video/mp4' ? (pathType ?? mime) : mime;
+    return const {'video/mp4', 'video/x-m4v', 'video/quicktime'}.contains(format);
+  }
 }
 
 // ───────────────────────── 抽象接口 ─────────────────────────

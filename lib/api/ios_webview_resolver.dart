@@ -178,31 +178,53 @@ class IosWebViewResolver implements WebViewResolver {
       );
     }
     final mime = response.headers.contentType?.mimeType.toLowerCase() ?? '';
-    var hls = mime.contains('mpegurl');
-    var mp4 = mime == 'video/mp4';
-    if (!hls && !mp4) {
+    String? type = mime.contains('mpegurl')
+        ? 'application/x-mpegURL'
+        : mime.startsWith('video/')
+        ? mime
+        : null;
+    if (type == null) {
       final bytes = <int>[];
       await for (final chunk in response) {
         bytes.addAll(chunk.take(12 - bytes.length));
         if (bytes.length >= 12) break;
       }
       final prefix = ascii.decode(bytes, allowInvalid: true);
-      hls = prefix.startsWith('#EXTM3U');
-      mp4 = prefix.length >= 8 && prefix.substring(4, 8) == 'ftyp';
+      if (prefix.startsWith('#EXTM3U')) {
+        type = 'application/x-mpegURL';
+      } else if (prefix.length >= 8 && prefix.substring(4, 8) == 'ftyp') {
+        type = 'video/mp4';
+      } else if (bytes.length >= 4 &&
+          bytes[0] == 0x1a &&
+          bytes[1] == 0x45 &&
+          bytes[2] == 0xdf &&
+          bytes[3] == 0xa3) {
+        type = selected.path.toLowerCase().endsWith('.webm')
+            ? 'video/webm'
+            : 'video/x-matroska';
+      } else if (prefix.startsWith('FLV')) {
+        type = 'video/x-flv';
+      }
     }
-    if (!hls && !mp4) {
+    if (type == null) {
       throw PlatformException(
         code: 'direct_media_error',
         message: '媒体服务器未返回可播放的视频',
       );
     }
+    final redirectedExpiry = DateTime.now().millisecondsSinceEpoch + 45000;
+    final expires = stream.expiresAtMs;
     return ResolvedStream(
-      url: stream.url,
+      url: selected.toString(),
       urlIsCanonical: true,
-      type: hls ? 'application/x-mpegURL' : 'video/mp4',
+      type: type,
       headers: stream.headers,
       via: stream.via,
-      expiresAtMs: stream.expiresAtMs,
+      expiresAtMs:
+          selected == original ||
+              (expires != null && expires < redirectedExpiry)
+          ? expires
+          : redirectedExpiry,
     );
   }
 
@@ -245,7 +267,7 @@ class IosWebViewResolver implements WebViewResolver {
           .timeout(timeout + const Duration(seconds: 2));
       final media = result?['url'];
       final hls = result?['hls'] == true;
-      final mp4 = result?['type'] == 'video/mp4';
+      final mime = (result?['type'] as String?)?.toLowerCase();
       final page = result?['referer'];
       final ua = result?['userAgent'];
       final expiry = (result?['expiresAtMs'] as num?)?.toInt();
@@ -255,7 +277,10 @@ class IosWebViewResolver implements WebViewResolver {
           !['https', 'http'].contains(uri.scheme) ||
           uri.host.isEmpty ||
           uri.userInfo.isNotEmpty ||
-          (!hls && !mp4 && !isMediaUrl(uri.toString()))) {
+          (!hls &&
+              mime?.startsWith('video/') != true &&
+              mediaTypeForPath(uri) == null &&
+              !isMediaUrl(uri.toString()))) {
         throw const ResolveException('WKWebView 未取得可播放地址');
       }
       if (expiry != null &&
@@ -266,7 +291,11 @@ class IosWebViewResolver implements WebViewResolver {
       final stream = ResolvedStream(
         url: media as String,
         urlIsCanonical: true,
-        type: hls ? 'application/x-mpegURL' : 'video/mp4',
+        type: hls
+            ? 'application/x-mpegURL'
+            : mime?.startsWith('video/') == true
+            ? mime!
+            : mediaTypeForPath(uri) ?? 'video/mp4',
         headers: {
           if (page is String && page.isNotEmpty) 'Referer': page,
           if (ua is String && ua.isNotEmpty) 'User-Agent': ua,
@@ -302,12 +331,12 @@ class IosWebViewResolver implements WebViewResolver {
   // final CDN URL has no file extension. Inspect headers without reading bodies.
   static const _mediaResponses = r'''
 (() => {
-  function report(url, contentType) {
+  function report(url, contentType, redirected) {
     if (!url || !contentType) return;
     const type = contentType.split(';', 1)[0].trim().toLowerCase();
     if (type.endsWith('/mpegurl') || type.endsWith('/x-mpegurl') ||
-        type === 'application/vnd.apple.mpegurl' || type === 'video/mp4') {
-      KChanMedia.postMessage({url: url, type: type, verified: true});
+        type === 'application/vnd.apple.mpegurl' || type.startsWith('video/')) {
+      KChanMedia.postMessage({url, type, redirected, verified: true});
     }
   }
   const fetch = window.fetch;
@@ -317,8 +346,8 @@ class IosWebViewResolver implements WebViewResolver {
       response.then((result) => {
         try {
           const original = typeof args[0] === 'string' ? args[0] : args[0]?.url;
-          const url = original ? new URL(original, location.href).href : result.url;
-          if (result.ok) report(url, result.headers.get('Content-Type'));
+          const url = result.url || (original ? new URL(original, location.href).href : '');
+          if (result.ok) report(url, result.headers.get('Content-Type'), result.redirected);
         } catch (_) {}
       }, () => {});
       return response;
@@ -336,8 +365,9 @@ class IosWebViewResolver implements WebViewResolver {
       try {
         if (this.status >= 200 && this.status < 300) {
           const original = requests.get(this);
-          const url = original ? new URL(original, location.href).href : this.responseURL;
-          report(url, this.getResponseHeader('Content-Type'));
+          const requestUrl = original ? new URL(original, location.href).href : '';
+          const url = this.responseURL || requestUrl;
+          report(url, this.getResponseHeader('Content-Type'), !!requestUrl && url !== requestUrl);
         }
       } catch (_) {}
     }, {once: true});
@@ -358,16 +388,20 @@ class IosWebViewResolver implements WebViewResolver {
     let url;
     try { url = new URL(raw, location.href); } catch (_) { return; }
     if (!/^https?:$/.test(url.protocol) || url.username || url.password) return;
-    const contentType = video.getAttribute('type') ||
-        video.querySelector('source[src]')?.type || '';
-    const hls = /mpegurl/i.test(contentType) || /\.m3u8$/i.test(url.pathname);
+    const contentType = (video.getAttribute('type') ||
+        video.querySelector('source[src]')?.type || '').split(';', 1)[0].trim().toLowerCase();
+    const path = url.pathname.toLowerCase();
+    const formats = { mp4: 'video/mp4', m4v: 'video/mp4', mov: 'video/quicktime',
+                      webm: 'video/webm', mkv: 'video/x-matroska', flv: 'video/x-flv' };
+    const type = /mpegurl/i.test(contentType) || path.endsWith('.m3u8') ? 'application/x-mpegURL'
+      : contentType.startsWith('video/') ? contentType : formats[path.split('.').pop()];
     const verified = video.readyState >= HTMLMediaElement.HAVE_METADATA;
-    if (!verified && !hls && !/\.(mp4|m4v)$/i.test(url.pathname)) return;
+    if (!verified && !type) return;
     const key = url.href + ':' + verified;
     if (sent.get(video) === key) return;
     sent.set(video, key);
     KChanMedia.postMessage({
-      url: url.href, type: hls ? 'application/x-mpegURL' : 'video/mp4',
+      url: url.href, type: type || 'video/mp4',
       verified: verified, videoElement: true
     });
   };

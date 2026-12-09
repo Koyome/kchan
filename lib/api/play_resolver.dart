@@ -352,6 +352,16 @@ bool keepsMediaUrl(KazumiRule rule) =>
 bool isDirectVideoSource(String name) =>
     const {'moonci', 'moonic', 'xfdmnext'}.contains(name.toLowerCase());
 
+String? mediaTypeForPath(Uri url) => switch (url.path.toLowerCase().split('.').last) {
+  'm3u8' => 'application/x-mpegURL',
+  'mp4' || 'm4v' => 'video/mp4',
+  'mov' => 'video/quicktime',
+  'webm' => 'video/webm',
+  'mkv' => 'video/x-matroska',
+  'flv' => 'video/x-flv',
+  _ => null,
+};
+
 /// Media paths and signed query values can both contain an extra escape layer.
 String normalizeMediaUrl(String url) {
   if (!url.startsWith('http')) return url;
@@ -1160,14 +1170,9 @@ class PlayResolver {
     return null;
   }
 
-  /// 【v2.1.18 · 源站修复】已知坏掉的主机 → 可用主机。
-  ///
-  /// 实测 `www.sorani.net` 一律 **502 Bad Gateway**（不带 www 的 `sorani.net`
-  /// 正常返回 200），而规则里 episodePage 用的是 www —— 这就是 sorani
-  /// 「解析几乎必失败」的直接原因之一。上游规则更新会覆盖本地 JSON，
-  /// 所以这里再做一层运行时兜底，保证规则被覆盖后依然能用。
+  /// Sorani redirects its bare domain to www on mainland connections.
   static const Map<String, String> _hostFixups = {
-    'www.sorani.net': 'sorani.net',
+    'sorani.net': 'www.sorani.net',
   };
 
   /// 把已知坏主机替换成可用主机（对 URL 与 Referer 都适用）
@@ -1326,7 +1331,7 @@ class PlayResolver {
     bool download = false,
     bool refreshDownload = false,
   }) async {
-    // 【v2.1.18】坏主机修复（sorani 的 www 恒 502）
+    // Preserve the host serving Sorani's playback page.
     if (_cancelled) return const ResolvedStream(url: '');
     episodeUrl = applyHostFixup(episodeUrl);
     final referer = applyHostFixup(
@@ -1342,12 +1347,7 @@ class PlayResolver {
         const {'http', 'https'}.contains(direct.scheme) &&
         direct.host.isNotEmpty && direct.userInfo.isEmpty &&
         !looksLikeAdUrl(episodeUrl)) {
-      final path = direct.path.toLowerCase();
-      final type = path.endsWith('.m3u8')
-          ? 'application/x-mpegURL'
-          : path.endsWith('.mp4') || path.endsWith('.m4v')
-              ? 'video/mp4'
-              : path.endsWith('.webm') ? 'video/webm' : null;
+      final type = mediaTypeForPath(direct);
       if (type != null) {
         return ResolvedStream(
           url: episodeUrl,

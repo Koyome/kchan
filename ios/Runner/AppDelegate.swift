@@ -448,6 +448,7 @@ private final class GlassButton: NSObject, FlutterPlatformView {
 private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
   private static let channels = ["KChanM3U8", "KChanMedia", "KChanScan"]
   private static let sefunHosts = ["www.7sefun.top", "7sefun.top"]
+  private static let sefunLmmHosts = ["www.lmm21.com", "lmm21.com", "www.lmm85.com", "lmm85.com"]
   private static let moonciHosts = ["www.moonci.com", "moonci.com"]
   let id: Int
   private let scan: String
@@ -566,7 +567,10 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
   private static func sefunPlayerOrigin(_ page: URL?) -> URL? {
     guard let page, page.scheme == "https", page.port == nil || page.port == 443,
           let host = page.host?.lowercased() else { return nil }
+    let lmmEpisode = sefunLmmHosts.contains(host) &&
+      page.path.range(of: #"^/play/\d+_\d+_\d+\.html$"#, options: .regularExpression) != nil
     guard host == "dp.no3acg.com" ||
+          lmmEpisode ||
           (sefunHosts.contains(host) && page.path.hasPrefix("/addons/dp/player/"))
     else { return nil }
     return URL(string: "https://\(host)/")
@@ -600,9 +604,10 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
     if let playerOrigin { sefunNavigationOrigin = playerOrigin }
     if let http = response.response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
        !startsOnSefun || sefunNavigationOrigin != nil,
-       let url = http.url, hls || mediaType == "video/mp4", acceptsMedia(url, hls: hls) {
+       let url = http.url, hls || mediaType.hasPrefix("video/"), acceptsMedia(url, hls: hls) {
       decisionHandler(.cancel)
-      report(url, referer: startsOnSefun ? sefunNavigationOrigin : webView.url, hls: hls, verified: true)
+      report(url, referer: startsOnSefun ? sefunNavigationOrigin : webView.url,
+             hls: hls, mediaType: mediaType, verified: true)
     } else if response.isForMainFrame, let http = response.response as? HTTPURLResponse,
               let url = http.url, Self.isXfdmEpisode(url), http.statusCode >= 400 {
       decisionHandler(.cancel)
@@ -688,13 +693,16 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
         }
         referer = playerPage
       }
-      if let type = media["type"] as? String,
+      if let type = (media["type"] as? String)?.lowercased(),
          let url = networkURL(media["url"] as? String, relativeTo: referer),
-         type.contains("mpegurl") || type == "video/mp4" {
-        report(url, referer: referer, hls: type.contains("mpegurl"),
+         type.contains("mpegurl") || type.hasPrefix("video/") {
+        let redirected = media["redirected"] as? Bool == true
+        let expiry = xfdm ? media["expiresAtMs"] as? Int
+          : (redirected ? Int(Date().timeIntervalSince1970 * 1000) + 45000 : nil)
+        report(url, referer: referer, hls: type.contains("mpegurl"), mediaType: type,
                verified: media["verified"] as? Bool == true,
                videoElement: media["videoElement"] as? Bool == true,
-               issued: xfdm, expiresAtMs: xfdm ? media["expiresAtMs"] as? Int : nil)
+               issued: xfdm, expiresAtMs: expiry)
       }
       return
     }
@@ -733,12 +741,13 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
   }
 
   @discardableResult private func report(_ url: URL, referer: URL?, hls: Bool,
+                                         mediaType: String? = nil,
                                          verified: Bool = false, videoElement: Bool = false,
                                          issued: Bool = false, expiresAtMs: Int? = nil) -> Bool {
     guard acceptsMedia(url, hls: hls) else { return false }
     var result: [String: Any] = [
       "url": url.absoluteString, "referer": referer?.absoluteString ?? "",
-      "hls": hls, "type": hls ? "application/x-mpegURL" : "video/mp4",
+      "hls": hls, "type": hls ? "application/x-mpegURL" : (mediaType ?? "video/mp4"),
       "userAgent": userAgent, "verified": verified
     ]
     if let expiresAtMs { result["expiresAtMs"] = expiresAtMs }

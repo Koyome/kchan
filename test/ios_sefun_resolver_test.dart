@@ -6,6 +6,7 @@ import 'package:kchan/api/ios_webview_resolver.dart';
 import 'package:kchan/api/kazumi_rules.dart';
 import 'package:kchan/api/play_resolver.dart';
 import 'package:kchan/api/resolve_gate.dart';
+import 'package:kchan/api/video_sources.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -157,11 +158,12 @@ void main() {
   });
 
   test(
-    'rejects a JSON error body and keeps the verified MoonCI redirect entry',
+    'rejects a JSON error and plays the verified final MoonCI CDN URL directly',
     () async {
       const moon = 'https://www.moonci.com/player/';
       const from = 'https://www.moonci.com/anime/757/play/1-1.html';
       const signed = '/signed?token=a%252Fb';
+      const media = '/media?signature=cdn%252Fvalue';
       final requests = <String>[];
       cdn.listen((request) async {
         requests.add(request.uri.toString());
@@ -172,9 +174,12 @@ void main() {
         } else if (request.uri.path == '/signed') {
           request.response
             ..statusCode = HttpStatus.found
-            ..headers.set(HttpHeaders.locationHeader, '/media');
+            ..headers.set(HttpHeaders.locationHeader, media);
         } else {
+          expect(request.headers.value(HttpHeaders.rangeHeader), 'bytes=0-63');
+          request.response.statusCode = HttpStatus.partialContent;
           request.response.headers.contentType = ContentType('video', 'mp4');
+          request.response.headers.set('Content-Range', 'bytes 0-7/700');
           request.response.add(const [0, 0, 0, 8, 102, 116, 121, 112]);
         }
         await request.response.close();
@@ -188,9 +193,10 @@ void main() {
 
       final stream = await IosWebViewResolver().resolve(moon, referer: from);
       expect(loads, 2);
-      expect(requests, ['/invalid', signed, '/media']);
-      expect(stream.mediaUrl, base.resolve(signed).toString());
+      expect(requests, ['/invalid', signed, media]);
+      expect(stream.mediaUrl, base.resolve(media).toString());
       expect(stream.type, 'video/mp4');
+      expect(stream.expiresAtMs, isNotNull);
     },
   );
 
@@ -236,6 +242,50 @@ void main() {
       expect(loads, 1);
       expect(stream.mediaUrl, signed);
       expect(stream.urlForRule(rule), signed);
+    },
+  );
+
+  test(
+    'keeps the actual non-HLS format and resolves MOV API results directly',
+    () async {
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'cancel') return null;
+        return {...result('/video'), 'verified': true, 'type': 'video/webm'};
+      });
+      final stream = await IosWebViewResolver().resolve(page);
+      expect(stream.type, 'video/webm');
+      expect(
+        PlayInfo(url: stream.url, type: stream.type).isProgressiveMp4,
+        isFalse,
+      );
+      expect(
+        const PlayInfo(
+          url: 'https://media.example.test/file.FLv',
+        ).isProgressiveMp4,
+        isFalse,
+      );
+      expect(
+        const PlayInfo(
+          url: 'https://media.example.test/opaque?sign=a%252F',
+        ).isProgressiveMp4,
+        isTrue,
+      );
+      final clip = base.resolve('/clip.MOV?token=p%252Fq').toString();
+      final resolved =
+          await PlayResolver(
+            webview: IosWebViewResolver(),
+            iosPlayback: true,
+          ).resolveEpisode(
+            episodeUrl: clip,
+            rule: const KazumiRule(
+              api: '4',
+              name: 'fixture-api',
+              baseURL: 'https://media.example.test/',
+              chapterMode: 'api',
+            ),
+          );
+      expect(resolved.mediaUrl, clip);
+      expect(resolved.type, 'video/quicktime');
     },
   );
 }
