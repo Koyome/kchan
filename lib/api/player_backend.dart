@@ -1037,9 +1037,7 @@ class FvpHandle extends ChangeNotifier implements VideoHandle {
     }
   }
 
-  /// video_player(fvp) 是 ExoPlayer/Media3 的封装，没有暴露给上层调 GLSL 的通道，
-  /// 所以超分与亮度在这条兜底链上不可用 —— UI 会据此隐藏对应控件，
-  /// **绝不假装支持**（否则用户点了没反应，比没有更糟）。
+  /// The native renderer does not expose the shader pipeline used by Anime4K.
   @override
   bool get supportsSuperResolution => false;
 

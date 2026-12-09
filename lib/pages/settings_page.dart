@@ -18,6 +18,7 @@ import '../api/remote/remote_config.dart';
 import '../api/rule_update.dart';
 import '../api/source_groups.dart';
 import '../api/source_health.dart';
+import 'source_access_page.dart';
 import '../api/super_resolution.dart';
 import '../api/system_proxy.dart';
 import '../api/video_sources.dart';
@@ -1514,6 +1515,7 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Widget _sourceTile(VideoSource s, ColorScheme cs, {required bool active}) {
+    final access = useMobilePresentation ? sourceAccessLabel(s.name) : null;
     final latency = SourceHealth.latencyOf(s.name);
     final (status, statusColor) = switch ((s.supported, s.enabled, active)) {
       (false, _, _) => ('当前版本不支持', cs.onSurfaceVariant),
@@ -1569,6 +1571,12 @@ class _SettingsPageState extends State<SettingsPage> {
               ],
             ),
           ),
+          if (access != null)
+            IconButton(
+              tooltip: access,
+              onPressed: () => openSourceAccess(context, s.name, s.homepage),
+              icon: const Icon(Icons.language, size: 18),
+            ),
           Switch(
             value: s.enabled && s.supported,
             activeThumbColor: K.accent,

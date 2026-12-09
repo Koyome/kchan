@@ -60,6 +60,7 @@ String? _diagFilePath;
 /// 崩溃时会丢最后 ≤800ms 的日志 —— 这是可接受的取舍：真要看崩溃现场，
 /// [kchan_crash.log]（`main.dart` 的 `_syncDiag`）仍是纯同步写，不受影响。
 final List<String> _diagBuffer = <String>[];
+const int _diagFileLimit = 2 * 1024 * 1024;
 Timer? _diagFlushTimer;
 const int _kDiagBufferMax = 64;
 
@@ -77,7 +78,13 @@ void flushDiagLog() {
   final chunk = _diagBuffer.join();
   _diagBuffer.clear();
   try {
-    _diagFileSync?.writeStringSync(chunk);
+    final file = _diagFileSync;
+    if (file == null) return;
+    if (file.lengthSync() >= _diagFileLimit) {
+      file.truncateSync(0);
+      file.setPositionSync(0);
+    }
+    file.writeStringSync(chunk);
   } catch (_) {
     // 落盘失败静默忽略：日志永远不能拖垮业务
   }
@@ -104,6 +111,10 @@ void initDiagFileLog(String directory) {
     // 靠 flushDiagLog() 的批量写 + 关键点手动 flush 兼顾性能与留存。
     try {
       _diagFileSync = File(path).openSync(mode: FileMode.append);
+      if (_diagFileSync!.lengthSync() >= _diagFileLimit) {
+        _diagFileSync!.truncateSync(0);
+        _diagFileSync!.setPositionSync(0);
+      }
     } catch (_) {}
     _ensureFlushTimer();
   } catch (_) {

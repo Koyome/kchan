@@ -25,6 +25,7 @@ import 'api/child_process_manager.dart';
 import 'api/follow_updates.dart';
 import 'api/js_gate.dart';
 import 'api/kazumi_rules.dart';
+import 'api/media_cache.dart';
 import 'api/player_backend.dart' show initPlayerBackend;
 import 'api/play_resolver.dart' as resolver;
 import 'api/remote/remote_config.dart';
@@ -293,6 +294,9 @@ Future<void> _warmUpAfterFirstFrame() async {
   // 等第一帧真的画出来（而不是等一个固定延时）
   await WidgetsBinding.instance.endOfFrame;
   _syncDiag('first frame rendered');
+  if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
+    unawaited(MediaCache.instance.maintainDiskStorage());
+  }
 
   // ⓪ 远程配置（主题 + 补丁）。
   //

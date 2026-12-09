@@ -106,6 +106,24 @@ void main() {
     },
   );
 
+  test('reports a visible MiliMili login screen instead of waiting for media', () async {
+    const watch = 'https://milimili.moe/watch?ep=42';
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'cancel') return null;
+      expect(call.arguments['url'], watch);
+      expect(call.arguments['signInProbe'], contains('player-login-gate'));
+      loads++;
+      throw PlatformException(code: 'source_login_required');
+    });
+    await expectLater(
+      IosWebViewResolver().resolve(watch),
+      throwsA(isA<SourcePageException>().having(
+        (error) => error.message, 'message', milimiliSignInMessage,
+      )),
+    );
+    expect(loads, 1);
+  });
+
   test('surfaces a rate limit without reopening the player', () async {
     cdn.listen((request) async {
       request.response.statusCode = HttpStatus.tooManyRequests;

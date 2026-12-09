@@ -17,6 +17,41 @@ class PlaybackStallCheck {
   }
 }
 
+/// Allows another refresh after the replacement stream has played normally.
+class SameSourceRetry {
+  bool _used = false;
+  Duration? _position;
+  Duration _advance = Duration.zero;
+
+  bool get used => _used;
+
+  bool consume() {
+    if (_used) return false;
+    _used = true;
+    return true;
+  }
+
+  void reset() {
+    _used = false;
+    _position = null;
+    _advance = Duration.zero;
+  }
+
+  void observe(Duration position, {required bool active}) {
+    if (!_used) return;
+    final previous = _position;
+    _position = active ? position : null;
+    if (!active || previous == null) return;
+    final step = position - previous;
+    if (step <= Duration.zero || step > const Duration(seconds: 3)) return;
+    _advance += step;
+    if (_advance >= const Duration(seconds: 30)) reset();
+  }
+}
+
+bool playbackEndedEarly(Duration position, Duration duration) =>
+    duration - position > const Duration(seconds: 10);
+
 /// React to a playback event immediately. Null means another update is needed.
 /// Use this for a background seek without delaying the video surface.
 Future<bool> waitForPlaybackSignal(

@@ -170,7 +170,8 @@ import WebKit
     resolver?.finish(FlutterError(code: "cancelled", message: "解析已取消", details: nil))
     let session = PlaybackWebView(id: id, script: script, scan: scan,
                                   adUrlMarkers: args["adUrlMarkers"] as? [String] ?? [],
-                                  adHosts: args["adHosts"] as? [String] ?? []) { [weak self] value in
+                                  adHosts: args["adHosts"] as? [String] ?? [],
+                                  signInProbe: args["signInProbe"] as? String) { [weak self] value in
       if self?.resolver?.id == id { self?.resolver = nil }
       result(value)
     }
@@ -455,6 +456,7 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
   private let scan: String
   private let adUrlMarkers: [String]
   private let adHosts: [String]
+  private let signInProbe: String?
   private let webView: WKWebView
   private var xfdmPath: String?
   private var startsOnMoonci = false
@@ -469,11 +471,12 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
   private var deadline: DispatchWorkItem?
 
   init(id: Int, script: String, scan: String, adUrlMarkers: [String], adHosts: [String],
-       reply: @escaping FlutterResult) {
+       signInProbe: String?, reply: @escaping FlutterResult) {
     self.id = id
     self.scan = scan
     self.adUrlMarkers = adUrlMarkers
     self.adHosts = adHosts
+    self.signInProbe = signInProbe
     self.reply = reply
     let configuration = WKWebViewConfiguration()
     configuration.allowsInlineMediaPlayback = true
@@ -543,7 +546,21 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
     if !scan.isEmpty { webView.evaluateJavaScript(scan, completionHandler: nil) }
   }
 
-  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { probe() }
+  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    if let signInProbe, let page = webView.url, page.path == "/watch",
+       ["milimili.moe", "www.milimili.moe"].contains(page.host ?? "") {
+      webView.evaluateJavaScript(signInProbe) { [weak self] value, _ in
+        guard let self, self.webView.url == page else { return }
+        if value as? Bool == true {
+          self.finish(FlutterError(code: "source_login_required", message: nil, details: nil))
+        } else {
+          self.probe()
+        }
+      }
+      return
+    }
+    probe()
+  }
 
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
     finish(FlutterError(code: "terminated", message: "WKWebView 已停止", details: nil))
@@ -780,7 +797,11 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
       let candidate = result
       let job = DispatchWorkItem { [weak self] in self?.finish(candidate) }
       pendingMedia = job
-      DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(850), execute: job)
+      // The Dart media check is still required for these unverified URLs.
+      let progressiveVideo = videoElement && xfdmPath == nil && !hls &&
+        ["video/mp4", "video/x-m4v", "video/quicktime"].contains(mediaType ?? "")
+      DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(progressiveVideo ? 200 : 850),
+                                    execute: job)
     } else {
       finish(result)
     }

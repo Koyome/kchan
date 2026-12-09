@@ -140,13 +140,14 @@ class MediaCache {
   /// 播放列表就绪后是否自动高并发预取（测试里可关掉）
   static bool autoPrefetch = true;
 
-  /// 磁盘上限：2GB（约 6~8 集 1080p）。超出按 LRU 淘汰。
-  static const int capBytes = 2 * 1024 * 1024 * 1024;
+  /// 自动播放缓存超出上限时按最久未使用淘汰。
+  static const int capBytes = 512 * 1024 * 1024;
 
   HttpServer? _srv;
   Future<bool>? _starting;
   int _port = 0;
   Directory? _dir;
+  Future<Directory?>? _openingDirectory;
 
   final Map<String, _Target> _targets = {};
   final Map<String, String> _targetByKey = {};
@@ -209,18 +210,60 @@ class MediaCache {
 
   Future<Directory?> _ensureDir() async {
     if (_dir != null) return _dir;
+    return _openingDirectory ??= _openCacheDirectory().whenComplete(() {
+      _openingDirectory = null;
+    });
+  }
+
+  Future<Directory?> _openCacheDirectory() async {
     try {
-      final base = overrideDir ?? await getApplicationSupportDirectory();
-      final d = overrideDir != null
-          ? base
-          : Directory('${base.path}/media_cache');
-      if (!await d.exists()) await d.create(recursive: true);
-      _dir = d;
-      await _loadExisting(d);
-      return d;
+      final override = overrideDir;
+      final base = override ?? await getApplicationCacheDirectory();
+      final dir = override ?? Directory('${base.path}/media_cache');
+      if (!await dir.exists()) await dir.create(recursive: true);
+      await _loadExisting(dir);
+      _dir = dir;
+      return dir;
     } catch (e) {
       kLog('[缓存] 目录不可用（回退直连）: $e');
       return null;
+    }
+  }
+
+  static final _mediaCacheName = RegExp(
+    r'^(?:seg-[0-9a-f]{40}(?:\.len|\.part)?|tmp-\d+-seg-[0-9a-f]{40})$',
+  );
+
+  /// 回收旧版写入应用数据区的自动播放缓存。
+  Future<void> maintainDiskStorage() async {
+    try {
+      final dir = await _ensureDir();
+      if (dir == null) return;
+      await _evictIfNeeded();
+      if (overrideDir != null) return;
+
+      final support = await getApplicationSupportDirectory();
+      final legacy = Directory('${support.path}/media_cache');
+      if (legacy.absolute.path == dir.absolute.path ||
+          await FileSystemEntity.type(legacy.path, followLinks: false) !=
+              FileSystemEntityType.directory) {
+        return;
+      }
+      await for (final entry in legacy.list(followLinks: false)) {
+        if (entry is! File || !_mediaCacheName.hasMatch(_baseName(entry.path))) continue;
+        try {
+          await entry.delete();
+        } on FileSystemException {
+          // The next launch can retry a file still held open by the OS.
+        }
+      }
+      try {
+        await legacy.delete();
+      } on FileSystemException {
+        // Leave anything outside the managed filename set in place.
+      }
+    } catch (e) {
+      kLog('[缓存] 存储整理失败: $e');
     }
   }
 
@@ -241,9 +284,20 @@ class MediaCache {
       await for (final ent in d.list(followLinks: false)) {
         if (ent is! File) continue;
         final name = _baseName(ent.path);
-        if (!name.startsWith('seg-')) continue;
-        if (name.endsWith('.len') || name.endsWith('.part')) continue;
+        if (!_mediaCacheName.hasMatch(name)) continue;
         try {
+          if (name.startsWith('tmp-') || name.endsWith('.part')) {
+            await ent.delete();
+            continue;
+          }
+          if (name.endsWith('.len')) {
+            final key = name.substring(0, name.length - 4);
+            if (!await File('${d.path}/$key').exists()) {
+              await ent.delete();
+              _fileTotals.remove(key);
+            }
+            continue;
+          }
           final len = await ent.length();
           _have.add(name);
           _fileSizes[name] = len;
@@ -384,10 +438,7 @@ class MediaCache {
 
   String get baseLocalUrl => 'http://127.0.0.1:$_port';
 
-  /// 播放列表就绪后立刻开始高并发预取（用户要求：开场就要「缓存过半」）。
-  ///
-  /// 12 路并发直接怼满出口带宽；mpv 自己要的分片若正好在预取队列里，
-  /// 会走直连（`_proxySegment` 检测 `_inflight` 后不重复落盘），不会互相写坏。
+  /// 预取开头少量分片，给播放器的按需请求留出带宽。
   void _maybeStartPrefetch(String playlistId, {bool isVod = true}) {
     if (!enabled || !autoPrefetch || !isVod) return;
     if (!_prefetchStarted.add(playlistId)) return;
@@ -409,11 +460,9 @@ class MediaCache {
     final sw = Stopwatch()..start();
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 10)
-      ..maxConnectionsPerHost = 24;
-    // 上限：超长视频（实测有 2446 片 / 163 分钟）不整盘预取，
-    // 否则 2GB 缓存会被一部片子占满、把别的集全部 LRU 淘汰。
-    const maxSegments = 900;
-    const maxBytes = 900 * 1024 * 1024;
+      ..maxConnectionsPerHost = 2;
+    const maxSegments = 12;
+    const maxBytes = 32 * 1024 * 1024;
     var next = 0, bytes = 0, done = 0, fail = 0;
     Future<void> worker() async {
       while (true) {
@@ -438,7 +487,7 @@ class MediaCache {
     }
 
     try {
-      await Future.wait(List.generate(Platform.isWindows ? 3 : 16, (_) => worker()));
+      await Future.wait(List.generate(2, (_) => worker()));
     } catch (_) {}
     client.close(force: true);
     final st = segmentStats(playlistId);
@@ -843,6 +892,17 @@ class MediaCache {
   }
 
   final Map<String, _Playlist> _playlistMemo = {};
+
+  void invalidatePlaylist(String? playlistId) {
+    if (playlistId == null) return;
+    _playlistMemo.remove(playlistId);
+    _playlistFetchedAt.remove(playlistId);
+    final child = _childOf[playlistId];
+    if (child != null) {
+      _playlistMemo.remove(child);
+      _playlistFetchedAt.remove(child);
+    }
+  }
 
   static Uri _responseUrl(Uri url, HttpClientResponse response) {
     for (final redirect in response.redirects) {
@@ -1704,7 +1764,7 @@ class MediaCache {
       await for (final ent in d.list(followLinks: false)) {
         if (ent is! File) continue;
         final name = _baseName(ent.path);
-        if (!name.startsWith('seg-')) continue;
+        if (!_have.contains(name)) continue;
         try {
           files.add((f: ent, len: await ent.length(), at: await ent.lastModified()));
         } catch (_) {}
@@ -1713,10 +1773,19 @@ class MediaCache {
       final target = (capBytes * 0.8).round();
       for (final e in files) {
         if (_totalBytes <= target) break;
+        final name = _baseName(e.f.path);
+        if (!_have.contains(name) || _inflight.contains(name) ||
+            _prewarming.contains(name) || _fileWriting.contains(name)) {
+          continue;
+        }
         try {
           await e.f.delete();
-          _have.remove(_baseName(e.f.path));
-          _totalBytes -= e.len;
+          if (_have.remove(name)) _totalBytes -= e.len;
+          _fileSizes.remove(name);
+          if (_fileTotals.remove(name) != null) {
+            final sidecar = File('${e.f.path}.len');
+            if (await sidecar.exists()) await sidecar.delete();
+          }
         } catch (_) {}
       }
       kLog('[缓存] LRU 淘汰后 ${(_totalBytes / 1024 / 1024).toStringAsFixed(1)}MB');

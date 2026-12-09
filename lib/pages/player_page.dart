@@ -26,6 +26,7 @@ import '../api/diag_log.dart' show kLog;
 import '../api/episode_union.dart' show matchEpisodes, matchEpisodeTitles;
 import '../api/kazumi_rules.dart';
 import '../api/media_cache.dart';
+import 'source_access_page.dart';
 import '../api/offline_downloads.dart';
 import '../api/playback_motion.dart';
 import '../api/playback_probe.dart';
@@ -445,8 +446,19 @@ class _PlayerPageState extends State<PlayerPage> {
   SuperResolutionMode _srMode =
       SuperResolutionMode.fromStorage(Store.settings.superResolutionMode);
 
-  /// 当前播放后端是否支持超分（fvp 兜底链不支持 → 隐藏入口，绝不假装可用）
-  bool get _srSupported => _controller?.supportsSuperResolution ?? false;
+  bool get _srSupported => _controlsPlayer?.supportsSuperResolution ?? false;
+  bool get _showSrControl => useMobilePresentation || _isWindows || _srSupported;
+  bool get _canSwitchForSr => _controlsPlayer != null &&
+      _openedMedia != null && mediaKitReady && !_iosAirPlay;
+
+  String get _srAvailability {
+    if (_controlsPlayer == null) return '视频就绪后可选择超分档位。';
+    if (_iosAirPlay) return '隔空播放期间使用系统渲染，关闭后可启用超分。';
+    if (_canSwitchForSr) return '选择档位后切换到 mpv，并从当前进度继续播放。';
+    return '当前设备的超分内核尚未就绪。';
+  }
+
+  SuperResolutionMode _srAppliedMode = SuperResolutionMode.off;
   bool _srSwitching = false;
   ({String url, Map<String, String> headers, bool diskCachedHls})? _openedMedia;
 
@@ -1167,7 +1179,7 @@ class _PlayerPageState extends State<PlayerPage> {
       final generation = ++_switchGen;
       _autoRetried = false;
       _preflightRetried = false;
-      _sameSourceRetried = false;
+      _sameSourceRetry.reset();
       _retryWithNative = null;
       _invalidateResolvedMedia(overrideRule ?? _rule, overridePageUrl ?? _pageUrl);
       if (_isMobile) {
@@ -1352,11 +1364,20 @@ class _PlayerPageState extends State<PlayerPage> {
     );
     _resolver = resolver;
 
+    final prepared = _preparedLmmEpisode;
+    String? preparedLmmPlayer;
+    if (prepared != null && prepared.page == pageUrl) {
+      _preparedLmmEpisode = null;
+      if (DateTime.now().difference(prepared.at) < const Duration(minutes: 30)) {
+        preparedLmmPlayer = prepared.player;
+      }
+    }
     ResolvedStream stream;
     try {
       stream = await resolver.resolveEpisode(
         episodeUrl: pageUrl,
         rule: rule,
+        preparedLmmPlayer: preparedLmmPlayer,
         // 【v2.1.12】手机端 7 秒：真机实测坏线路每条要烧掉一整个超时，
         // 11 秒 × 多条源会让用户以为卡死。7 秒足够正常线路解析完。
         // 【v2.1.18】按源分档：7sefun 要跑「跳域名 + JWT 挑战」两跳，
@@ -1374,6 +1395,7 @@ class _PlayerPageState extends State<PlayerPage> {
           (isIosDirectPlaybackPage(pageUrl) || e is SourcePageException) &&
           _isCurrent(gen)) {
         _sefunError = e.message;
+        if (isMilimiliWatchPage(pageUrl)) _manualUrl = pageUrl;
         setState(() => _statusText = e.message);
       }
       debugPrint('[Player] 解析异常: $e');
@@ -1693,7 +1715,6 @@ class _PlayerPageState extends State<PlayerPage> {
     }
     // 清掉上一集/上一条线路的缓存状态，避免进度条串台
     // （v2.2.0：广告区间已不在播放器侧，无需清理）
-    if (_rule?.name == '7sefun') _cachePlayedMp4();
     _cacheHandle = null;
     _cachedRanges.value = const [];
     _currentPlayUrl = null;
@@ -1719,7 +1740,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _webviewFullscreen = false;
       _manualUrl = null;
       _autoRetried = false; // 换源/换集后允许新的一轮自动重试
-      _sameSourceRetried = false;
+      _sameSourceRetry.reset();
       _retryWithNative = null;
       _danmakuGeneration++; // 旧请求返回时不允许污染新一集
       _danmakus = const []; // 换源/换集后重新拉弹幕
@@ -2080,6 +2101,7 @@ class _PlayerPageState extends State<PlayerPage> {
         (_pendingResumeMs > 0 ? _pendingResumeMs : _initialPositionMs);
     if (!_isCurrent(gen)) return false;
     _controller = controller;
+    _srAppliedMode = SuperResolutionMode.off;
     if (_isMobile) {
       _playbackRequested = true;
       _completedHandled = false;
@@ -2110,7 +2132,7 @@ class _PlayerPageState extends State<PlayerPage> {
         PlaybackProbe.log('AD_LIST', 'run=$adTraceId id=local ${trace.summary}');
       }
     }
-    if (_isWindows) {
+    if (_isMobile || _isWindows) {
       _openedMedia = (url: openedUrl, headers: info.headers, diskCachedHls: diskCachedHls);
     }
 
@@ -2323,6 +2345,12 @@ class _PlayerPageState extends State<PlayerPage> {
       // 【v2.0.0】播放/暂停切换时同步防息屏状态：
       // 暂停时恢复系统默认（省电），继续播放时重新阻止息屏。
       final playing = controller.isPlaying;
+      _sameSourceRetry.observe(
+        controller.position,
+        active: playing && !controller.isBuffering && !controller.hasError &&
+            !controller.isCompleted && !_seekDragging &&
+            !identical(_resumeController, controller),
+      );
       if (footprint != null && !Store.watchFootprint.hasEpisode(widget.subject.id, episode)) {
         final durationMs = controller.duration.inMilliseconds;
         final span = footprint.observe(
@@ -2364,7 +2392,7 @@ class _PlayerPageState extends State<PlayerPage> {
       if (_danmakus.isNotEmpty && (!_isMobile || _danmakuStyle.enabled)) {
         _syncDanmakuClock(controller);
       }
-      if (controller.hasError && !controller.isCompleted) {
+      if (controller.hasError) {
         final msg = controller.errorText ?? '未知错误';
         if (!_errorReported) {
           _errorReported = true;
@@ -2571,12 +2599,15 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _onPlaybackError(
-      String msg, VideoHandle failed, int failedGeneration) async {
+      String msg, VideoHandle failed, int failedGeneration, {
+      bool endedEarly = false,
+    }) async {
     if (!_isCurrent(failedGeneration) || !identical(_controller, failed) ||
-        _stage != _Stage.playing || failed.isCompleted) {
+        _stage != _Stage.playing || (failed.isCompleted && !failed.hasError && !endedEarly)) {
       return;
     }
     _invalidateResolvedMedia(_rule, _pageUrl);
+    MediaCache.instance.invalidatePlaylist(_cacheHandle?.playlistId);
 
     final lastPos = failed.position.inMilliseconds;
     final minimum = _isMobile ? 0 : 3000;
@@ -2590,7 +2621,7 @@ class _PlayerPageState extends State<PlayerPage> {
     }
     final generation = _isMobile ? ++_switchGen : failedGeneration;
     if (_isMobile) {
-      if (!_sameSourceRetried && !_iosAirPlay &&
+      if (!_sameSourceRetry.used && !_iosAirPlay &&
           Platform.environment['KCHAN_FORCE_FVP'] != '1' &&
           (lastPos <= 0 || !failed.hasVideoOutput)) {
         _retryWithNative = failed is MediaKitHandle ? true : (mediaKitReady ? false : null);
@@ -2610,8 +2641,8 @@ class _PlayerPageState extends State<PlayerPage> {
     final rule = _rule;
     final page = _pageUrl;
     final local = widget.offline ? _currentInfo : null;
-    if (!_sameSourceRetried && ((rule != null && page != null) || local != null)) {
-      _sameSourceRetried = true;
+    if (((rule != null && page != null) || local != null) &&
+        _sameSourceRetry.consume()) {
       kLog('[播放] 重试当前视频：${rule?.name ?? '离线'}');
       setState(() {
         _stage = _Stage.resolving;
@@ -2632,7 +2663,7 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   /// 本次会话是否已对同一源做过播放重试（换源/换集时重置）
-  bool _sameSourceRetried = false;
+  final _sameSourceRetry = SameSourceRetry();
   bool? _retryWithNative;
 
   bool _errorReported = false;
@@ -3253,6 +3284,7 @@ class _PlayerPageState extends State<PlayerPage> {
   static const _preloadTtl = Duration(minutes: 10);
   final Map<String, ({PlayInfo info, String via, DateTime at})> _preloaded = {};
   bool _preloading = false;
+  ({String page, String player, DateTime at})? _preparedLmmEpisode;
 
   /// 预解析「当前线路的下一集」直链（后台、静默、失败无感）
   /// 【v2.1.12 · Kazumi 式多集预缓存】
@@ -3308,6 +3340,16 @@ class _PlayerPageState extends State<PlayerPage> {
     // 【v2.2.0】页面已销毁 / 正在切换：不再发起后台预载（避免切换风暴里堆任务）
     if (!mounted || _disposed) return;
     final generation = _switchGen;
+    if (_isMobile && rule.name.toLowerCase() == 'lmm' &&
+        isLmmEpisodePage(next.pageUrl)) {
+      if (_controller?.isBuffering != false) return;
+      // Resolve only the site's published player page. Media is requested on play.
+      final player = await _resolver?.prepareLmmPlayer(next.pageUrl, rule);
+      if (player != null && _isCurrent(generation)) {
+        _preparedLmmEpisode = (page: next.pageUrl, player: player, at: DateTime.now());
+      }
+      return;
+    }
     final sw = Stopwatch()..start();
     try {
       final resolver = _episodeAware || _isIos
@@ -3374,6 +3416,14 @@ class _PlayerPageState extends State<PlayerPage> {
 
   void _onCompleted(VideoHandle c, int generation) {
     if (_completedHandled || (_isMobile && _stage != _Stage.playing)) return;
+    final reportedMs = c.position.inMilliseconds;
+    final position = Duration(
+      milliseconds: reportedMs > _lastKnownPosMs ? reportedMs : _lastKnownPosMs,
+    );
+    if (_isMobile && playbackEndedEarly(position, c.duration)) {
+      unawaited(_onPlaybackError('视频流提前结束', c, generation, endedEarly: true));
+      return;
+    }
     _completedHandled = true;
     _saveProgress();
     Store.progress.markWatched(widget.subject, _epSort, epId: _epId);
@@ -3581,25 +3631,27 @@ class _PlayerPageState extends State<PlayerPage> {
 
   /// 【v2.2.0】超分 / 亮度在「新播放器」上的统一下发
   Future<void> _applyPlaybackEnhancements(VideoHandle c) async {
-    try {
-      if (_srMode != SuperResolutionMode.off && c.supportsSuperResolution) {
-        final ok = await c.setSuperResolution(_srMode);
-        if (!ok) kLog('[超分] 本次起播未能启用（后端不支持或着色器缺失）');
-      }
-    } catch (_) {}
-    // 亮度现在是「屏幕亮度」，与播放器实例无关，不需要在这里下发。
+    final mode = _srMode;
+    if (mode == SuperResolutionMode.off || !c.supportsSuperResolution) return;
+    final applied = await c.setSuperResolution(mode);
+    if (!mounted || !identical(_controller, c) || _srMode != mode) return;
+    setState(() => _srAppliedMode = applied ? mode : SuperResolutionMode.off);
+    if (!applied) kLog('[超分] 本次未能启用着色器');
   }
 
   /// 【v2.2.0】切换超分档位：立即生效，不重建播放器、不影响缓存
   Future<void> _setSrMode(SuperResolutionMode m, {bool persist = true}) async {
     if (_srSwitching) return;
-    final c = _controller;
-    if (_isWindows && c != null && !c.supportsSuperResolution &&
-        m != SuperResolutionMode.off) {
-      await _switchMediaKitForSr(c, m);
+    final c = _controlsPlayer;
+    if (!_srSupported && m != SuperResolutionMode.off) {
+      if (c != null && _canSwitchForSr) {
+        await _switchMediaKitForSr(c, m);
+      } else {
+        _showHint(_srAvailability);
+      }
       return;
     }
-    if (_srMode == m) {
+    if (_srMode == m && _srAppliedMode == m) {
       if (persist && Store.settings.superResolutionMode != m.storageValue) {
         await Store.settings.setSuperResolutionMode(m.storageValue);
       }
@@ -3609,23 +3661,24 @@ class _PlayerPageState extends State<PlayerPage> {
     setState(() => _srMode = m);
     if (persist) await Store.settings.setSuperResolutionMode(m.storageValue);
     if (!mounted || c == null || !identical(_controller, c) || _srMode != m) return;
-    if (!c.supportsSuperResolution) {
-      _showHint('当前播放内核不支持超分');
-      return;
-    }
+    if (!c.supportsSuperResolution) return;
     final ok = await c.setSuperResolution(m);
     if (!mounted || !identical(_controller, c) || _srMode != m) return;
     if (!ok) {
       // 【v2.2.0】着色器没真正挂上（文件缺失/hwdec 不支持）→ 状态退回关闭，
       // 不让界面继续显示一个「看起来开了、其实没效果」的档位。
       kLog('[超分] 启用失败，状态回退到关闭');
-      setState(() => _srMode = SuperResolutionMode.off);
+      setState(() {
+        _srMode = SuperResolutionMode.off;
+        _srAppliedMode = SuperResolutionMode.off;
+      });
       if (persist) {
         await Store.settings.setSuperResolutionMode(SuperResolutionMode.off.storageValue);
       }
       _showHint('这条路暂时用不了超分（已自动关闭，不影响播放）');
       return;
     }
+    setState(() => _srAppliedMode = m);
     _showHint(persist ? '超分：${m.label}' : '渲染掉帧，超分已自动切至${m.label}');
   }
 
@@ -3634,11 +3687,11 @@ class _PlayerPageState extends State<PlayerPage> {
     if (input == null) return;
     final generation = _switchGen;
     bool current() => _isCurrent(generation) &&
-        identical(_controller, previous) && _stage == _Stage.playing;
+        identical(_controller, previous) && _stage == _Stage.playing && !_iosAirPlay;
     setState(() => _srSwitching = true);
     _showHint('正在准备支持超分的播放内核…');
     VideoHandle? candidate;
-    var resumePrevious = false;
+    var pausedPrevious = false;
     try {
       final next = candidate = await VideoHandle.network(
         input.url,
@@ -3650,47 +3703,64 @@ class _PlayerPageState extends State<PlayerPage> {
       if (!await next.setSuperResolution(mode)) throw StateError('着色器加载失败');
       if (!current()) return;
       next.setVolume(_volume);
-      await next.setSpeed(Store.settings.playbackSpeed);
+      await next.setSpeed(previous.speed);
       if (!current()) return;
 
-      final position = previous.position;
-      resumePrevious = previous.isPlaying;
-      if (resumePrevious) await previous.pause();
-      if (!current()) return;
-      if (position > Duration.zero && next.duration > Duration.zero) {
-        await next.seekTo(position);
+      final wasPlaying = !previous.isCompleted &&
+          (_isMobile ? _playbackRequested : previous.isPlaying);
+      if (wasPlaying || previous.isPlaying) {
+        pausedPrevious = true;
+        await previous.pause();
       }
       if (!current()) return;
-      if (resumePrevious) await next.play();
-      if (!current()) return;
+      final position = identical(_resumeController, previous) && _resumingPositionMs > 0
+          ? Duration(milliseconds: _resumingPositionMs)
+          : previous.position;
+      final seekRevision = _userSeekRevision;
+      if (position > Duration.zero && next.duration > Duration.zero) {
+        await next.seekTo(position < next.duration ? position : next.duration);
+      }
+      if (!current() || seekRevision != _userSeekRevision) return;
+      final shouldPlay = _isMobile && !previous.isCompleted ? _playbackRequested : wasPlaying;
+      if (shouldPlay) await next.play();
+      if (!current() || seekRevision != _userSeekRevision ||
+          (_isMobile && !previous.isCompleted && _playbackRequested != shouldPlay)) {
+        return;
+      }
       if (next.hasError) throw StateError(next.errorText ?? 'mpv 播放失败');
 
       _markSeek();
+      if (_isIos) _resetSrDropSamples();
       setState(() {
         _controller = next;
         _srMode = mode;
+        _srAppliedMode = mode;
+        _playbackRequested = shouldPlay;
+        _resumeController = null;
+        _completedHandled = false;
+        _autoNextTimer?.cancel();
         _errorReported = false;
         _error = null;
       });
       candidate = null;
       _listenToPlayback(next);
+      _syncDanmakuClock(next);
+      _syncIosSystemPlayback(next);
       _startOutputWatchdog();
+      unawaited(_disposePlayer(previous));
       await Store.settings.setSuperResolutionMode(mode.storageValue);
-      try { await previous.dispose(); } catch (_) {}
       if (_isCurrent(generation) && identical(_controller, next)) {
         _showHint('超分：${mode.label}');
-        kLog('[超分] 已从备用内核切回 mpv，续播位置 ${position.inMilliseconds}ms');
+        kLog('[超分] 已切到 mpv，续播位置 ${position.inMilliseconds}ms');
       }
     } catch (error) {
-      if (current()) {
-        if (resumePrevious) {
-          try { await previous.play(); } catch (_) {}
-        }
-        if (current()) _showHint('这条线路暂时无法开启超分，继续当前播放');
-      }
       kLog('[超分] 切换 mpv 失败: $error');
+      if (current()) _showHint('这条线路暂时无法开启超分，继续当前播放');
     } finally {
-      try { await candidate?.dispose(); } catch (_) {}
+      if (candidate != null) await _disposePlayer(candidate);
+      if (pausedPrevious && current() && (!_isMobile || _playbackRequested)) {
+        try { await previous.play(); } catch (_) {}
+      }
       if (mounted) setState(() => _srSwitching = false);
     }
   }
@@ -3830,7 +3900,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
   /// 顶栏右侧的超分档位胶囊（关闭 / 效率 / 质量）
   Widget _srChip() {
-    final mode = _srSupported ? _srMode : SuperResolutionMode.off;
+    final mode = _srSupported ? _srAppliedMode : SuperResolutionMode.off;
     final on = mode != SuperResolutionMode.off;
     final modeLabel = switch (mode) {
       SuperResolutionMode.off => '超分',
@@ -3874,10 +3944,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
   /// 超分档位选择面板
   void _showSrSheet() {
-    if (!_srSupported && !_isWindows) {
-      _showHint('当前播放内核不支持超分（仅 mpv 后端可用）');
-      return;
-    }
+    final generation = _switchGen;
     // 【v2.2.0 · 横屏可见性】旧版是 3 个 ListTile 的竖列表：
     // 横屏可用高度只有 ~300 逻辑像素，第三个「质量档」正好被屏幕底边裁掉
     // （用户截图确认）。现在改成**横排胶囊** + 限高 + 可滚动：
@@ -3893,7 +3960,8 @@ class _PlayerPageState extends State<PlayerPage> {
       ),
       builder: (ctx) {
         final cs = Theme.of(ctx).colorScheme;
-        final selected = _srSupported ? _srMode : SuperResolutionMode.off;
+        final selected = _srSupported ? _srAppliedMode : SuperResolutionMode.off;
+        final canEnable = _srSupported || _canSwitchForSr;
         return SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
           child: Column(
@@ -3923,7 +3991,7 @@ class _PlayerPageState extends State<PlayerPage> {
               ),
               const SizedBox(height: 8),
               if (!_srSupported) ...[
-                Text('当前使用备用播放内核。选择超分档位即可尝试切回 mpv。',
+                Text(_srAvailability,
                     style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant)),
                 const SizedBox(height: 8),
               ],
@@ -3945,10 +4013,12 @@ class _PlayerPageState extends State<PlayerPage> {
                         size: 15,
                         color: m == selected ? K.accent : cs.outline,
                       ),
-                      onSelected: (_) {
-                        Navigator.of(ctx).pop();
-                        unawaited(_setSrMode(m));
-                      },
+                      onSelected: canEnable || m == SuperResolutionMode.off
+                          ? (_) {
+                              Navigator.of(ctx).pop();
+                              if (_isCurrent(generation)) unawaited(_setSrMode(m));
+                            }
+                          : null,
                     ),
                 ],
               ),
@@ -3956,14 +4026,11 @@ class _PlayerPageState extends State<PlayerPage> {
               Text(selected.desc,
                   style: TextStyle(fontSize: 12, color: cs.onSurface)),
               const SizedBox(height: 3),
-              Text(
-                _srSupported
-                    ? (_isIos
-                        ? '开启自动降档后，持续掉帧时会临时降低超分档位。'
-                        : '超分只调整画面渲染。质量档持续掉帧时会自动切到效率档。')
-                    : '切换成功后从当前进度继续播放。',
-                style: TextStyle(fontSize: 10.5, color: cs.onSurfaceVariant),
-              ),
+              if (_srSupported)
+                Text(
+                  '开启自动降档后，持续掉帧时会降低超分档位。',
+                  style: TextStyle(fontSize: 10.5, color: cs.onSurfaceVariant),
+                ),
             ],
           ),
         );
@@ -4208,6 +4275,12 @@ class _PlayerPageState extends State<PlayerPage> {
   /// 在系统浏览器里打开（全部源都失败后的最后手段，Android/Windows 均可用）
   Future<void> _openExternal(String url) async {
     if (url.isEmpty) return;
+    if (_isMobile && isMilimiliWatchPage(url)) {
+      final generation = _switchGen;
+      final returned = await openSourceAccess(context, 'MiliMili', url);
+      if (returned && _isCurrent(generation)) _retryCurrentSource();
+      return;
+    }
     var opened = false;
     if (!kIsWeb && Platform.isWindows) {
       try {
@@ -4285,7 +4358,6 @@ class _PlayerPageState extends State<PlayerPage> {
     // 【v2.1.16】mp4 整片缓存改到「离开播放页之后」再跑：
     // 实测在播时预取会把 CDN 带宽抢走，位置 60 秒只前进 11 秒（用户说的「很卡」）。
     // 离开页面后延迟 15 秒再开始（等上一条播放连接彻底释放），限速 1MB/s。
-    _cachePlayedMp4();
 
     _controller?.dispose();
     _danmakuGeneration++;
@@ -4426,7 +4498,7 @@ class _PlayerPageState extends State<PlayerPage> {
         ),
         // 【v2.2.0】右上角超分入口：竖屏（非全屏）时顶部控制栏不显示，
         // 所以这里单独放一个，保证任何播放形态都能一键切换档位。
-        if (_srSupported || _brightnessSupported)
+        if (_showSrControl || _brightnessSupported)
           Positioned(
             // 避开状态栏：竖屏视频区从 y=0 开始，直接 top:6 会被状态栏盖住
             top: MediaQuery.of(context).padding.top + 6,
@@ -4443,7 +4515,7 @@ class _PlayerPageState extends State<PlayerPage> {
                       child: _brightnessChip(),
                     ),
                   ),
-                if (_srSupported) ...[
+                if (_showSrControl) ...[
                   const SizedBox(width: 6),
                   Material(
                     color: Colors.black.withValues(alpha: .42),
@@ -4590,28 +4662,6 @@ class _PlayerPageState extends State<PlayerPage> {
     if (rule.name == '7sefun') return _isIos ? 26 : 15;
     if (rule.searchMode == 'api' && rule.chapterMode == 'api') return 16;
     return 12;
-  }
-
-  void _cachePlayedMp4() {
-    final sefun = _rule?.name == '7sefun';
-    final handle = _cacheHandle;
-    if ((!_episodeAware && !(_isIos && sefun)) ||
-        !MediaCache.enabled ||
-        handle == null ||
-        handle.fileCacheKey == null ||
-        widget.offline) {
-      return;
-    }
-    final headers = _currentPlayHeaders;
-    unawaited(Future<void>.delayed(const Duration(seconds: 15), () {
-      return MediaCache.instance.prewarmFile(
-        handle.directUrl,
-        headers,
-        isMp4: true,
-        maxBytes: sefun ? MediaCache.capBytes : 400 * 1024 * 1024,
-        maxSpeed: 1024 * 1024,
-      );
-    }));
   }
 
   /// 解析开始 → 6 秒还没结果就把 WebView 露出来（等用户点一下）
@@ -5137,7 +5187,7 @@ class _PlayerPageState extends State<PlayerPage> {
                             child: OutlinedButton.icon(
                               onPressed: () => _openExternal(_manualUrl!),
                               icon: const Icon(Icons.open_in_browser, size: 17),
-                              label: const Text('浏览器打开',
+                              label: Text(isMilimiliWatchPage(_manualUrl!) ? '站点登录' : '浏览器打开',
                                   style: TextStyle(fontSize: 13)),
                               style: OutlinedButton.styleFrom(
                                 foregroundColor: Colors.white,
@@ -5391,7 +5441,7 @@ class _PlayerPageState extends State<PlayerPage> {
             ),
             // 【v2.2.0】右上角：亮度 + 超分档位入口
             if (_brightnessSupported) _brightnessChip(),
-            if (_isWindows || _srSupported) _srChip(),
+            if (_showSrControl) _srChip(),
             if (_isAndroid && _stage == _Stage.playing && _adTracePlaybackId != null)
               IconButton(
                 onPressed: _markPlaybackAd,

@@ -39,13 +39,13 @@ const sefunMediaScript = r'''
   };
 
   // Blob-based HLS players never put their playlist URL in video.currentSrc.
-  const isMedia = (type) => /mpegurl|^video\/mp4/i.test(type || '');
+  const isPlaylist = (type) => /mpegurl/i.test(type || '');
   const fetch = window.fetch;
   window.fetch = function (...args) {
     const request = fetch.apply(this, args);
     request.then((response) => {
       const type = response.headers.get('content-type');
-      if (response.ok && isMedia(type)) {
+      if (response.ok && isPlaylist(type)) {
         const original = typeof args[0] === 'string' ? args[0] : args[0]?.url;
         reportUrl(original || response.url, type, true);
       }
@@ -62,7 +62,7 @@ const sefunMediaScript = r'''
   XMLHttpRequest.prototype.send = function (...args) {
     this.addEventListener('load', () => {
       const type = this.getResponseHeader('Content-Type');
-      if (this.status >= 200 && this.status < 300 && isMedia(type)) {
+      if (this.status >= 200 && this.status < 300 && isPlaylist(type)) {
         reportUrl(requests.get(this) || this.responseURL, type, true);
       }
     }, {once: true});

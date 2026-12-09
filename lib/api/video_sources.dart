@@ -39,7 +39,7 @@ import 'package:http/io_client.dart';
 import 'kazumi_rules.dart';
 import 'diag_log.dart' show kLog;
 import 'play_resolver.dart'
-    show gateAwareGet, hlsMediaType, isProgressiveMp4Type, jsGateHook, mediaTypeForUrl;
+    show gateAwareGet, hlsMediaType, isProgressiveMp4Type, jsGateHook, mediaTypeForUrl, SourcePageException;
 import 'source_groups.dart';
 import 'source_health.dart';
 
@@ -591,6 +591,10 @@ class RuleVideoSource implements VideoSource {
       return (hits: KazumiParser(rule).parseSearchJson(raw), kw: kw);
     }
     final html = await _get(rule.buildSearchUrl(kw));
+    if (rule.name.toLowerCase() == 'lmm' &&
+        (html.contains('<title>搜索验证') || html.contains('<title>身份验证'))) {
+      throw const SourcePageException('路漫漫要求先在站点完成搜索验证');
+    }
     var hits = KazumiParser(rule).parseSearch(html);
     if (hits.isEmpty) {
       // 【v2.1.19】反爬源（gpjda 实测直接断连/返回拦截页）：

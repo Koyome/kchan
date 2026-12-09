@@ -937,6 +937,15 @@ class KazumiParser {
     required int episodeIndex,
   }) {
     final page = cfg.episodePage;
+    // This API already supplies complete MP4 URLs for some episodes.
+    if (rule.name.toLowerCase() == 'girigirilove') {
+      final media = Uri.tryParse(rawUrl);
+      if (media != null && const {'http', 'https'}.contains(media.scheme) &&
+          media.host.isNotEmpty && media.userInfo.isEmpty &&
+          RegExp(r'\.(mp4|m4v)$', caseSensitive: false).hasMatch(media.path)) {
+        return rawUrl;
+      }
+    }
     if (page == null) return absolutize(rawUrl, rule.baseURL);
     if (page.url.trim().isEmpty) return '';
     // 【v2.1.19】JSON 里的 1.0 是 double，直接拼进 URL 会变成 `/episode/1.0`，

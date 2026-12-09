@@ -155,7 +155,7 @@ class SourceClassifier {
     'FQDM': (latencyMs: 1158, roads: 3, episodes: 69),
     'MXdm': (latencyMs: 1306, roads: 2, episodes: 2),
     'gugu3': (latencyMs: 1320, roads: 2, episodes: 6),
-    'TvTFun': (latencyMs: 5942, roads: 3, episodes: 84),
+    'giriGiriLove': (latencyMs: 2810, roads: 2, episodes: 28),
     'dmghg': (latencyMs: 7487, roads: 2, episodes: 50),
     'moonci': (latencyMs: 1015, roads: 1, episodes: 25),
     'ezdmw': (latencyMs: 1337, roads: 1, episodes: 4),
@@ -176,7 +176,6 @@ class SourceClassifier {
     'AGE',        // 搜索页 JS 渲染，静态抓取拿不到结果（用户反馈「一直不可用」）
     'aafun',      // 全站 JS 闸门
     'mgnacg',     // JS 闸门
-    'giriGiriLove', // JS 闸门
     'mutefun',    // JS 闸门
     'dalvdm',     // JS 闸门
   };

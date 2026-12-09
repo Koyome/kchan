@@ -238,6 +238,20 @@ class SourcePageException extends ResolveException {
   const SourcePageException(super.message);
 }
 
+const milimiliSignInMessage = 'MiliMili 要求登录后观看';
+
+bool isMilimiliWatchPage(String url) {
+  final page = Uri.tryParse(url);
+  return const {'milimili.moe', 'www.milimili.moe'}.contains(page?.host) &&
+      page?.path == '/watch';
+}
+
+const milimiliSignInVisible = r"""(() => {
+  const gate = document.querySelector('.player-login-gate');
+  return !!(gate && gate.getClientRects().length &&
+      gate.textContent.includes('登录后即可观看'));
+})()""";
+
 const _uaDesktop =
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
     '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
@@ -352,6 +366,13 @@ bool isMoonciPlaybackPage(String url) =>
 
 bool isIosDirectPlaybackPage(String url) =>
     isMoonciPlaybackPage(url) || isSefunEpisode(url) || isXfdmPlayPage(url);
+
+bool isLmmEpisodePage(String url) {
+  final page = Uri.tryParse(url);
+  return page?.scheme == 'https' &&
+      const {'www.lmm21.com', 'lmm21.com'}.contains(page?.host) &&
+      RegExp(r'^/play/\d+_\d+_\d+\.html$').hasMatch(page?.path ?? '');
+}
 
 bool keepsMediaUrl(KazumiRule rule) =>
     rule.usesApiChapter || rule.name.toLowerCase() == '7sefun';
@@ -637,6 +658,22 @@ class DirectHttpResolver {
     final tpl = templates[from];
     if (tpl == null) return null;
     return tpl.replaceAll('{token}', token);
+  }
+
+  static String? lmmPlayerUrl(String html, String page) {
+    if (!isLmmEpisodePage(page)) return null;
+    final config = extractPlayerConfig(html);
+    final token = config?['url'];
+    if (config?['from'] != 'vxdev' || config?['encrypt'] != 0 ||
+        token is! String ||
+        !RegExp(r'^\d+_[a-zA-Z0-9_-]{6,128}$').hasMatch(token)) {
+      return null;
+    }
+    return Uri.https('yun.92cj.com', '/yunbox/', {
+      'type': 'vxdev',
+      'vid': token,
+      'referer': page,
+    }).toString();
   }
 
   /// 返回 null 表示这个源用不了纯 HTTP，需要走 WebView
@@ -1234,6 +1271,7 @@ class PlayResolver {
     required bool legacy,
     required Duration timeout,
     required bool background,
+    String? preferredPlayer,
   }) async {
     if (_cancelled || !webview.available) return null;
 
@@ -1257,10 +1295,11 @@ class PlayResolver {
     ResolvedStream? hit;
     try {
       hit = await _raceWebviewCandidates(
-        [episodeUrl],
+        [if (preferredPlayer != null) preferredPlayer, episodeUrl],
         referer: referer,
         legacy: legacy,
         timeout: timeout,
+        episodePage: episodeUrl,
         onAd: (u) => kLog('[Resolver] WebView 命中是广告地址，弃用: $u'),
       );
     } finally {
@@ -1285,6 +1324,21 @@ class PlayResolver {
     );
   }
 
+  Future<String?> prepareLmmPlayer(String episodeUrl, KazumiRule rule) async {
+    if (_cancelled || rule.name.toLowerCase() != 'lmm' ||
+        !isLmmEpisodePage(episodeUrl)) return null;
+    final referer = rule.referer.isNotEmpty ? rule.referer : rule.baseURL;
+    try {
+      final html = await _http._loadIosPlayerPage(
+        episodeUrl, referer, cookie: rule.cookie,
+        timeout: const Duration(seconds: 2),
+      );
+      return DirectHttpResolver.lmmPlayerUrl(html, episodeUrl);
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<ResolvedStream> resolveEpisode({
     required String episodeUrl,
     required KazumiRule rule,
@@ -1293,6 +1347,7 @@ class PlayResolver {
     bool background = false,
     bool download = false,
     bool refreshDownload = false,
+    String? preparedLmmPlayer,
   }) async {
     final raw = await _resolveEpisodeCore(
       episodeUrl: episodeUrl,
@@ -1301,6 +1356,7 @@ class PlayResolver {
       background: background,
       download: download,
       refreshDownload: refreshDownload,
+      preparedLmmPlayer: preparedLmmPlayer,
     );
     if (_cancelled) return const ResolvedStream(url: '');
     final stream = sanitizeMediaReferer(raw);
@@ -1360,6 +1416,7 @@ class PlayResolver {
     bool background = false,
     bool download = false,
     bool refreshDownload = false,
+    String? preparedLmmPlayer,
   }) async {
     // Preserve the host serving Sorani's playback page.
     if (_cancelled) return const ResolvedStream(url: '');
@@ -1419,12 +1476,17 @@ class PlayResolver {
     // 还会把 WebView 的超时预算吃光。这类源直接进 WebView。
     final apiChapterSpa =
         rule.usesApiChapter && !rule.chapterApiConfig.request.isEmpty;
-    if (apiChapterSpa || (fastPage && isXfdmPlayPage(episodeUrl)) ||
+    final lmm = rule.name.toLowerCase() == 'lmm' && isLmmEpisodePage(episodeUrl);
+    if (apiChapterSpa || lmm || (fastPage && isXfdmPlayPage(episodeUrl)) ||
         (rule.name == '7sefun' && isSefunEpisode(episodeUrl))) {
       kLog('[Resolver] 直接加载当前集播放器');
 
+      final preferredPlayer = lmm && webview.available
+          ? preparedLmmPlayer ?? await prepareLmmPlayer(episodeUrl, rule)
+          : null;
       final hit = await _webviewOnly(rule, episodeUrl, referer,
-          legacy: legacy, timeout: webviewTimeout, background: background);
+          legacy: legacy, timeout: webviewTimeout, background: background,
+          preferredPlayer: preferredPlayer);
       if (hit != null) return hit;
       return ResolvedStream(
         url: '',

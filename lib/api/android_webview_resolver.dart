@@ -432,6 +432,18 @@ class AndroidWebViewResolver implements WebViewResolver {
         },
         onPageFinished: (u) async {
           if (finished || completer.isCompleted) return;
+          if (isMilimiliWatchPage(u)) {
+            try {
+              final needsLogin = await ctrl.runJavaScriptReturningResult(milimiliSignInVisible);
+              if (needsLogin == true || needsLogin == 'true') {
+                if (!completer.isCompleted) {
+                  completer.completeError(const SourcePageException(milimiliSignInMessage));
+                }
+                return;
+              }
+            } catch (_) {}
+          }
+          if (finished || completer.isCompleted) return;
           note('加载完成 $u');
           if (xfdm && documentScriptView == null) {
             await ctrl.runJavaScript(xfdmWebPlaybackScript).catchError((_) {});

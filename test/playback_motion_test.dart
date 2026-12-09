@@ -3,6 +3,27 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:kchan/api/playback_motion.dart';
 
 void main() {
+  test('recovers from premature EOF without marking a normal ending failed', () {
+    const duration = Duration(minutes: 24);
+    expect(playbackEndedEarly(const Duration(minutes: 7), duration), isTrue);
+    expect(playbackEndedEarly(duration - const Duration(seconds: 2), duration), isFalse);
+    expect(playbackEndedEarly(Duration.zero, Duration.zero), isFalse);
+  });
+
+  test('a stable resume restores one recovery after new playback progress', () {
+    final retry = SameSourceRetry();
+    expect(retry.consume(), isTrue);
+    expect(retry.consume(), isFalse);
+    retry.observe(const Duration(seconds: 40), active: false);
+    retry.observe(const Duration(minutes: 8), active: true);
+    expect(retry.consume(), isFalse);
+    for (var seconds = 1; seconds <= 30; seconds++) {
+      retry.observe(Duration(seconds: 480 + seconds), active: true);
+    }
+    expect(retry.consume(), isTrue);
+    expect(retry.consume(), isFalse);
+  });
+
   testWidgets('a background seek observes metadata as soon as it arrives', (
     tester,
   ) async {

@@ -776,7 +776,7 @@
     "api": "9",
     "type": "anime",
     "name": "giriGiriLove",
-    "version": "2.6",
+    "version": "2.7.1",
     "muliSources": true,
     "useWebview": true,
     "useNativePlayer": true,
@@ -815,7 +815,14 @@
       "roadEpisodesPath": "$.info.vod_play_url",
       "roadSeparator": "$$$",
       "episodeSeparator": "#",
-      "fieldSeparator": "$"
+      "fieldSeparator": "$",
+      "episodePage": {
+        "url": "https://pl.girigirilove.com/addons/aplyer/atom.php",
+        "query": {
+          "key": "0",
+          "url": "@episodeUrl"
+        }
+      }
     },
     "searchURL": "",
     "searchList": "",
@@ -823,7 +830,8 @@
     "searchResult": "",
     "chapterRoads": "",
     "chapterResult": "",
-    "referer": ""
+    "referer": "",
+    "note": "公开 MP4 地址直接播放，播放器入口保留给其余集数。"
   },
   {
     "deprecated": true,
@@ -1024,10 +1032,10 @@
     "adBlocker": false
   },
   {
-    "api": "9",
+    "api": "7",
     "type": "anime",
     "name": "LMM",
-    "version": "2.3",
+    "version": "2.6.1",
     "muliSources": true,
     "useWebview": true,
     "useNativePlayer": true,
@@ -1035,30 +1043,27 @@
     "useLegacyParser": false,
     "adBlocker": false,
     "userAgent": "",
-    "baseURL": "https://www.lmm85.com/",
-    "searchURL": "",
-    "searchMode": "api",
+    "baseURL": "https://www.lmm21.com",
+    "searchURL": "https://www.lmm21.com/vod/search.html?wd=@keyword",
+    "searchList": "//div[@id='mdym']/div",
+    "searchName": "//h6[@class='title']/a",
+    "searchResult": "//h6[@class='title']/a",
+    "chapterRoads": "//div[contains(@class,'module-player-list')]",
+    "chapterResult": "//div[@class='scroll-content']/a",
+    "referer": "",
+    "searchMode": "xpath",
     "chapterMode": "xpath",
-    "searchApiConfig": {
-      "request": {
-        "method": "GET",
-        "url": "https://www.lmm85.com/index.php/ajax/suggest",
-        "query": {
-          "mid": "1",
-          "wd": "@keyword"
-        }
-      },
-      "listPath": "$.list[*]",
-      "namePath": "$.name",
-      "sourcePath": "$.id",
-      "sourceTemplate": "https://www.lmm85.com/index.php/vod/detail/id/@source.html"
+    "antiCrawlerConfig": {
+      "enabled": true,
+      "captchaType": 2,
+      "captchaImage": "",
+      "captchaInput": "",
+      "captchaButton": "//button[@id='smart-verify-btn']",
+      "captchaDetectType": 2,
+      "captchaDetectValue": "<title>搜索验证",
+      "captchaScript": ""
     },
-    "searchList": "",
-    "searchName": "",
-    "searchResult": "",
-    "chapterRoads": "//div[contains(@class, 'module-player-list')]",
-    "chapterResult": ".//a[contains(@href, '/play/')]",
-    "referer": ""
+    "note": "站点搜索需要网页验证，正片按播放页识别媒体格式。"
   },
   {
     "deprecated": true,
@@ -1788,10 +1793,10 @@
   },
   {
     "deprecated": true,
-    "api": "8",
+    "api": "9",
     "type": "anime",
     "name": "TvTFun",
-    "version": "1.2",
+    "version": "1.3.1",
     "muliSources": true,
     "useWebview": true,
     "useNativePlayer": true,
@@ -1799,16 +1804,16 @@
     "useLegacyParser": false,
     "adBlocker": true,
     "userAgent": "",
-    "baseURL": "https://www.tvtfun.net/",
+    "baseURL": "https://www.tvtfun.net",
     "searchURL": "",
     "searchList": "",
     "searchName": "",
     "searchResult": "",
-    "chapterRoads": "",
-    "chapterResult": "",
-    "referer": "https://www.tvtfun.net/",
+    "chapterRoads": "//ol[contains(@class, 'tvt-watch-episodes')]",
+    "chapterResult": "//li/a",
+    "referer": "",
     "searchMode": "api",
-    "chapterMode": "api",
+    "chapterMode": "xpath",
     "searchApiConfig": {
       "request": {
         "method": "GET",
@@ -1816,24 +1821,13 @@
         "query": {
           "keyword": "@keyword",
           "page": 1,
-          "pageSize": 5
+          "pageSize": 24
         }
       },
       "listPath": "$.data.items[*]",
       "namePath": "$.name",
-      "sourcePath": "$.slug"
-    },
-    "chapterApiConfig": {
-      "request": {
-        "method": "GET",
-        "url": "https://www.tvtfun.net/api/client/anime/@source"
-      },
-      "format": "nested",
-      "roadsPath": "$.data.seasons[*]",
-      "roadNamePath": "$.name",
-      "episodesPath": "$.episodes[*]",
-      "episodeNamePath": "$.number",
-      "episodeUrlPath": "$.watchPath"
+      "sourcePath": "$.slug",
+      "sourceTemplate": "https://www.tvtfun.net/watch/@source/1"
     },
     "antiCrawlerConfig": {
       "enabled": false,
@@ -1844,7 +1838,8 @@
       "captchaDetectType": 1,
       "captchaDetectValue": "",
       "captchaScript": ""
-    }
+    },
+    "note": "集数取自对应作品播放页的选集列表。"
   },
   {
     "deprecated": true,

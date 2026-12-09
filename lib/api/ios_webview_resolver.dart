@@ -14,6 +14,7 @@ import 'android_webview_resolver.dart'
         muteMediaScript,
         playerVarsScript;
 import 'diag_log.dart';
+import 'media_response_observer.dart';
 import 'play_resolver.dart';
 import 'sefun_playback.dart';
 import 'xfdm_web_playback.dart';
@@ -101,6 +102,9 @@ class IosWebViewResolver implements WebViewResolver {
             playbackApi: details['playbackApi'] == true,
           );
         }
+      }
+      if (error.code == 'source_login_required') {
+        throw const SourcePageException(milimiliSignInMessage);
       }
       if (error.code == 'source_http_error') {
         throw SourcePageException(error.message ?? '播放页返回错误');
@@ -248,11 +252,12 @@ class IosWebViewResolver implements WebViewResolver {
             'timeoutMs': timeout.inMilliseconds,
             'adUrlMarkers': playbackAdUrlMarkers,
             'adHosts': playbackAdHosts,
+            if (isMilimiliWatchPage(url)) 'signInProbe': milimiliSignInVisible,
             'startScript': [
               if (sefun) sefunMediaScript,
               xfdmWebPlaybackScript,
-              _mediaResponses,
-              _mediaElements,
+              mediaResponseObserver,
+              mediaElementObserver,
               _muteBeforePlay,
               'if (!window.__kchanXfdm) {\n'
                   '${legacy ? legacyIframeScript : kazumiSniffScript}\n}',
@@ -328,96 +333,6 @@ class IosWebViewResolver implements WebViewResolver {
       // Expected in Flutter tests without an iOS engine.
     }
   }
-
-  // Learn the format from successful media responses, including routes whose
-  // final CDN URL has no file extension. Inspect headers without reading bodies.
-  static const _mediaResponses = r'''
-(() => {
-  function report(url, contentType, redirected) {
-    if (!url || !contentType) return;
-    const type = contentType.split(';', 1)[0].trim().toLowerCase();
-    if (type.endsWith('/mpegurl') || type.endsWith('/x-mpegurl') ||
-        type === 'application/vnd.apple.mpegurl' || type.startsWith('video/')) {
-      KChanMedia.postMessage({url, type, redirected, verified: true});
-    }
-  }
-  const fetch = window.fetch;
-  if (typeof fetch === 'function') {
-    window.fetch = function (...args) {
-      const response = fetch.apply(this, args);
-      response.then((result) => {
-        try {
-          const original = typeof args[0] === 'string' ? args[0] : args[0]?.url;
-          const url = result.url || (original ? new URL(original, location.href).href : '');
-          if (result.ok) report(url, result.headers.get('Content-Type'), result.redirected);
-        } catch (_) {}
-      }, () => {});
-      return response;
-    };
-  }
-  const requests = new WeakMap();
-  const open = XMLHttpRequest.prototype.open;
-  XMLHttpRequest.prototype.open = function (...args) {
-    requests.set(this, String(args[1]));
-    return open.apply(this, args);
-  };
-  const send = XMLHttpRequest.prototype.send;
-  XMLHttpRequest.prototype.send = function (...args) {
-    this.addEventListener('load', () => {
-      try {
-        if (this.status >= 200 && this.status < 300) {
-          const original = requests.get(this);
-          const requestUrl = original ? new URL(original, location.href).href : '';
-          const url = this.responseURL || requestUrl;
-          report(url, this.getResponseHeader('Content-Type'), !!requestUrl && url !== requestUrl);
-        }
-      } catch (_) {}
-    }, {once: true});
-    return send.apply(this, args);
-  };
-})();
-''';
-
-  static const _mediaElements = r'''
-(() => {
-  if (window.__kchanSefun) return;
-  const sent = new WeakMap();
-  const report = (video) => {
-    if (!(video instanceof HTMLVideoElement)) return;
-    const raw = video.currentSrc || video.getAttribute('src') ||
-        video.querySelector('source[src]')?.src;
-    if (!raw) return;
-    let url;
-    try { url = new URL(raw, location.href); } catch (_) { return; }
-    if (!/^https?:$/.test(url.protocol) || url.username || url.password) return;
-    const contentType = (video.getAttribute('type') ||
-        video.querySelector('source[src]')?.type || '').split(';', 1)[0].trim().toLowerCase();
-    const path = url.pathname.toLowerCase();
-    const formats = { mp4: 'video/mp4', m4v: 'video/mp4', mov: 'video/quicktime',
-                      webm: 'video/webm', mkv: 'video/x-matroska', flv: 'video/x-flv' };
-    const type = /mpegurl/i.test(contentType) || path.endsWith('.m3u8') ? 'application/x-mpegURL'
-      : contentType.startsWith('video/') ? contentType : formats[path.split('.').pop()];
-    const verified = video.readyState >= HTMLMediaElement.HAVE_METADATA;
-    if (!verified && !type) return;
-    const key = url.href + ':' + verified;
-    if (sent.get(video) === key) return;
-    sent.set(video, key);
-    KChanMedia.postMessage({
-      url: url.href, type: type || 'video/mp4',
-      verified: verified, videoElement: true
-    });
-  };
-  for (const event of ['loadstart', 'loadedmetadata', 'loadeddata', 'playing']) {
-    document.addEventListener(event, (event) => report(event.target), true);
-  }
-  const scan = () => document.querySelectorAll('video').forEach(report);
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', scan, {once: true});
-  } else {
-    scan();
-  }
-})();
-''';
 
   // Inject in each frame before page scripts. Some players start native
   // playback immediately, before the ordinary DOM scan can find the element.
