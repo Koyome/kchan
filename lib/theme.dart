@@ -20,7 +20,7 @@ bool get useWindowsPresentation =>
     !kIsWeb && defaultTargetPlatform == TargetPlatform.windows;
 
 /// 原生包版本不可用时的备用值，发版时与 pubspec.yaml 同步。
-const String kAppVersionNumber = '2.3.3';
+const String kAppVersionNumber = '2.3.4';
 const String kAppVersion = 'v$kAppVersionNumber';
 
 class K {
