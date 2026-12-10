@@ -7,12 +7,32 @@ bool isSefunEpisode(String value) {
       RegExp(r'^/vodplay/\d+-\d+-\d+\.html$').hasMatch(uri.path);
 }
 
+/// Player documents reached from the selected episode on the normal site path.
+bool isSefunPlayerFrame(Uri frame) {
+  if (frame.scheme != 'https' || frame.port != 443 || frame.userInfo.isNotEmpty) {
+    return false;
+  }
+  return frame.host == 'dp.no3acg.com' ||
+      (const {'www.7sefun.top', '7sefun.top'}.contains(frame.host) &&
+          frame.path.startsWith('/addons/dp/player/')) ||
+      (const {'www.lmm21.com', 'lmm21.com', 'www.lmm85.com', 'lmm85.com'}
+              .contains(frame.host) &&
+          RegExp(r'^/play/\d+_\d+_\d+\.html$').hasMatch(frame.path)) ||
+      (frame.host == 'yun.92cj.com' && frame.path == '/yunbox/');
+}
+
 // Read the media selected by the site's embedded player.
 const sefunMediaScript = r'''
 (() => {
   const sitePlayer = ['https://www.7sefun.top', 'https://7sefun.top'].includes(location.origin) &&
       location.pathname.startsWith('/addons/dp/player/');
-  if ((!sitePlayer && location.origin !== 'https://dp.no3acg.com') || window.__kchanSefun) return;
+  const lmmEpisode = ['https://www.lmm21.com', 'https://lmm21.com',
+                      'https://www.lmm85.com', 'https://lmm85.com'].includes(location.origin) &&
+      /^\/play\/\d+_\d+_\d+\.html$/.test(location.pathname);
+  const lmmPlayer = location.origin === 'https://yun.92cj.com' &&
+      location.pathname === '/yunbox/';
+  if ((!sitePlayer && !lmmEpisode && !lmmPlayer &&
+       location.origin !== 'https://dp.no3acg.com') || window.__kchanSefun) return;
   window.__kchanSefun = true;
   const sourceOf = (video) => video.currentSrc || video.getAttribute('src') ||
       video.querySelector('source[src]')?.src;
@@ -27,15 +47,21 @@ const sefunMediaScript = r'''
     try { url = new URL(source, location.href); } catch (_) { return; }
     if (!/^https?:$/.test(url.protocol) || url.username || url.password) return;
     const hls = /\.m3u8$/i.test(url.pathname) || /mpegurl/i.test(type);
-    post({sefun: true, url: url.href, page: location.origin + '/',
+    post({sefun: true, url: url.href, page: location.href,
       type: hls ? 'application/x-mpegURL' : 'video/mp4', verified, videoElement});
   };
+  const reported = new WeakMap();
   const report = (video) => {
-    if (!(video instanceof HTMLVideoElement)) return;
+    if (!(video instanceof HTMLVideoElement) || video.error) return;
     const source = sourceOf(video);
+    if (!source) return;
+    const verified = video.readyState >= HTMLMediaElement.HAVE_METADATA;
+    const key = source + ':' + verified;
+    if (reported.get(video) === key) return;
+    reported.set(video, key);
     const type = Array.from(video.querySelectorAll('source')).find(
       (node) => node.src === source)?.type || video.getAttribute('type') || '';
-    reportUrl(source, type, video.readyState >= HTMLMediaElement.HAVE_METADATA, true);
+    reportUrl(source, type, verified, true);
   };
 
   // Blob-based HLS players never put their playlist URL in video.currentSrc.
@@ -75,22 +101,29 @@ const sefunMediaScript = r'''
 
   // The player can create its video after the initial DOMContentLoaded scan.
   const started = new WeakMap();
-  const timer = setInterval(() => {
+  let failureSince = null;
+  let failureReported = false;
+  setInterval(() => {
     const videos = Array.from(document.querySelectorAll('video'));
     for (const video of videos) {
       const source = sourceOf(video);
       if (!source || started.get(video) === source) continue;
       started.set(video, source);
       video.defaultMuted = video.muted = video.playsInline = true;
-      video.play().catch(() => {});
+      video.play()?.catch(() => {});
       report(video);
     }
-    if (videos.some(video => video.currentSrc && !video.error)) return;
     const message = document.body?.innerText || '';
-    if (message.includes('资源解析失败请稍后刷新重试') ||
-        message.includes('糟糕~解析失败')) {
-      clearInterval(timer);
-      post({sefun: true, unavailable: true, page: location.origin + '/'});
+    const failed = message.includes('资源解析失败请稍后刷新重试') ||
+                   message.includes('糟糕~解析失败');
+    if (!failed || videos.some(video => sourceOf(video) && !video.error)) {
+      failureSince = null;
+      return;
+    }
+    failureSince ??= performance.now();
+    if (!failureReported && performance.now() - failureSince >= 800) {
+      failureReported = true;
+      post({sefun: true, unavailable: true, page: location.href});
     }
   }, 400);
 })();

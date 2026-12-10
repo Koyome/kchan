@@ -34,6 +34,7 @@ import 'kazumi_rules.dart';
 import 'playback_source_order.dart';
 import 'ad_removal.dart';
 import 'xfdm_web_playback.dart';
+import 'giri_playback.dart';
 import 'sefun_playback.dart';
 
 /// JS 反爬闸门钩子（由 Flutter 侧 js_gate.dart 注入）。
@@ -375,7 +376,8 @@ bool isLmmEpisodePage(String url) {
 }
 
 bool keepsMediaUrl(KazumiRule rule) =>
-    rule.usesApiChapter || rule.name.toLowerCase() == '7sefun';
+    rule.usesApiChapter ||
+    const {'7sefun', 'girigirilove'}.contains(rule.name.toLowerCase());
 
 bool isDirectVideoSource(String name) =>
     const {'moonci', 'moonic', 'xfdmnext'}.contains(name.toLowerCase());
@@ -442,6 +444,31 @@ class DirectHttpResolver {
   DirectHttpResolver([http.Client? client]) : _c = client ?? http.Client();
 
   final http.Client _c;
+
+  Future<bool> _hasMp4Header(ResolvedStream stream) async {
+    final abort = Completer<void>();
+    try {
+      Future<bool> read() async {
+        final request = http.AbortableRequest(
+          'GET', Uri.parse(stream.url), abortTrigger: abort.future,
+        )..headers.addAll(stream.headers);
+        request.headers['Range'] = 'bytes=0-63';
+        final response = await _c.send(request);
+        if (response.statusCode != 200 && response.statusCode != 206) return false;
+        final head = <int>[];
+        await for (final bytes in response.stream) {
+          head.addAll(bytes.take(8 - head.length));
+          if (head.length == 8) return ascii.decode(head.sublist(4)) == 'ftyp';
+        }
+        return false;
+      }
+      return await read().timeout(const Duration(seconds: 2));
+    } catch (_) {
+      return false;
+    } finally {
+      abort.complete();
+    }
+  }
 
   Future<String> _loadIosPlayerPage(
     String url,
@@ -1359,7 +1386,23 @@ class PlayResolver {
       preparedLmmPlayer: preparedLmmPlayer,
     );
     if (_cancelled) return const ResolvedStream(url: '');
-    final stream = sanitizeMediaReferer(raw);
+    var stream = sanitizeMediaReferer(raw);
+    if (!stream.isEmpty && rule.name.toLowerCase() == 'girigirilove' && stream.isHls &&
+        mediaTypeForPath(Uri.parse(stream.url)) != hlsMediaType) {
+      // Older WebViews may infer HLS from a parameter in an extensionless URL.
+      if (await _http._hasMp4Header(stream)) {
+        stream = ResolvedStream(
+          url: stream.url,
+          type: 'video/mp4',
+          headers: stream.headers,
+          expiresAtMs: stream.expiresAtMs,
+      urlIsCanonical: stream.urlIsCanonical,
+          via: stream.via,
+          manualPageUrl: stream.manualPageUrl,
+        );
+      }
+    }
+    if (_cancelled) return const ResolvedStream(url: '');
     if (!stream.isEmpty) {
       rememberPlaybackFormat(rule.name,
           mp4: !stream.isHls &&
@@ -1428,16 +1471,19 @@ class PlayResolver {
         (download || (!kIsWeb && Platform.isAndroid)));
     kLog('[Resolver] 解析 ${rule.name} 的 $episodeUrl (legacy=$legacy)');
 
-    // Some chapter APIs return the signed media URL directly.
-    final direct = Uri.tryParse(episodeUrl);
-    if (rule.usesApiChapter && direct != null &&
+    final giri = rule.name.toLowerCase() == 'girigirilove';
+    // Old Giri play pages wrap the same public link now returned by the API.
+    final giriMedia = giri ? giriEpisodeMp4Url(episodeUrl) : null;
+    final directUrl = giriMedia ?? episodeUrl;
+    final direct = Uri.tryParse(directUrl);
+    if ((rule.usesApiChapter || giriMedia != null) && direct != null &&
         const {'http', 'https'}.contains(direct.scheme) &&
         direct.host.isNotEmpty && direct.userInfo.isEmpty) {
       final type = mediaTypeForPath(direct);
       if (type != null &&
-          (isProgressiveMp4Type(type) || !looksLikeAdUrl(episodeUrl, type: type))) {
+          (isProgressiveMp4Type(type) || !looksLikeAdUrl(directUrl, type: type))) {
         return ResolvedStream(
-          url: episodeUrl,
+          url: directUrl,
           type: type,
           headers: {
             if (referer.isNotEmpty) 'Referer': referer,

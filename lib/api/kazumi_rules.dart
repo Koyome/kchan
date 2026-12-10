@@ -44,6 +44,7 @@ import 'dart:convert';
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
 
+import 'giri_playback.dart';
 import 'jsonpath_lite.dart';
 import 'xpath_lite.dart';
 
@@ -937,14 +938,9 @@ class KazumiParser {
     required int episodeIndex,
   }) {
     final page = cfg.episodePage;
-    // This API already supplies complete MP4 URLs for some episodes.
     if (rule.name.toLowerCase() == 'girigirilove') {
-      final media = Uri.tryParse(rawUrl);
-      if (media != null && const {'http', 'https'}.contains(media.scheme) &&
-          media.host.isNotEmpty && media.userInfo.isEmpty &&
-          RegExp(r'\.(mp4|m4v)$', caseSensitive: false).hasMatch(media.path)) {
-        return rawUrl;
-      }
+      final media = giriEpisodeMp4Url(rawUrl);
+      if (media != null) return media;
     }
     if (page == null) return absolutize(rawUrl, rule.baseURL);
     if (page.url.trim().isEmpty) return '';

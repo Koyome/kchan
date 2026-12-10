@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:kchan/api/android_webview_resolver.dart' show isMediaUrl;
 import 'package:kchan/api/kazumi_rules.dart';
 import 'package:kchan/api/play_resolver.dart';
 
@@ -116,6 +117,58 @@ void main() {
     expect(atom.host, 'pl.girigirilove.com');
     expect(atom.queryParameters, {'key': '0', 'url': 'opaque-id'});
   });
+  test('Giri unwraps old Atom links without treating the page as a playlist', () async {
+    final giri = all.singleWhere((rule) => rule.name == 'giriGiriLove');
+    final client = MockClient((_) async => throw StateError('Unexpected HTTP request'));
+    addTearDown(client.close);
+    const mp4 = 'https://cdn.test/01.mp4?preview=list.m3u8&token=a%252Fb';
+    const playlist = 'https://cdn.test/02.m3u8?token=a%252Fb&other=1';
+    String atom(String source) => Uri.https(
+      'pl.girigirilove.com', '/addons/aplyer/atom.php', {'key': '0', 'url': source},
+    ).toString();
+    final browser = _FixtureWebView((url) {
+      expect(url, atom(playlist));
+      return const ResolvedStream(url: playlist, type: hlsMediaType);
+    });
+    final resolver = PlayResolver(webview: browser, httpClient: client);
+    for (final (url, isHls) in [(mp4, false), (playlist, true)]) {
+      expect(isMediaUrl(atom(url)), isFalse);
+      final stream = await resolver.resolveEpisode(episodeUrl: atom(url), rule: giri);
+      expect(stream.urlForRule(giri), url);
+      expect(stream.isHls, isHls);
+    }
+  });
+
+  test('Giri only changes an ambiguous playlist when the bytes prove MP4', () async {
+    final giri = all.singleWhere((rule) => rule.name == 'giriGiriLove');
+    final page = Uri.https('pl.girigirilove.com', '/addons/aplyer/atom.php', {
+      'key': '0',
+      'url': 'opaque-episode',
+    }).toString();
+    const media = 'https://cdn.test/media?format=m3u8&token=a%252Fb';
+    for (final (body, isHls) in [
+      ([0, 0, 0, 24, 102, 116, 121, 112], false),
+      (utf8.encode('#EXTM3U\n#EXTINF:2,\na.ts'), true),
+    ]) {
+      var requests = 0;
+      final client = MockClient((request) async {
+        requests++;
+        expect(request.url.toString(), media);
+        expect(request.headers['Range'], 'bytes=0-63');
+        return http.Response.bytes(body, 206);
+      });
+      addTearDown(client.close);
+      final browser = _FixtureWebView((url) {
+        expect(url, page);
+        return const ResolvedStream(url: media, type: hlsMediaType);
+      });
+      final stream = await PlayResolver(webview: browser, httpClient: client)
+          .resolveEpisode(episodeUrl: page, rule: giri);
+      expect(requests, 1);
+      expect(stream.urlForRule(giri), media);
+      expect(stream.isHls, isHls);
+    }
+  });
 }
 
 class _LmmWebView implements WebViewResolver {
@@ -135,4 +188,22 @@ class _LmmWebView implements WebViewResolver {
     if (opened.length == 1) throw const ResolveException('test player fallback');
     return const ResolvedStream(url: 'https://cdn.test/episode.mp4');
   }
+}
+
+
+class _FixtureWebView implements WebViewResolver {
+  _FixtureWebView(this.respond);
+
+  final ResolvedStream Function(String) respond;
+
+  @override
+  bool get available => true;
+
+  @override
+  Future<ResolvedStream> resolve(
+    String url, {
+    String referer = '',
+    bool legacy = false,
+    Duration timeout = const Duration(seconds: 25),
+  }) async => respond(url);
 }

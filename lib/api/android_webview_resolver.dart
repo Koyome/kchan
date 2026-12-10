@@ -38,9 +38,11 @@ import 'package:webview_flutter_android/webview_flutter_android.dart';
 import 'play_resolver.dart';
 import 'xfdm_web_playback.dart';
 import 'diag_log.dart';
+import 'giri_playback.dart';
 
 /// 是否为媒体流地址
 bool isMediaUrl(String u) {
+  if (isGiriPlayerPage(u)) return false;
   final l = u.toLowerCase();
   if (l.startsWith('blob:') || l.startsWith('data:')) return false;
   const bad = [

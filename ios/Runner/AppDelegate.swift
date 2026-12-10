@@ -590,8 +590,9 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
           let host = page.host?.lowercased() else { return nil }
     let lmmEpisode = sefunLmmHosts.contains(host) &&
       page.path.range(of: #"^/play/\d+_\d+_\d+\.html$"#, options: .regularExpression) != nil
+    let lmmPlayer = host == "yun.92cj.com" && page.path == "/yunbox/"
     guard host == "dp.no3acg.com" ||
-          lmmEpisode ||
+          lmmEpisode || lmmPlayer ||
           (sefunHosts.contains(host) && page.path.hasPrefix("/addons/dp/player/"))
     else { return nil }
     return URL(string: "https://\(host)/")
@@ -653,7 +654,8 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
         decisionHandler(.allow)
       } else if http.statusCode >= 400 {
         decisionHandler(.cancel)
-        finish(FlutterError(code: http.statusCode >= 500 ? "navigation_failed" : "source_http_error",
+        let retryable = http.statusCode >= 500 || (startsOnSefun && http.statusCode == 408)
+        finish(FlutterError(code: retryable ? "navigation_failed" : "source_http_error",
                             message: "\(source) 播放页返回 HTTP \(http.statusCode)", details: nil))
       } else {
         if (200..<300).contains(http.statusCode) { pageHTTPError = nil }
@@ -698,8 +700,10 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
       if startsOnSefun {
         guard let sefunReferer else { return }
         if media["sefun"] as? Bool == true && media["unavailable"] as? Bool == true {
-          finish(FlutterError(code: "sefun_player_error", message: "七色番播放器暂未提供这一集的媒体地址",
-                              details: nil))
+          if pendingMedia == nil {
+            finish(FlutterError(code: "sefun_player_error", message: "七色番播放器暂未返回本集视频",
+                                details: nil))
+          }
           return
         }
         referer = sefunReferer

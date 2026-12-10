@@ -43,6 +43,7 @@ import '../api/resolver_platform.dart';
 import '../api/video_sources.dart' show PlayInfo;
 import '../api/window_ctl.dart' as windowCtl;
 import '../api/ios_webview_resolver.dart';
+import '../api/giri_playback.dart';
 import '../api/sefun_playback.dart';
 import '../api/xfdm_web_playback.dart';
 import '../models.dart';
@@ -1221,7 +1222,9 @@ class _PlayerPageState extends State<PlayerPage> {
     }
 
     // 在线续播优先用剧集页重新解析，旧直链可能已经过期。
-    final savedUrl = widget.playUrl;
+    final savedAddress = widget.playUrl;
+    final savedGiriPage = savedAddress != null && isGiriPlayerPage(savedAddress);
+    final savedUrl = savedGiriPage ? giriEpisodeMp4Url(savedAddress) : savedAddress;
     if (savedUrl != null && savedUrl.isNotEmpty && overridePageUrl == null &&
         (widget.offline || !_isMobile || rule == null || (pageUrl ?? '').isEmpty)) {
       var started = false;
@@ -1229,6 +1232,9 @@ class _PlayerPageState extends State<PlayerPage> {
         started = await _startPlayback(PlayInfo(
           url: savedUrl,
           type: mediaTypeForUrl(savedUrl) ?? 'video/mp4',
+          urlIsCanonical: savedGiriPage,
+          headers: savedGiriPage
+              ? const {'Referer': 'https://ani.girigirilove.com/'} : const {},
         ));
       } catch (_) {
         if (!_isMobile) rethrow;
