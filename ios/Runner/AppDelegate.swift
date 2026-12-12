@@ -464,6 +464,7 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
   private var pendingVideoElement = false
   private var pageHTTPError: (source: String, status: Int)?
   private var startsOnSefun = false
+  private var sefunEpisodePath: String?
   private var sefunNavigationOrigin: URL?
   private var userAgent = ""
   private var reply: FlutterResult?
@@ -504,6 +505,7 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
     startsOnMoonci = Self.moonciHosts.contains(url.host?.lowercased() ?? "")
     startsOnSefun = Self.sefunHosts.contains(url.host?.lowercased() ?? "") &&
       url.path.range(of: #"^/vodplay/\d+-\d+-\d+\.html$"#, options: .regularExpression) != nil
+    if startsOnSefun { sefunEpisodePath = url.path }
     parent.insertSubview(webView, at: 0)
     var request = URLRequest(url: url)
     if startsOnSefun { request.cachePolicy = .reloadIgnoringLocalCacheData }
@@ -518,7 +520,7 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
       guard let self else { return }
       if let error = self.pageHTTPError {
         self.finish(FlutterError(code: "source_http_error",
-          message: "\(error.source) 播放页返回 HTTP \(error.status)", details: nil))
+          message: "\(error.source) 播放页返回 HTTP \(error.status)", details: error.status))
       } else {
         self.finish(FlutterError(code: "timeout", message: "播放页暂未返回视频流", details: nil))
       }
@@ -656,7 +658,7 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
         decisionHandler(.cancel)
         let retryable = http.statusCode >= 500 || (startsOnSefun && http.statusCode == 408)
         finish(FlutterError(code: retryable ? "navigation_failed" : "source_http_error",
-                            message: "\(source) 播放页返回 HTTP \(http.statusCode)", details: nil))
+                            message: "\(source) 播放页返回 HTTP \(http.statusCode)", details: http.statusCode))
       } else {
         if (200..<300).contains(http.statusCode) { pageHTTPError = nil }
         decisionHandler(.allow)
@@ -670,6 +672,16 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
                decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
     let url = action.request.url
     // Keep an unrelated top-level redirect from replacing the episode.
+    if action.targetFrame?.isMainFrame == true, let page = url {
+      if let selected = sefunEpisodePath, page.path.hasPrefix("/vodplay/"), page.path != selected {
+        decisionHandler(.cancel)
+        return
+      }
+      if let expected = xfdmPath, Self.isXfdmEpisode(page), page.path != expected {
+        decisionHandler(.cancel)
+        return
+      }
+    }
     if startsOnSefun, action.targetFrame?.isMainFrame == true,
        let page = networkURL(url?.absoluteString),
        !Self.sefunHosts.contains(page.host?.lowercased() ?? ""),
@@ -695,7 +707,8 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
     let sefunReferer = startsOnSefun && origin.host.lowercased() == frameURL?.host?.lowercased()
       ? Self.sefunPlayerOrigin(frameURL) : nil
     if message.name == "KChanMedia", let media = message.body as? [String: Any] {
-      let xfdm = media["xfdmPlayback"] as? Bool == true || media["xfdmStatus"] != nil
+      let xfdm = media["xfdmPlayback"] as? Bool == true || media["xfdmStatus"] != nil ||
+        media["xfdmUnavailable"] as? Bool == true
       var referer = page
       if startsOnSefun {
         guard let sefunReferer else { return }
@@ -715,13 +728,20 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
               (frame.isMainFrame && xfdmPath == playerPage.path) ||
                 (frameURL?.host == playerPage.host && frameURL?.path == playerPage.path &&
                  (xfdmPath == nil || xfdmPath == playerPage.path)) else { return }
+        if media["xfdmUnavailable"] as? Bool == true {
+          if pendingMedia == nil {
+            finish(FlutterError(code: "direct_media_error", message: "稀饭暂未返回本集可用的视频地址",
+                                details: nil))
+          }
+          return
+        }
         if let status = media["xfdmStatus"] as? Int, status >= 400 {
           if status == 429 {
             sourceThrottled(page: playerPage, retryAfter: media["retryAfter"] as? Int,
                             playbackApi: true)
           } else {
-            finish(FlutterError(code: "source_http_error",
-                message: "稀饭播放接口返回 HTTP \(status)", details: nil))
+            let code = status == 408 || status >= 500 ? "navigation_failed" : "source_http_error"
+            finish(FlutterError(code: code, message: "稀饭播放接口返回 HTTP \(status)", details: status))
           }
           return
         }
@@ -794,6 +814,7 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
       "userAgent": userAgent, "verified": verified
     ]
     if let expiresAtMs { result["expiresAtMs"] = expiresAtMs }
+    if issued { result["issued"] = true }
     if (startsOnMoonci || startsOnSefun || xfdmPath != nil) && !verified && !issued {
       if pendingMedia != nil && (pendingVideoElement || !videoElement) { return true }
       pendingMedia?.cancel()

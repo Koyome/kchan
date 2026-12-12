@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'k_notice_dialog.dart';
 import 'loading.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -69,7 +70,10 @@ Future<Map<String, dynamic>?> fetchAnnouncementJson() async {
         kLog('[远程公告] HTTP ${res.statusCode}，跳过');
         return null;
       }
-      final body = await utf8.decoder.bind(res).join();
+      final body = await utf8.decoder
+          .bind(res)
+          .join()
+          .timeout(const Duration(seconds: 4));
       final j = jsonDecode(body);
       if (j is Map<String, dynamic>) return j;
       return null;
@@ -82,14 +86,15 @@ Future<Map<String, dynamic>?> fetchAnnouncementJson() async {
   }
 }
 
-/// 拉取并展示远程公告（没有新公告就什么都不做）
-Future<void> maybeShowRemoteAnnouncement(BuildContext context) async {
-  final data = await fetchAnnouncementJson();
-  if (data == null) return;
-
+/// 只在用户按下确认时记为已读，返回键或点击遮罩保留未读状态。
+Future<void> maybeShowRemoteAnnouncement(
+  BuildContext context,
+  Map<String, dynamic> data,
+) async {
   final id = (data['id'] ?? '').toString();
   final rawImage = (data['image'] ?? '').toString().trim();
-  final imageUrl = (rawImage.startsWith('http://') || rawImage.startsWith('https://'))
+  final imageUrl =
+      (rawImage.startsWith('http://') || rawImage.startsWith('https://'))
       ? rawImage
       : '';
   final title = (data['title'] ?? '').toString().trim();
@@ -103,50 +108,22 @@ Future<void> maybeShowRemoteAnnouncement(BuildContext context) async {
   }
   if (!context.mounted) return;
 
-  kLog('[远程公告] 展示 $id · $title'
-      '${imageUrl.isEmpty ? '' : ' · 图片 $imageUrl'}');
-  await showDialog<void>(
-    context: context,
-    useRootNavigator: true,
-    barrierDismissible: true,
-    builder: (ctx) {
-      final cs = Theme.of(ctx).colorScheme;
-      return AlertDialog(
-        title: Text(title,
-            style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
-        content: SizedBox(
-          width: double.maxFinite,
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-                maxHeight: MediaQuery.sizeOf(ctx).height * 0.62),
-            child: SingleChildScrollView(
-              child: AnnouncementContent(imageUrl: imageUrl, body: body),
-            ),
-          ),
-        ),
-        actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-        actions: [
-          SizedBox(
-            width: double.infinity,
-            child: FilledButton(
-              onPressed: () async {
-                await _writeSeen(id);
-                if (!ctx.mounted) return;
-                final route = ModalRoute.of(ctx);
-                if (route != null && route.isCurrent) {
-                  Navigator.of(ctx).pop();
-                }
-              },
-              child: Text('我知道了',
-                  style: TextStyle(fontSize: 13, color: cs.onPrimary)),
-            ),
-          ),
-        ],
-      );
-    },
+  kLog(
+    '[远程公告] 展示 $id · $title'
+    '${imageUrl.isEmpty ? '' : ' · 图片 $imageUrl'}',
   );
+  final time = (data['time'] ?? '').toString().trim();
+  final stamp = RegExp(r'^\d{4}[-/]\d{1,2}[-/]\d{1,2}').firstMatch(time)?[0];
+  final accepted = await showKNotice(
+    context,
+    category: '公告',
+    title: title,
+    body: AnnouncementContent(imageUrl: imageUrl, body: body),
+    footnote: stamp?.replaceAll(RegExp(r'[-/]'), '.'),
+    accept: '我知道了',
+  );
+  if (accepted) await _writeSeen(id);
 }
-
 
 /// 公告正文（图片可选 + 文字可选）。
 ///
@@ -172,12 +149,15 @@ class AnnouncementContent extends StatelessWidget {
       children: [
         if (imageUrl.isNotEmpty) ...[
           ClipRRect(
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: BorderRadius.circular(14),
             child: Image.network(
               imageUrl,
-              fit: BoxFit.cover,
+              fit: BoxFit.fitWidth,
+              semanticLabel: '公告配图',
               // 图片失败：什么都不显示，正文照常（不弹错、不占位）
-              errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+              errorBuilder: (_, __, ___) => body.isEmpty
+                  ? const Text('公告图片暂时无法加载，请稍后再试。')
+                  : const SizedBox.shrink(),
               loadingBuilder: (c, child, progress) {
                 if (progress == null) return child;
                 return Container(
@@ -196,11 +176,13 @@ class AnnouncementContent extends StatelessWidget {
           if (body.isNotEmpty) const SizedBox(height: 12),
         ],
         if (body.isNotEmpty)
-          Text(body,
-              style: Theme.of(context)
-                  .textTheme
-                  .bodyMedium
-                  ?.copyWith(fontSize: 13, height: 1.7)),
+          Text(
+            body,
+            style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+              color: cs.onSurface.withValues(alpha: .86),
+              height: 1.78,
+            ),
+          ),
       ],
     );
   }

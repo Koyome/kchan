@@ -11,7 +11,6 @@ import '../store/local_store.dart';
 import '../theme.dart';
 import '../widgets/announcement.dart';
 import '../widgets/app_logo.dart';
-import '../widgets/remote_announcement.dart';
 import '../widgets/update_prompt.dart';
 import '../api/subject_scores.dart';
 import '../widgets/common.dart';
@@ -46,12 +45,9 @@ class _HomePageState extends State<HomePage> {
     // 【v2.1.12】启动公告：首帧后弹出（关闭后 14 天内不再显示）
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      maybeShowAnnouncement(context).then((_) async {
-        if (!mounted) return;
-        // 先看有没有远程公告（推送生效），再检查更新
-        await maybeShowRemoteAnnouncement(context);
-        if (mounted) maybePromptUpdate(context);
-      });
+      unawaited(maybeShowAnnouncement(context).then((_) async {
+        if (mounted) await maybePromptUpdate(context);
+      }));
     });
     // 【v1.9.2】中文名在后台补齐后无感刷新（不再阻塞首屏）
     BangumiApi.nameEnrichTick.addListener(_onNamesEnriched);

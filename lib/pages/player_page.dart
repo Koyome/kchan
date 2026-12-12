@@ -672,7 +672,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
   // ───────────────────── 键盘快捷键 ─────────────────────
 
-  /// 切换弹幕显示（右上角按钮 / `D` 键共用）
+  /// 切换弹幕显示（左下角按钮 / `D` 键共用）
   ///
   /// 【v2.0.0 修「弹幕能开不能关」】
   /// 原先存在**两个互不相干的状态**：
@@ -1224,17 +1224,20 @@ class _PlayerPageState extends State<PlayerPage> {
     // 在线续播优先用剧集页重新解析，旧直链可能已经过期。
     final savedAddress = widget.playUrl;
     final savedGiriPage = savedAddress != null && isGiriPlayerPage(savedAddress);
-    final savedUrl = savedGiriPage ? giriEpisodeMp4Url(savedAddress) : savedAddress;
+    final savedUrl = savedGiriPage ? giriEpisodeMediaUrl(savedAddress) : savedAddress;
     if (savedUrl != null && savedUrl.isNotEmpty && overridePageUrl == null &&
         (widget.offline || !_isMobile || rule == null || (pageUrl ?? '').isEmpty)) {
+      final savedType = mediaTypeForUrl(savedUrl) ?? 'video/mp4';
       var started = false;
       try {
         started = await _startPlayback(PlayInfo(
           url: savedUrl,
-          type: mediaTypeForUrl(savedUrl) ?? 'video/mp4',
+          type: savedType,
           urlIsCanonical: savedGiriPage,
           headers: savedGiriPage
-              ? const {'Referer': 'https://ani.girigirilove.com/'} : const {},
+              ? {'Referer': savedType == hlsMediaType
+                  ? 'https://pl.girigirilove.com/' : 'https://ani.girigirilove.com/'}
+              : const {},
         ));
       } catch (_) {
         if (!_isMobile) rethrow;
@@ -1319,7 +1322,7 @@ class _PlayerPageState extends State<PlayerPage> {
       final expiry = cached.info.expiresAtMs;
       final ttl = sefun ? 45000 : _resolveTtlMs;
       if (now - cached.at < ttl &&
-          (expiry == null || now + 1500 < expiry)) {
+          mediaUrlIsFresh(expiry, now)) {
         kLog('[播放] 命中解析缓存（${rule.name}），直接起播');
         var ok = false;
         try {
@@ -4493,6 +4496,16 @@ class _PlayerPageState extends State<PlayerPage> {
 
   VideoHandle? get _controlsPlayer => _stage == _Stage.playing ? _controller : null;
 
+  bool get _canReparse =>
+      !widget.offline && _rule != null && (_pageUrl?.isNotEmpty ?? false) &&
+      (_stage == _Stage.playing || _stage == _Stage.failed);
+
+  void _reparseEpisode() {
+    if (!_canReparse) return;
+    unawaited(_boot(overridePageUrl: _pageUrl, overrideRule: _rule,
+        freshAttempt: true, forceResolve: true));
+  }
+
   Widget _miniControls() {
     final c = _controlsPlayer;
     return Stack(
@@ -4504,7 +4517,7 @@ class _PlayerPageState extends State<PlayerPage> {
         ),
         // 【v2.2.0】右上角超分入口：竖屏（非全屏）时顶部控制栏不显示，
         // 所以这里单独放一个，保证任何播放形态都能一键切换档位。
-        if (_showSrControl || _brightnessSupported)
+        if (_showSrControl || _brightnessSupported || !widget.offline)
           Positioned(
             // 避开状态栏：竖屏视频区从 y=0 开始，直接 top:6 会被状态栏盖住
             top: MediaQuery.of(context).padding.top + 6,
@@ -4532,6 +4545,9 @@ class _PlayerPageState extends State<PlayerPage> {
                     ),
                   ),
                 ],
+                if (!widget.offline)
+                  _miniBtn(Icons.refresh, _canReparse ? _reparseEpisode : null,
+                      solar: 'refresh', label: '重新解析本集'),
               ],
             ),
           ),
@@ -4564,6 +4580,13 @@ class _PlayerPageState extends State<PlayerPage> {
                             c == null ? null : _togglePlayPause,
                             label: playing ? '暂停' : '播放',
                           ),
+                          _miniBtn(
+                            _danmakuStyle.enabled
+                                ? Icons.subtitles_rounded
+                                : Icons.subtitles_off_rounded,
+                            _toggleDanmaku,
+                            label: '弹幕',
+                          ),
                           const Spacer(),
                           if (_isIos)
                             _miniBtn(
@@ -4572,13 +4595,6 @@ class _PlayerPageState extends State<PlayerPage> {
                               solar: 'screencast',
                               label: '投屏',
                             ),
-                          _miniBtn(
-                            _danmakuStyle.enabled
-                                ? Icons.subtitles_rounded
-                                : Icons.subtitles_off_rounded,
-                            _toggleDanmaku,
-                            label: '弹幕',
-                          ),
                           _miniBtn(
                             Icons.fullscreen_rounded,
                             _toggleFullscreen,
@@ -5474,21 +5490,12 @@ class _PlayerPageState extends State<PlayerPage> {
                     size: 20),
                 tooltip: '投屏到电视',
               ),
-            if (_isMobile || _danmakus.isNotEmpty)
+            if (!widget.offline)
               IconButton(
-                // 【v2.0.0 修】原来改的是 `_danmakuVisible` —— 那是**另一个**
-                // 独立状态，只控制图标显隐，从不同步到 DanmakuLayer 真正读的
-                // `_danmakuStyle.enabled`，所以「能开不能关」。
-                // 现已合并为单一状态，按钮与 D 键共用 _toggleDanmaku()。
-                onPressed: _toggleDanmaku,
-                icon: Icon(
-                  _danmakuStyle.enabled
-                      ? Icons.subtitles
-                      : Icons.subtitles_off_outlined,
-                  color: Colors.white,
-                  size: 20,
-                ),
-                tooltip: _danmakuStyle.enabled ? '关闭弹幕' : '打开弹幕',
+                onPressed: _canReparse ? _reparseEpisode : null,
+                icon: SolarIcon('refresh', fallback: Icons.refresh, size: 22,
+                    color: _canReparse ? Colors.white : Colors.white38),
+                tooltip: '重新解析本集',
               ),
             IconButton(
               onPressed: () => Store.progress.markWatched(
@@ -5782,18 +5789,16 @@ class _PlayerPageState extends State<PlayerPage> {
                 icon: _playerIcon('rewind-10-seconds-forward', Icons.forward_10, 24),
                 tooltip: '快进 10 秒 (→)',
               ),
-              // 【v2.2.0】重新解析本集：从顶栏挪到快进旁边（用户要求）
-              IconButton(
-                onPressed: _stage == _Stage.playing
-                    ? () => _boot(
-                        overridePageUrl: _pageUrl,
-                        overrideRule: _rule,
-                        freshAttempt: true,
-                        forceResolve: true)
-                    : null,
-                icon: _playerIcon('refresh', Icons.refresh, 22),
-                tooltip: '重新解析本集',
-              ),
+              if (useMobilePresentation || _danmakus.isNotEmpty)
+                IconButton(
+                  onPressed: _toggleDanmaku,
+                  icon: Icon(
+                    _danmakuStyle.enabled ? Icons.subtitles : Icons.subtitles_off_outlined,
+                    color: Colors.white,
+                    size: 22,
+                  ),
+                  tooltip: _danmakuStyle.enabled ? '关闭弹幕' : '打开弹幕',
+                ),
             ];
             final options = <Widget>[
               // 上一集 / 下一集（Kazumi 同款快捷切集）
@@ -5870,19 +5875,6 @@ class _PlayerPageState extends State<PlayerPage> {
                 onPressed: c == null ? null : () => setState(() => _locked = true),
                 icon: const Icon(Icons.lock_open_outlined, color: Colors.white, size: 20),
                 tooltip: '锁定',
-              ),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-                decoration: BoxDecoration(
-                  border: Border.all(color: Colors.white24, width: .8),
-                  borderRadius: BorderRadius.circular(4),
-                ),
-                child: Text(_rule?.name ?? 'HLS',
-                    style: const TextStyle(
-                        color: Colors.white70,
-                        fontSize: 9.5,
-                        fontFamily: K.monoFamily, fontFamilyFallback: K.monoFallback,
-                        letterSpacing: .6)),
               ),
             ];
             return Column(

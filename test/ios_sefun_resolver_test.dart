@@ -124,6 +124,27 @@ void main() {
     expect(loads, 1);
   });
 
+  test('refreshes a missing Xfdm issue once and avoids probing a signed MP4', () async {
+    const episode = 'https://next.xifanacg.com/anime/26/play/329';
+    const media = '/show.mp4?sig=take%252Fone+two';
+    final requests = <String>[];
+    cdn.listen((request) async {
+      requests.add(request.uri.path);
+      await request.response.close();
+    });
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'cancel') return null;
+      expect(call.arguments['url'], episode);
+      if (++loads == 1) throw PlatformException(code: 'direct_media_error');
+      return {...result(media, playerReferer: episode), 'issued': true};
+    });
+    final stream = await IosWebViewResolver().resolve(episode);
+    expect(loads, 2);
+    expect(requests, isEmpty);
+    expect(stream.url, base.resolve(media).toString());
+    expect(stream.isHls, isFalse);
+  });
+
   test('surfaces a rate limit without reopening the player', () async {
     cdn.listen((request) async {
       request.response.statusCode = HttpStatus.tooManyRequests;

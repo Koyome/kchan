@@ -10,6 +10,7 @@ import 'package:flutter/services.dart';
 import '../api/bangumi_api.dart';
 import '../api/self_check.dart';
 import '../api/update_service.dart';
+import '../widgets/update_prompt.dart';
 import '../api/danmaku_api.dart' show DandanCredentials;
 import '../widgets/danmaku_controls.dart';
 import '../api/follow_updates.dart';
@@ -114,7 +115,7 @@ class _SettingsPageState extends State<SettingsPage> {
     });
     try {
       final cur = await UpdateService.currentVersion();
-      final info = await UpdateService.check();
+      final info = await UpdateService.check(current: cur);
       if (!mounted) return;
       if (info == null) {
         setState(() {
@@ -123,27 +124,18 @@ class _SettingsPageState extends State<SettingsPage> {
         });
         return;
       }
-      final sizeMb = info.size > 0
-          ? '${(info.size / 1024 / 1024).toStringAsFixed(1)} MB'
-          : '';
-      final go = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: Text('发现新版本 v${info.version}'),
-          content: Text('当前 v${cur.isEmpty ? "?" : cur} → v${info.version}\n'
-              '${info.assetName}\n$sizeMb\n\n'
-              '${Platform.isWindows ? "在浏览器下载 ZIP，解压后运行。" : "下载完成后会调起系统安装器，点「安装」即可覆盖更新（数据保留）。"}'),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('稍后')),
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: Text(Platform.isWindows ? '下载 ZIP' : '下载并安装'),
-            ),
-          ],
-        ),
-      );
+      final go = await showUpdatePrompt(context, info, current: cur);
+      if (!mounted) return;
       if (go != true) {
         if (mounted) setState(() { _updating = false; _updateMsg = '已取消'; });
+        return;
+      }
+      if (Platform.isIOS) {
+        await UpdateService.openIosDownload();
+        if (mounted) setState(() {
+          _updating = false;
+          _updateMsg = '已打开官网，请下载 IPA 并自行签名安装';
+        });
         return;
       }
       if (Platform.isWindows) {
@@ -846,8 +838,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         useRootNavigator: true,
                       ),
                     ),
-                    // 【v2.1.12】应用内更新
-                    if (!Platform.isIOS)
+                    // 仅提示当前平台的正式版本。
                     ListTile(
                       contentPadding: EdgeInsets.zero,
                       dense: true,
@@ -855,7 +846,8 @@ class _SettingsPageState extends State<SettingsPage> {
                       title: const Text('检查更新', style: TextStyle(fontSize: 14)),
                       subtitle: _updateMsg.isEmpty
                           ? Text(
-                              Platform.isWindows ? '检查 Windows 发布包' : '修 bug、加线路后可直接在应用内升级',
+                              Platform.isIOS ? '检查 iOS 和 iPadOS 版本' :
+                              Platform.isWindows ? '检查 Windows 发布包' : '下载并安装最新版本',
                               style: const TextStyle(fontSize: 11.5))
                           : Text(_updateMsg,
                               style: TextStyle(

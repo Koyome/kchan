@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 
 import '../store/local_store.dart';
-import '../theme.dart';
+import 'k_notice_dialog.dart';
 import 'remote_announcement.dart';
 
 /// 开屏公告（首次打开显示，关闭后 14 天内不再出现）
@@ -42,7 +42,8 @@ class SplashAnnouncement {
     this.days = 14,
   });
 
-  bool get hasContent => title.trim().isNotEmpty && body.trim().isNotEmpty;
+  bool get hasContent =>
+      title.trim().isNotEmpty && (body.trim().isNotEmpty || image.isNotEmpty);
 
   /// 内置默认公告（就是原来代码里那份，内容一字未改）
   static const SplashAnnouncement builtin = SplashAnnouncement(
@@ -72,22 +73,21 @@ K酱 是完全免费、无广告、开源的软件，不会向你收取或索要
     String? body,
     String? image,
     int? days,
-  }) =>
-      SplashAnnouncement(
-        id: id ?? this.id,
-        title: title ?? this.title,
-        body: body ?? this.body,
-        image: image ?? this.image,
-        days: days ?? this.days,
-      );
+  }) => SplashAnnouncement(
+    id: id ?? this.id,
+    title: title ?? this.title,
+    body: body ?? this.body,
+    image: image ?? this.image,
+    days: days ?? this.days,
+  );
 
   Map<String, dynamic> toJson() => {
-        'id': id,
-        'title': title,
-        'body': body,
-        if (image.isNotEmpty) 'image': image,
-        'days': days,
-      };
+    'id': id,
+    'title': title,
+    'body': body,
+    if (image.isNotEmpty) 'image': image,
+    'days': days,
+  };
 
   static SplashAnnouncement? tryParse(String raw) {
     if (raw.trim().isEmpty) return null;
@@ -103,37 +103,33 @@ K酱 是完全免费、无广告、开源的软件，不会向你收取或索要
   static SplashAnnouncement? fromJson(Map<String, dynamic> j) {
     final title = (j['title'] ?? '').toString().trim();
     final body = (j['body'] ?? '').toString().trim();
-    if (title.isEmpty || body.isEmpty) return null;
+    if (title.isEmpty) return null;
     final rawImage = (j['image'] ?? '').toString().trim();
+    final image =
+        rawImage.startsWith('http://') || rawImage.startsWith('https://')
+        ? rawImage
+        : '';
+    if (body.isEmpty && image.isEmpty) return null;
     return SplashAnnouncement(
       id: (j['id'] ?? DateTime.now().millisecondsSinceEpoch.toString())
           .toString()
           .trim(),
       title: title,
       body: body,
-      image: (rawImage.startsWith('http://') || rawImage.startsWith('https://'))
-          ? rawImage
-          : '',
+      image: image,
       days: int.tryParse('${j['days'] ?? 14}') ?? 14,
     );
   }
 }
 
 /// 解析当前生效的开屏公告（本地自定义 → 远程 splash → 内置）
-Future<SplashAnnouncement> resolveSplash() async {
-  // ① 本地自定义
+SplashAnnouncement resolveSplash(Map<String, dynamic>? data) {
   final local = SplashAnnouncement.tryParse(Store.settings.splashOverrideJson);
   if (local != null) return local;
-  // ② 远程 splash（拉不到就静默）
-  try {
-    final j = await fetchAnnouncementJson();
-    final splash = j?['splash'];
-    if (splash is Map) {
-      final s = SplashAnnouncement.fromJson(splash.cast<String, dynamic>());
-      if (s != null) return s;
-    }
-  } catch (_) {}
-  // ③ 内置
+  final splash = data?['splash'];
+  if (splash is Map<String, dynamic>) {
+    return SplashAnnouncement.fromJson(splash) ?? SplashAnnouncement.builtin;
+  }
   return SplashAnnouncement.builtin;
 }
 
@@ -150,62 +146,34 @@ bool shouldShowAnnouncement([SplashAnnouncement? splash]) {
   return days >= s.days;
 }
 
-/// 展示公告（若未到展示时间则什么都不做）
+/// 共用一次请求，依次展示开屏提示和新公告，避免弹窗互相覆盖。
 Future<void> maybeShowAnnouncement(BuildContext context) async {
-  final splash = await resolveSplash();
-  if (!context.mounted) return;
-  if (!shouldShowAnnouncement(splash)) return;
-  await showSplashDialog(context, splash);
+  final data = await fetchAnnouncementJson();
+  if (!context.mounted || ModalRoute.isCurrentOf(context) == false) return;
+  final splash = resolveSplash(data);
+  if (shouldShowAnnouncement(splash)) {
+    await showSplashDialog(context, splash);
+  }
+  if (data != null && context.mounted) {
+    await maybeShowRemoteAnnouncement(context, data);
+  }
 }
 
-/// 独立出来，便于「设置 → 公告 → 预览」直接复用同一套排版
 Future<void> showSplashDialog(
-    BuildContext context, SplashAnnouncement splash) async {
-  if (!context.mounted) return;
-  await showDialog<void>(
-    context: context,
-    barrierDismissible: true,
-    builder: (ctx) {
-      final cs = Theme.of(ctx).colorScheme;
-      return AlertDialog(
-        title: Text(splash.title,
-            style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
-        content: SizedBox(
-          width: double.maxFinite,
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-                maxHeight: MediaQuery.sizeOf(ctx).height * 0.62),
-            child: SingleChildScrollView(
-              child: AnnouncementContent(
-                imageUrl: splash.image,
-                body: splash.body,
-              ),
-            ),
-          ),
-        ),
-        actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-        actions: [
-          SizedBox(
-            width: double.infinity,
-            child: FilledButton(
-              onPressed: () async {
-                // 记两条：关闭时间（14 天）+ 已读 id（换公告立刻再弹）
-                await Store.settings
-                    .setAnnouncementClosedAtMs(DateTime.now().millisecondsSinceEpoch);
-                await Store.settings.setSplashSeenId(splash.id);
-                // 【v2.1.12】只弹自己的路由：ctx 失效后 pop 会误伤栈顶弹窗
-                if (!ctx.mounted) return;
-                final route = ModalRoute.of(ctx);
-                if (route != null && route.isCurrent) {
-                  Navigator.of(ctx).pop();
-                }
-              },
-              child: Text('我知道了（${splash.days} 天内不再提示）',
-                  style: TextStyle(fontSize: 13, color: cs.onPrimary)),
-            ),
-          ),
-        ],
-      );
-    },
+  BuildContext context,
+  SplashAnnouncement splash,
+) async {
+  final accepted = await showKNotice(
+    context,
+    category: '开屏公告',
+    title: splash.title,
+    body: AnnouncementContent(imageUrl: splash.image, body: splash.body),
+    footnote: splash.days > 0 ? '确认后，${splash.days} 天内不再提示这条公告' : null,
+    accept: '我知道了',
   );
+  if (!accepted) return;
+  await Store.settings.setAnnouncementClosedAtMs(
+    DateTime.now().millisecondsSinceEpoch,
+  );
+  await Store.settings.setSplashSeenId(splash.id);
 }

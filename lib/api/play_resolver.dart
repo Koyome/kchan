@@ -204,12 +204,6 @@ Future<List<({int startMs, int endMs})>> scanInjectedAds(
       return const [];
     }
 
-    final lines = text
-        .split(RegExp(r'\r?\n'))
-        .map((l) => l.trim())
-        .where((l) => l.isNotEmpty)
-        .toList();
-
     // 统一走「共享的广告识别」（缓存代理剔除广告用的是同一份实现，
     // 避免两边判据不一致导致「扫到了却没剔」）
     final ranges = detectAdRanges(text);
@@ -235,8 +229,14 @@ class ResolveException implements Exception {
   String toString() => detail.isEmpty ? message : '$message（$detail）';
 }
 
+/// A short-lived navigation failure, not a denial, login page or rate limit.
+class TransientPlaybackException extends ResolveException {
+  const TransientPlaybackException(super.message);
+}
+
 class SourcePageException extends ResolveException {
-  const SourcePageException(super.message);
+  const SourcePageException(super.message, {this.statusCode});
+  final int? statusCode;
 }
 
 const milimiliSignInMessage = 'MiliMili 要求登录后观看';
@@ -362,11 +362,16 @@ String decodeVideoSource(String iframeUrl) {
 /// 判断某 URL 的 query 参数里是否藏有直链（decodeVideoSource 是否会有产出）
 bool hasNestedVideoSource(String url) => decodeVideoSource(url) != url;
 
+bool mediaUrlIsFresh(int? expiresAtMs, [int? now]) =>
+    expiresAtMs == null ||
+    (now ?? DateTime.now().millisecondsSinceEpoch) + 1500 < expiresAtMs;
+
 bool isMoonciPlaybackPage(String url) =>
     const {'moonci.com', 'www.moonci.com'}.contains(Uri.tryParse(url)?.host);
 
 bool isIosDirectPlaybackPage(String url) =>
-    isMoonciPlaybackPage(url) || isSefunEpisode(url) || isXfdmPlayPage(url);
+    isMoonciPlaybackPage(url) || isSefunEpisode(url) ||
+    isXfdmPlayPage(url) || isGiriPlayerPage(url);
 
 bool isLmmEpisodePage(String url) {
   final page = Uri.tryParse(url);
@@ -377,10 +382,26 @@ bool isLmmEpisodePage(String url) {
 
 bool keepsMediaUrl(KazumiRule rule) =>
     rule.usesApiChapter ||
-    const {'7sefun', 'girigirilove'}.contains(rule.name.toLowerCase());
+    const {'7sefun', 'girigirilove', 'xfdm', 'xfdmnext'}.contains(rule.name.toLowerCase());
 
 bool isDirectVideoSource(String name) =>
-    const {'moonci', 'moonic', 'xfdmnext'}.contains(name.toLowerCase());
+    const {'moonci', 'moonic', 'xfdmnext', 'xfdm'}.contains(name.toLowerCase());
+
+/// MoonCI sometimes returns HTTP 400 from its wrapper while its declared
+/// same-episode player is available. Never take the 'next' parameter.
+String? moonciDeclaredEpisode(String? wrapper) {
+  if (wrapper == null || !isMoonciPlaybackPage(wrapper)) return null;
+  final uri = Uri.parse(wrapper);
+  if (uri.scheme != 'https' || uri.port != 443 || uri.userInfo.isNotEmpty ||
+      !const {'/player', '/player/'}.contains(uri.path)) {
+    return null;
+  }
+  final target = uri.queryParameters['url'];
+  if (target == null || !isXfdmPlayPage(target)) return null;
+  final page = Uri.parse(target);
+  if (page.scheme != 'https' || page.port != 443) return null;
+  return target;
+}
 
 const hlsMediaType = 'application/x-mpegURL';
 
@@ -1213,51 +1234,74 @@ class PlayResolver {
     // 两个候选并发会互相抢导航，还可能各自触发一次播放 ——
     // 表现就是「解析不稳定」+「两路声音叠加」。
     // 速度交给原生嗅探（请求层拦截），不靠并发抢时间。
-    final shortBudget = iosPlayback ||
-        (!kIsWeb && Platform.isAndroid);
-    final watch = shortBudget ? (Stopwatch()..start()) : null;
+    final watch = Stopwatch()..start();
     ResolveException? pageFailure;
     for (final (index, target) in candidates.indexed) {
       if (_cancelled || !webview.available) break;
       final limited = XfdmPlaybackRateLimit.activeFor(target);
       if (limited != null) throw limited;
-      var budget = watch == null ? timeout : timeout - watch.elapsed;
-      if (budget <= Duration.zero) break;
-      if (shortBudget && index < candidates.length - 1) {
-        // Leave time to try the original page if the embedded player needs it.
-        budget = iosPlayback && isMoonciPlaybackPage(target)
-            ? budget * 4 ~/ 5
-            : budget * 2 ~/ 3;
-      }
-      kLog('[Resolver] 解析候选: $target');
-      try {
-        final s = await webview.resolve(
-          target,
-          referer: episodePage != null && target != episodePage
-              ? episodePage
-              : referer,
-          legacy: legacy,
-          timeout: budget,
+      final remaining = timeout - watch.elapsed;
+      if (remaining <= Duration.zero) break;
+      final sefun = isSefunEpisode(target);
+      final xfdm = isXfdmPlayPage(target);
+      final giri = isGiriPlayerPage(target);
+      final scoped = sefun || xfdm || giri;
+      final more = index < candidates.length - 1;
+      final budget = !more ? remaining
+          : moonciDeclaredEpisode(target) != null ? remaining ~/ 2
+          : iosPlayback && isMoonciPlaybackPage(target) ? remaining * 4 ~/ 5
+          : remaining * 2 ~/ 3;
+      final candidateReferer = episodePage != null && target != episodePage
+          ? episodePage : referer;
+      kLog('[Resolver] 解析候选 ${Uri.tryParse(target)?.host}');
+      Future<ResolvedStream> attempt(Duration limit) async {
+        final result = await webview.resolve(
+          target, referer: candidateReferer, legacy: legacy && !xfdm, timeout: limit,
         );
-        if (!s.isEmpty) {
-          if (looksLikeAdUrl(s.url, type: s.type)) {
-            _traceRejectedMedia('webview', target, s.url);
-            onAd(s.url);
+        if (scoped && !_cancelled && webview.available &&
+            (result.isEmpty || !mediaUrlIsFresh(result.expiresAtMs) ||
+             isGiriPlayerPage(result.url))) {
+          throw const TransientPlaybackException('暂未取得本集可用的视频地址');
+        }
+        return result;
+      }
+      try {
+        final started = watch.elapsed;
+        ResolvedStream stream;
+        try {
+          final firstBudget = sefun && !iosPlayback && budget >= const Duration(seconds: 12)
+              ? budget * 2 ~/ 3 : budget;
+          stream = await attempt(firstBudget);
+        } on TransientPlaybackException {
+          final left = budget - (watch.elapsed - started);
+          if (!scoped || _cancelled || !webview.available ||
+              left < const Duration(seconds: 3)) {
+            rethrow;
+          }
+          final limitedNow = XfdmPlaybackRateLimit.activeFor(target);
+          if (limitedNow != null) throw limitedNow;
+          kLog('[Resolver] 临时失败，仅重载当前集一次');
+          stream = await attempt(left);
+        }
+        if (_cancelled) return null;
+        if (!stream.isEmpty) {
+          if (looksLikeAdUrl(stream.url, type: stream.type)) {
+            _traceRejectedMedia('webview', target, stream.url);
+            onAd(stream.url);
             continue;
           }
-          return s;
+          return stream;
         }
+      } on XfdmPlaybackRateLimit {
+        rethrow;
       } on SourcePageException catch (e) {
+        if (scoped || const {401, 403, 429}.contains(e.statusCode)) rethrow;
         pageFailure = e;
+      } on ResolveException catch (e) {
+        if (scoped || (iosPlayback && isMoonciPlaybackPage(target))) pageFailure = e;
+        kLog('[Resolver] WebView 尝试失败 (${Uri.tryParse(target)?.host}): $e');
       } catch (e) {
-        if (e is XfdmPlaybackRateLimit ||
-            (e is ResolveException && iosPlayback && isSefunEpisode(target))) {
-          rethrow;
-        }
-        if (e is ResolveException && iosPlayback && isIosDirectPlaybackPage(target)) {
-          pageFailure = e;
-        }
-        kLog('[Resolver] WebView 尝试失败 ($target): $e');
+        kLog('[Resolver] WebView 尝试失败 (${Uri.tryParse(target)?.host}): $e');
       }
     }
     if (pageFailure != null && !_cancelled) throw pageFailure;
@@ -1317,8 +1361,7 @@ class PlayResolver {
         held = false;
       }
     }
-    if (!held && (iosPlayback || isXfdmPlayPage(episodeUrl) ||
-        (!kIsWeb && Platform.isWindows))) return null;
+    if (!held) return null;
     ResolvedStream? hit;
     try {
       hit = await _raceWebviewCandidates(
@@ -1330,7 +1373,7 @@ class PlayResolver {
         onAd: (u) => kLog('[Resolver] WebView 命中是广告地址，弃用: $u'),
       );
     } finally {
-      if (held) ResolveGate.instance.release();
+      ResolveGate.instance.release();
     }
     if (hit == null || hit.isEmpty) return null;
     kLog('[Resolver] WebView（SPA 直入）命中: ${Uri.tryParse(hit.url)?.host}');
@@ -1466,22 +1509,24 @@ class PlayResolver {
     episodeUrl = applyHostFixup(episodeUrl);
     final referer = applyHostFixup(
         rule.referer.isNotEmpty ? rule.referer : rule.baseURL);
-    final legacy = rule.useLegacyParser || rule.api == '1';
+    final legacy = !isXfdmPlayPage(episodeUrl) &&
+        (rule.useLegacyParser || rule.api == '1');
     final fastPage = iosPlayback || (isDirectVideoSource(rule.name) &&
         (download || (!kIsWeb && Platform.isAndroid)));
-    kLog('[Resolver] 解析 ${rule.name} 的 $episodeUrl (legacy=$legacy)');
+    kLog('[Resolver] 解析 ${rule.name} · ${Uri.tryParse(episodeUrl)?.host} (legacy=$legacy)');
 
     final giri = rule.name.toLowerCase() == 'girigirilove';
     // Old Giri play pages wrap the same public link now returned by the API.
     final giriMedia = giri ? giriEpisodeMp4Url(episodeUrl) : null;
     final directUrl = giriMedia ?? episodeUrl;
     final direct = Uri.tryParse(directUrl);
-    if ((rule.usesApiChapter || giriMedia != null) && direct != null &&
+    if ((rule.usesApiChapter || giriMedia != null || isDirectVideoSource(rule.name)) &&
+        direct != null &&
         const {'http', 'https'}.contains(direct.scheme) &&
         direct.host.isNotEmpty && direct.userInfo.isEmpty) {
       final type = mediaTypeForPath(direct);
-      if (type != null &&
-          (isProgressiveMp4Type(type) || !looksLikeAdUrl(directUrl, type: type))) {
+      if (type != null && !looksLikeAdUrl(directUrl, type: type) &&
+          !direct.path.toLowerCase().endsWith('/init.mp4')) {
         return ResolvedStream(
           url: directUrl,
           type: type,
@@ -1523,17 +1568,37 @@ class PlayResolver {
     final apiChapterSpa =
         rule.usesApiChapter && !rule.chapterApiConfig.request.isEmpty;
     final lmm = rule.name.toLowerCase() == 'lmm' && isLmmEpisodePage(episodeUrl);
-    if (apiChapterSpa || lmm || (fastPage && isXfdmPlayPage(episodeUrl)) ||
+    if (apiChapterSpa || lmm || isXfdmPlayPage(episodeUrl) ||
+        (giri && isGiriPlayerPage(episodeUrl)) ||
         (rule.name == '7sefun' && isSefunEpisode(episodeUrl))) {
       kLog('[Resolver] 直接加载当前集播放器');
 
       final preferredPlayer = lmm && webview.available
           ? preparedLmmPlayer ?? await prepareLmmPlayer(episodeUrl, rule)
           : null;
-      final hit = await _webviewOnly(rule, episodeUrl, referer,
-          legacy: legacy, timeout: webviewTimeout, background: background,
-          preferredPlayer: preferredPlayer);
-      if (hit != null) return hit;
+      final declared = giri && isGiriPlayerPage(episodeUrl)
+          ? giriEpisodeMediaUrl(episodeUrl) : null;
+      try {
+        final hit = await _webviewOnly(rule, episodeUrl, referer,
+            legacy: legacy, timeout: webviewTimeout, background: background,
+            preferredPlayer: preferredPlayer);
+        if (hit != null) return hit;
+      } on SourcePageException {
+        rethrow;
+      } on ResolveException {
+        if (declared == null || _cancelled) rethrow;
+      }
+      // Older Atom pages can already carry the complete playlist. It still
+      // goes through the normal HLS filter, including offline downloads.
+      if (!_cancelled && declared != null &&
+          mediaTypeForPath(Uri.parse(declared)) == hlsMediaType &&
+          !looksLikeAdUrl(declared, type: hlsMediaType)) {
+        return ResolvedStream(
+          url: declared, type: hlsMediaType,
+          headers: {'Referer': 'https://pl.girigirilove.com/', 'User-Agent': _uaMobile},
+          via: 'Giri 分集清单', manualPageUrl: episodeUrl,
+        );
+      }
       return ResolvedStream(
         url: '',
         headers: {if (referer.isNotEmpty) 'Referer': referer},
@@ -1726,8 +1791,10 @@ class PlayResolver {
       // 实测 moonci 播放页里 `<player/?url=<jx>>` 这层是站内代理（同源），
       // 它几秒内就会去拉 mp4；而外层播放页要等整页渲染，常常 10s+。
       // 失败再回退原始播放页（原来的顺序），稳快兼顾。
+      final declared = moonci ? moonciDeclaredEpisode(iframeUrl) : null;
       final candidates = <String>[
         if (iframeUrl != null && iframeUrl.isNotEmpty) iframeUrl,
+        if (declared != null) declared,
         episodeUrl,
       ];
       final tried = <String>{};
@@ -1752,7 +1819,7 @@ class PlayResolver {
         }
       }
       try {
-        if (held || (!iosPlayback && (kIsWeb || !Platform.isWindows))) {
+        if (held) {
           hit = await _raceWebviewCandidates(
             candidates.where((c) => c.isNotEmpty && tried.add(c)).toList(),
             referer: referer,
@@ -1769,7 +1836,7 @@ class PlayResolver {
         if (held) ResolveGate.instance.release();
       }
       if (hit != null && !hit.isEmpty) {
-        kLog('[Resolver] WebView 命中: ${hit.url}');
+        kLog('[Resolver] WebView 命中: ${Uri.tryParse(hit.url)?.host}');
         return ResolvedStream(
           url: hit.url,
           type: hit.type,

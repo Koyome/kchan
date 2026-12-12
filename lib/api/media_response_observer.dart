@@ -14,7 +14,9 @@ const mediaResponseObserver = r'''
         !type.endsWith('/x-mpegurl') && type !== 'application/vnd.apple.mpegurl') return false;
     const result = {url, type, redirected, verified: true, page: location.href};
     if (ios) ios.postMessage(result);
-    else if (mp4) window.KChanMedia?.postMessage(JSON.stringify(result));
+    else if (mp4 || type.includes('mpegurl')) {
+      window.KChanMedia?.postMessage(JSON.stringify(result));
+    }
     return true;
   }
 
@@ -71,11 +73,12 @@ const mediaResponseObserver = r'''
 // Read the address already assigned to the site player before it has to decode.
 const mediaElementObserver = r'''
 (() => {
-  if (window.__kchanSefun) return;
+  if (window.__kchanSefun || window.__kchanElementObserver) return;
+  window.__kchanElementObserver = true;
   const ios = window.webkit?.messageHandlers?.KChanMedia;
   const sent = new WeakMap();
   const report = (video) => {
-    if (!(video instanceof HTMLVideoElement)) return;
+    if (!(video instanceof HTMLVideoElement) || video.error) return;
     const raw = video.currentSrc || video.getAttribute('src') ||
         video.querySelector('source[src]')?.src;
     if (!raw) return;
@@ -85,6 +88,7 @@ const mediaElementObserver = r'''
     const contentType = (video.getAttribute('type') ||
         video.querySelector('source[src]')?.type || '').split(';', 1)[0].trim().toLowerCase();
     const path = url.pathname.toLowerCase();
+    if (/(?:^|\/)init\.mp4$|\.(?:m4s|ts|html?|js|json)$/.test(path)) return;
     const formats = { mp4: 'video/mp4', m4v: 'video/mp4', mov: 'video/quicktime',
                       webm: 'video/webm', mkv: 'video/x-matroska', flv: 'video/x-flv' };
     const type = /mpegurl/i.test(contentType) || path.endsWith('.m3u8') ? 'application/x-mpegURL'
@@ -97,7 +101,8 @@ const mediaElementObserver = r'''
     const result = {url: url.href, type: type || 'video/mp4', verified,
                     videoElement: true, page: location.href};
     if (ios) ios.postMessage(result);
-    else if (['video/mp4', 'video/x-m4v', 'video/quicktime'].includes(type)) {
+    else if (['video/mp4', 'video/x-m4v', 'video/quicktime'].includes(result.type) ||
+             result.type === 'application/x-mpegURL') {
       window.KChanMedia?.postMessage(JSON.stringify(result));
     }
   };

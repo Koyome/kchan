@@ -1,27 +1,13 @@
-/// 应用内更新（Android）
+/// 检查平台对应的发布包，Android 在应用内安装，iOS 前往官网下载并自行签名。
 ///
-/// ## 为什么需要
-///
-/// 修 bug、加线路规则，用户不必再手动找安装包 —— App 自己检查版本、
-/// 下载、调起系统安装器。
-///
-/// ## 流程
-///
-/// 1. `check()`：读 GitHub Release，找**带 .apk 资产**的最新版本，
-///    与当前 `versionName` 比较（语义化版本）
-/// 2. `download()`：优先走自建反代 `/dl/...`（国内快），失败回落 GitHub 原始地址
-/// 3. `install()`：交给 MainActivity 的 FileProvider + ACTION_VIEW，
-///    用户点一次系统确认即可（非系统应用无法静默安装）
-///
-/// 说明：完全静默安装需要系统签名权限，普通 App 做不到；
-/// 这里做到的是「用户在 App 内一键完成下载与安装跳转」。
+/// 检查时按平台与版本筛选正式发布的附件。
+/// Android 下载完成后通过系统安装器确认安装。
 library;
 
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart' show MethodChannel, MissingPluginException;
-import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -76,11 +62,44 @@ class UpdateService {
     return 0;
   }
 
-  /// 检查是否有新版本。返回 null 表示已是最新或检查失败。
-  static Future<UpdateInfo?> check() async {
-    final assetVersion = Platform.isWindows
-        ? RegExp(r'^Kchan-Windows-v(\d+\.\d+\.\d+)\.zip$', caseSensitive: false)
-        : RegExp(r'v?(\d+\.\d+\.\d+)');
+  /// 只选择对应平台的正式包，忽略预发布包和历史归档附件。
+  static UpdateInfo? selectRelease(
+    List<dynamic> releases, {
+    required String current,
+    required bool ios,
+    required bool windows,
+  }) {
+    final pattern = windows
+        ? r'^Kchan-Windows-v(\d+\.\d+\.\d+)\.zip$'
+        : ios
+        ? r'^Kchan-iOS-v(\d+\.\d+\.\d+)(?:-b\d+)?(?:_no_sign)?\.ipa$'
+        : r'^Kchan-Android-v(\d+\.\d+\.\d+)(?:-b\d+)?(?:-universal)?\.apk$';
+    final assetVersion = RegExp(pattern, caseSensitive: false);
+    UpdateInfo? best;
+    for (final rel in releases.whereType<Map>()) {
+      if (rel['draft'] == true || rel['prerelease'] == true) continue;
+      final assets = rel['assets'];
+      if (assets is! List) continue;
+      for (final item in assets.whereType<Map>()) {
+        final name = (item['name'] ?? '').toString();
+        final version = assetVersion.firstMatch(name)?.group(1);
+        if (version == null || compare(version, current) <= 0 ||
+            (best != null && compare(version, best.version) <= 0)) {
+          continue;
+        }
+        best = UpdateInfo(
+          version: version,
+          tag: (rel['tag_name'] ?? '').toString(),
+          assetName: name,
+          assetUrl: (item['browser_download_url'] ?? '').toString(),
+          size: (item['size'] is num) ? (item['size'] as num).toInt() : 0,
+        );
+      }
+    }
+    return best;
+  }
+
+  static Future<UpdateInfo?> check({String? current}) async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 6)
       ..userAgent = BangumiApi.userAgent;
@@ -90,45 +109,23 @@ class UpdateService {
       req.headers.set(HttpHeaders.acceptHeader, 'application/vnd.github+json');
       final res = await req.close().timeout(const Duration(seconds: 10));
       if (res.statusCode != 200) {
-        kLog('[更新] 检查失败 HTTP ${res.statusCode}');
-        return null;
+        throw HttpException('检查更新失败，服务器返回 HTTP ${res.statusCode}');
       }
       final body = await utf8.decoder.bind(res).join().timeout(const Duration(seconds: 10));
       final list = jsonDecode(body);
-      if (list is! List) return null;
-
-      final cur = await currentVersion();
-      UpdateInfo? best;
-      for (final rel in list) {
-        if (rel is! Map) continue;
-        final assets = rel['assets'];
-        if (assets is! List) continue;
-        for (final a in assets) {
-          if (a is! Map) continue;
-          final name = (a['name'] ?? '').toString();
-          if (!Platform.isWindows && !name.toLowerCase().endsWith('.apk')) continue;
-          final m = assetVersion.firstMatch(name);
-          if (m == null) continue;
-          final v = m.group(1)!;
-          if (compare(v, cur) <= 0) continue;
-          if (best != null && compare(v, best.version) <= 0) continue;
-          best = UpdateInfo(
-            version: v,
-            tag: (rel['tag_name'] ?? '').toString(),
-            assetName: name,
-            assetUrl: (a['browser_download_url'] ?? '').toString(),
-            size: (a['size'] is num) ? (a['size'] as num).toInt() : 0,
-          );
-        }
-      }
-      kLog('[更新] 当前 ${cur.isEmpty ? "?" : cur}，最新 ${best?.version ?? "无"}');
-      return best;
-    } catch (e) {
-      kLog('[更新] 检查异常: $e');
-      return null;
+      if (list is! List) throw const FormatException('无法读取发布信息');
+      final cur = current ?? await currentVersion();
+      return selectRelease(list, current: cur.isEmpty ? kAppVersionNumber : cur,
+          ios: Platform.isIOS, windows: Platform.isWindows);
     } finally {
       client.close(force: true);
     }
+  }
+
+  static Future<void> openIosDownload() async {
+    const browser = MethodChannel('me.koyome.kchan/ios_playback');
+    final opened = await browser.invokeMethod<bool>('openWebPage', 'https://kchan.top/');
+    if (opened != true) throw StateError('请在浏览器访问 kchan.top 下载 IPA');
   }
 
   static Future<void> openWindowsPackage(UpdateInfo info) async {
@@ -155,69 +152,7 @@ class UpdateService {
     if (result.exitCode != 0) throw StateError('无法打开默认浏览器');
   }
 
-  /// 下载 APK 到 cache/updates。优先走自建反代。
-  static Future<File> _downloadLegacy(
-    UpdateInfo info, {
-    void Function(double progress)? onProgress,
-  }) async {
-    final dir = await getTemporaryDirectory();
-    final upd = Directory('${dir.path}/updates');
-    if (!await upd.exists()) await upd.create(recursive: true);
-    final out = File('${upd.path}/${info.assetName}');
-
-    // 反代地址（与 worker.js 的 /dl/ 路由一致）
-    final proxied =
-        'https://bgm.kchan.top/dl/$_repo/${info.tag}/${info.assetName}';
-    final urls = [proxied, if (info.assetUrl.isNotEmpty) info.assetUrl];
-    final errors = <String>[];
-
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 10)
-      ..userAgent = BangumiApi.userAgent;
-
-    final curVer = await currentVersion();
-    if (curVer.isNotEmpty && compare(info.version, curVer) <= 0) {
-      throw StateError('更新包版本 ${info.version} 不高于当前 $curVer，已阻止安装');
-    }
-    Object? lastErr;
-    for (final u in urls) {
-      try {
-        final req = await client.getUrl(Uri.parse(u));
-        final res = await req.close().timeout(const Duration(seconds: 20));
-        if (res.statusCode != 200) {
-          lastErr = 'HTTP ${res.statusCode}';
-          continue;
-        }
-        final total = res.contentLength;
-        var got = 0;
-        final sink = out.openWrite();
-        await for (final chunk in res) {
-          sink.add(chunk);
-          got += chunk.length;
-          if (total > 0) onProgress?.call(got / total);
-        }
-        await sink.flush();
-        await sink.close();
-        client.close(force: true);
-        kLog('[更新] 已下载 ${info.assetName}（${(got / 1024 / 1024).toStringAsFixed(1)}MB）');
-        return out;
-      } catch (e) {
-        errors.add('$e');
-        lastErr = e;
-      }
-    }
-    client.close(force: true);
-    throw StateError('下载失败：$lastErr');
-  }
-
-
-  /// 【v2.1.12 · 下载提速】直链优先 + 4 连接分段下载
-  ///
-  /// 旧实现走自建反代单连接：47MB 要 4 分钟。
-  /// 现在：
-  ///   · **优先 GitHub 直链**（反代适合小请求，大文件反而多一跳）
-  ///   · 用 HTTP Range 切成 4 段并发拉，再按顺序拼接
-  ///   · onSpeed 回调让 UI 显示实时速度
+  /// 优先使用 R2，按字节范围并发下载，保留发布页地址作为回退。
   static Future<File> download(
     UpdateInfo info, {
     void Function(double progress)? onProgress,
@@ -236,10 +171,6 @@ class UpdateService {
 
     // 【v2.1.13】版本守卫：包版本必须高于当前版本，否则直接拒绝（防循环更新）
     final curVer = await currentVersion();
-    if (curVer.isNotEmpty && compare(info.version, curVer) <= 0) {
-      throw StateError('更新包版本 ${info.version} 不高于当前 $curVer，已阻止安装');
-    }
-
     if (curVer.isNotEmpty && compare(info.version, curVer) <= 0) {
       throw StateError('更新包版本 ${info.version} 不高于当前 $curVer，已阻止安装');
     }

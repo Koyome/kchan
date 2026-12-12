@@ -1,22 +1,41 @@
+const _siteHosts = {'www.7sefun.top', '7sefun.top'};
+
 bool isSefunEpisode(String value) {
   final uri = Uri.tryParse(value);
   return uri != null &&
-      uri.scheme == 'https' &&
-      uri.userInfo.isEmpty &&
-      (uri.host == 'www.7sefun.top' || uri.host == '7sefun.top') &&
+      _isSefunSite(uri) &&
       RegExp(r'^/vodplay/\d+-\d+-\d+\.html$').hasMatch(uri.path);
 }
 
+bool isSefunNavigationPage(Uri page, {Uri? episode}) {
+  if (!_isSefunSite(page)) return isSefunPlayerFrame(page);
+  return episode == null ||
+      !page.path.startsWith('/vodplay/') ||
+      page.path == episode.path;
+}
+
+bool _isSefunSite(Uri page) =>
+    page.scheme == 'https' &&
+    page.port == 443 &&
+    page.userInfo.isEmpty &&
+    _siteHosts.contains(page.host);
+
 /// Player documents reached from the selected episode on the normal site path.
 bool isSefunPlayerFrame(Uri frame) {
-  if (frame.scheme != 'https' || frame.port != 443 || frame.userInfo.isNotEmpty) {
+  if (frame.scheme != 'https' ||
+      frame.port != 443 ||
+      frame.userInfo.isNotEmpty) {
     return false;
   }
   return frame.host == 'dp.no3acg.com' ||
-      (const {'www.7sefun.top', '7sefun.top'}.contains(frame.host) &&
+      (_siteHosts.contains(frame.host) &&
           frame.path.startsWith('/addons/dp/player/')) ||
-      (const {'www.lmm21.com', 'lmm21.com', 'www.lmm85.com', 'lmm85.com'}
-              .contains(frame.host) &&
+      (const {
+            'www.lmm21.com',
+            'lmm21.com',
+            'www.lmm85.com',
+            'lmm85.com',
+          }.contains(frame.host) &&
           RegExp(r'^/play/\d+_\d+_\d+\.html$').hasMatch(frame.path)) ||
       (frame.host == 'yun.92cj.com' && frame.path == '/yunbox/');
 }
@@ -45,16 +64,20 @@ const sefunMediaScript = r'''
     if (!source) return;
     let url;
     try { url = new URL(source, location.href); } catch (_) { return; }
-    if (!/^https?:$/.test(url.protocol) || url.username || url.password) return;
+    if (!/^https?:$/.test(url.protocol) || url.username || url.password ||
+        /(?:^|\/)init\.mp4$|\.(?:m4s|ts|js|json|html?)$/i.test(url.pathname)) return;
     const hls = /\.m3u8$/i.test(url.pathname) || /mpegurl/i.test(type);
     post({sefun: true, url: url.href, page: location.href,
       type: hls ? 'application/x-mpegURL' : 'video/mp4', verified, videoElement});
   };
   const reported = new WeakMap();
+  // A failed subrequest can leave a placeholder in the document while the
+  // real player is still making its normal request for this episode.
+  let inflight = 0;
   const report = (video) => {
     if (!(video instanceof HTMLVideoElement) || video.error) return;
     const source = sourceOf(video);
-    if (!source) return;
+    if (!source || source.startsWith('blob:')) return;
     const verified = video.readyState >= HTMLMediaElement.HAVE_METADATA;
     const key = source + ':' + verified;
     if (reported.get(video) === key) return;
@@ -69,13 +92,14 @@ const sefunMediaScript = r'''
   const fetch = window.fetch;
   window.fetch = function (...args) {
     const request = fetch.apply(this, args);
+    inflight++;
     request.then((response) => {
       const type = response.headers.get('content-type');
       if (response.ok && isPlaylist(type)) {
         const original = typeof args[0] === 'string' ? args[0] : args[0]?.url;
         reportUrl(original || response.url, type, true);
       }
-    }).catch(() => {});
+    }).catch(() => {}).finally(() => { inflight--; });
     return request;
   };
   const requests = new WeakMap();
@@ -86,6 +110,8 @@ const sefunMediaScript = r'''
   };
   const send = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.send = function (...args) {
+    inflight++;
+    this.addEventListener('loadend', () => { inflight--; }, {once: true});
     this.addEventListener('load', () => {
       const type = this.getResponseHeader('Content-Type');
       if (this.status >= 200 && this.status < 300 && isPlaylist(type)) {
@@ -107,24 +133,34 @@ const sefunMediaScript = r'''
     const videos = Array.from(document.querySelectorAll('video'));
     for (const video of videos) {
       const source = sourceOf(video);
-      if (!source || started.get(video) === source) continue;
+      if (!source) continue;
+      // currentSrc can be set after the first scan, without another loadstart.
+      if (started.get(video) === source) {
+        report(video);
+        continue;
+      }
       started.set(video, source);
       video.defaultMuted = video.muted = video.playsInline = true;
       video.play()?.catch(() => {});
       report(video);
     }
+    if (failureReported || videos.some(video => sourceOf(video) && !video.error)) {
+      failureSince = null;
+      return;
+    }
     const message = document.body?.innerText || '';
-    const failed = message.includes('资源解析失败请稍后刷新重试') ||
-                   message.includes('糟糕~解析失败');
-    if (!failed || videos.some(video => sourceOf(video) && !video.error)) {
+    const failed = /资源解析失败\s*请稍后刷新重试|糟糕\s*[~～]?\s*解析失败/.test(message) ||
+        videos.some(video => video.error && sourceOf(video));
+    if (!failed) {
       failureSince = null;
       return;
     }
     failureSince ??= performance.now();
-    if (!failureReported && performance.now() - failureSince >= 800) {
+    const elapsed = performance.now() - failureSince;
+    if (elapsed >= (inflight > 0 || document.readyState === 'loading' ? 3200 : 1400)) {
       failureReported = true;
       post({sefun: true, unavailable: true, page: location.href});
     }
-  }, 400);
+  }, 250);
 })();
 ''';

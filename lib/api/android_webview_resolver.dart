@@ -39,12 +39,19 @@ import 'play_resolver.dart';
 import 'xfdm_web_playback.dart';
 import 'diag_log.dart';
 import 'giri_playback.dart';
+import 'sefun_playback.dart';
 
 /// 是否为媒体流地址
 bool isMediaUrl(String u) {
-  if (isGiriPlayerPage(u)) return false;
+  final page = Uri.tryParse(u);
+  if (isGiriPlayerPage(u) || isXfdmPlayPage(u) || isSefunEpisode(u) ||
+      (page != null && isMoonciPlaybackPage(u) &&
+       const {'/player', '/player/'}.contains(page.path))) return false;
+  final path = page?.path.toLowerCase() ?? '';
+  if (path.endsWith('.m4s') || path.endsWith('/init.mp4')) return false;
   final l = u.toLowerCase();
   if (l.startsWith('blob:') || l.startsWith('data:')) return false;
+  if (page != null && mediaTypeForPath(page) != null) return true;
   const bad = [
     '.svg', '.css', '.png', '.jpg', '.jpeg', '.gif', '.webp',
     '.woff', '.woff2', '.ttf', '.ico', '.otf', '.json', '.xml',
@@ -55,7 +62,7 @@ bool isMediaUrl(String u) {
   if (l.endsWith('.js') || l.contains('.js?')) return false;
   if (l.endsWith('.html') || l.endsWith('/')) return false;
   return l.contains('.m3u8') || l.contains('.mp4') || l.contains('.flv') ||
-      l.contains('.m4s') || l.contains('mime=m3u8') || l.contains('format=m3u8');
+      l.contains('mime=m3u8') || l.contains('format=m3u8');
 }
 
 /// 判断 URL 是否为播放器页面（用于「交给用户手动播」兜底）

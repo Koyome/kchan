@@ -14,6 +14,7 @@ import 'android_webview_resolver.dart'
         muteMediaScript,
         playerVarsScript;
 import 'diag_log.dart';
+import 'giri_playback.dart';
 import 'media_response_observer.dart';
 import 'play_resolver.dart';
 import 'sefun_playback.dart';
@@ -45,10 +46,13 @@ class IosWebViewResolver implements WebViewResolver {
     }
     final direct = isIosDirectPlaybackPage(url);
     final watch = Stopwatch()..start();
-    Future<ResolvedStream> attempt(Duration budget) async {
-      final loadBudget = direct && budget > const Duration(seconds: 8)
-          ? budget - const Duration(seconds: 2)
-          : budget;
+    Future<ResolvedStream> attempt(Duration budget, {bool retry = false}) async {
+      // Only reserve a second navigation for an episode page that can
+      // actually retry. A slow success is passed through immediately.
+      final loadBudget = !retry && isSefunEpisode(url) && budget >= const Duration(seconds: 14)
+          ? budget * 2 ~/ 3
+          : direct && budget > const Duration(seconds: 8)
+              ? budget - const Duration(seconds: 2) : budget;
       final (stream, verified) = await _resolveOnce(
         url,
         referer,
@@ -56,7 +60,16 @@ class IosWebViewResolver implements WebViewResolver {
         loadBudget,
       );
       final candidate = PlayResolver.sanitizeMediaReferer(stream);
-      if (!direct || verified) return candidate;
+      if (isGiriPlayerPage(url) && isGiriPlayerPage(candidate.url)) {
+        throw PlatformException(code: 'direct_media_error', message: 'Giri 播放器未返回本集视频');
+      }
+      if (looksLikeAdUrl(candidate.url, type: candidate.type)) {
+        throw PlatformException(code: 'direct_media_error', message: '播放页暂未返回正片地址');
+      }
+      if (!direct || verified || (isGiriPlayerPage(url) &&
+          (candidate.isHls || isProgressiveMp4Type(mediaTypeForPath(Uri.parse(candidate.url)))))) {
+        return candidate;
+      }
       final left = timeout - watch.elapsed;
       return _checkDirectMedia(candidate, left);
     }
@@ -72,22 +85,16 @@ class IosWebViewResolver implements WebViewResolver {
           );
         }
         final remaining = timeout - watch.elapsed;
-        final retryable =
-            const {
-              'navigation_failed',
-              'terminated',
-              'expired',
-            }.contains(error.code) ||
-            (direct &&
-                !isXfdmPlayPage(url) &&
-                const {
-                  'sefun_player_error',
-                  'direct_media_error',
-                }.contains(error.code));
+        final retryable = const {
+          'navigation_failed', 'terminated', 'expired',
+        }.contains(error.code) ||
+            (direct && const {'sefun_player_error', 'direct_media_error'}
+                .contains(error.code)) ||
+            (isSefunEpisode(url) && error.code == 'timeout');
         if (_closed || remaining < const Duration(seconds: 2) || !retryable) {
           rethrow;
         }
-        return await attempt(remaining);
+        return await attempt(remaining, retry: true);
       }
     } on TimeoutException {
       throw const ResolveException('播放页暂未返回视频流');
@@ -107,7 +114,8 @@ class IosWebViewResolver implements WebViewResolver {
         throw const SourcePageException(milimiliSignInMessage);
       }
       if (error.code == 'source_http_error') {
-        throw SourcePageException(error.message ?? '播放页返回错误');
+        throw SourcePageException(error.message ?? '播放页返回错误',
+            statusCode: details is int ? details : null);
       }
       throw ResolveException(error.message ?? 'WKWebView 解析失败');
     }
@@ -169,6 +177,7 @@ class IosWebViewResolver implements WebViewResolver {
             ? 'source_http_error'
             : 'direct_media_error',
         message: '媒体服务器返回 HTTP $status',
+        details: status,
       );
     }
 
@@ -241,6 +250,7 @@ class IosWebViewResolver implements WebViewResolver {
   ) async {
     if (_closed) throw const ResolveException('WKWebView 解析已取消');
     final sefun = isSefunEpisode(url);
+    final giri = isGiriPlayerPage(url);
     final request = ++_nextRequest;
     _request = request;
     try {
@@ -267,7 +277,7 @@ class IosWebViewResolver implements WebViewResolver {
             // The generic scan clicks episode links on 7sefun, replacing the
             // requested episode before its embedded player can finish loading.
             'scanScript':
-                sefun || isMoonciPlaybackPage(url) || isXfdmPlayPage(url)
+                sefun || giri || isMoonciPlaybackPage(url) || isXfdmPlayPage(url)
                 ? ''
                 : _scanScript,
           })
@@ -310,7 +320,11 @@ class IosWebViewResolver implements WebViewResolver {
         via: 'WKWebView',
         expiresAtMs: expiry,
       );
-      return (stream, result?['verified'] == true);
+      // The site already supplied this exact episode's file. Let AVPlayer
+      // make the first request rather than spending up to 4s on a second GET.
+      final issuedFile = isXfdmPlayPage(url) && result?['issued'] == true &&
+          !stream.isHls && isProgressiveMp4Type(mediaTypeForPath(uri));
+      return (stream, result?['verified'] == true || issuedFile);
     } finally {
       if (_request == request) _request = null;
       await _cancelRequest(request);

@@ -70,8 +70,8 @@ class XfdmPlaybackRateLimit implements Exception {
 /// Observes the normal playback response in the same browser document.
 const xfdmWebPlaybackScript = r'''
 (() => {
-  const episode = location.pathname.match(/^\/anime\/\d+\/play\/(\d+)\/?$/);
-  if (location.hostname !== 'next.xifanacg.com' || !episode || window.__kchanXfdm) return;
+  const episode = location.pathname.match(/^\/anime\/(\d+)\/play\/(\d+)\/?$/);
+  if (location.origin !== 'https://next.xifanacg.com' || !episode || window.__kchanXfdm) return;
   window.__kchanXfdm = true;
   if (typeof AbortSignal !== 'undefined') {
     if (typeof AbortSignal.timeout !== 'function') {
@@ -99,58 +99,102 @@ const xfdmWebPlaybackScript = r'''
     }
   }
 
-  const read = Response.prototype.text;
+  const page = location.href;
+  const path = location.pathname;
+  const samePage = () => location.pathname === path;
+  const ios = window.webkit?.messageHandlers?.KChanMedia;
+  const post = (value) => {
+    if (!samePage()) return;
+    const message = {...value, page};
+    if (ios) ios.postMessage(message);
+    else window.KChanMedia?.postMessage(JSON.stringify(message));
+  };
+  const matches = (address) => {
+    if (!address || !samePage()) return false;
+    const endpoint = new URL(address, page);
+    return endpoint.origin === 'https://api.xifanacg.com' &&
+      endpoint.pathname === '/functions/v1/issue-web-playback';
+  };
+  const expiryOf = (raw) => {
+    if (!raw) return null;
+    const n = Number(raw);
+    const time = Number.isFinite(n) ? (n < 1e12 ? n * 1000 : n) : Date.parse(raw);
+    return Number.isSafeInteger(time) ? time : null;
+  };
+  let missingTimer;
+  let issued = false;
+  const report = (status, retry, data) => {
+    if (status >= 400 && missingTimer) clearTimeout(missingTimer);
+    if (status === 429) {
+      let seconds = Number(retry);
+      if (!(seconds > 0)) seconds = (Date.parse(retry || '') - Date.now()) / 1000;
+      if (!(seconds > 0)) seconds = Number(data?.retry_after);
+      post({xfdmStatus: status, retryAfter:
+        seconds > 0 && Number.isSafeInteger(Math.ceil(seconds)) ? Math.ceil(seconds) : null});
+      return;
+    }
+    if (status >= 400) {
+      post({xfdmStatus: status});
+      return;
+    }
+    if (data?.ok !== true || String(data.episode_id) !== episode[2] ||
+        (data.anime_id != null && String(data.anime_id) !== episode[1])) return;
+    // Only inspect alternatives listed in this episode's own successful response.
+    const candidates = Array.isArray(data.candidates) ? data.candidates : [];
+    for (const item of [data, ...candidates]) {
+      if (!item || typeof item.url !== 'string' ||
+          (item.episode_id != null && String(item.episode_id) !== episode[2]) ||
+          (item.anime_id != null && String(item.anime_id) !== episode[1])) continue;
+      let url;
+      try { url = new URL(item.url); } catch (_) { continue; }
+      if (!/^https?:$/.test(url.protocol) || url.username || url.password ||
+          /(?:^|\/)init\.mp4$|\.(?:m4s|ts|html?|php|js|json)$/i.test(url.pathname) ||
+          /\/adVideoLp\//i.test(url.pathname) ||
+          /(?:^|\.)(?:adkwai\.com|adsqrt\.com|doubleclick\.net|googlesyndication\.com)$/i.test(url.hostname))
+        continue;
+      const fallback = item !== data || data.resolved_action === 'fallback';
+      if (fallback && !/\.(mp4|m4v|mov|m3u8)$/i.test(url.pathname)) continue;
+      const expiresAtMs = expiryOf(item.expires_at ?? data.expires_at);
+      if (expiresAtMs && expiresAtMs <= Date.now() + 1500) continue;
+      const hls = /\.m3u8$/i.test(url.pathname) ||
+          (!fallback && (data.resolved_action === 'hls' || data.master_playlist));
+      issued = true;
+      if (missingTimer) clearTimeout(missingTimer);
+      post({url: item.url, type: hls ? 'application/x-mpegURL' : 'video/mp4',
+            xfdmPlayback: true, expiresAtMs});
+      return;
+    }
+    // A successful issue can still contain only expired or absent links.
+    // Give the site's own player time to supply its media before retrying.
+    if (!issued && !missingTimer) {
+      missingTimer = setTimeout(() => {
+        if (!issued && samePage()) post({xfdmUnavailable: true});
+      }, 1500);
+    }
+  };
   const fetch = window.fetch;
-  window.fetch = function (...args) {
-    const pending = fetch.apply(this, args);
-    pending.then((response) => {
-      if (!response.url) return;
-      const endpoint = new URL(response.url);
-      if (endpoint.origin !== 'https://api.xifanacg.com' ||
-          endpoint.pathname !== '/functions/v1/issue-web-playback') return;
-      const ios = window.webkit?.messageHandlers?.KChanMedia;
-      const post = (value) => {
-        if (ios) ios.postMessage(value);
-        else if (window.KChanMedia) KChanMedia.postMessage(JSON.stringify(value));
-      };
-      if (!response.ok) {
-        if (response.status !== 429) {
-          post({xfdmStatus: response.status, page: location.href});
-          return;
-        }
-        const retry = response.headers.get('Retry-After');
-        let delay = Number(retry);
-        if (!(delay > 0)) delay = (Date.parse(retry || '') - Date.now()) / 1000;
-        const throttled = (seconds) => post({
-          xfdmStatus: 429,
-          page: location.href,
-          retryAfter: seconds > 0 && Number.isSafeInteger(Math.ceil(seconds))
-              ? Math.ceil(seconds) : null
-        });
-        if (delay > 0) throttled(delay);
-        else read.call(response.clone()).then((text) => {
-          try { delay = Number(JSON.parse(text).retry_after); } catch (_) {}
-          throttled(delay);
-        }, () => throttled(null));
-        return;
-      }
-      read.call(response.clone()).then((text) => {
-        const data = JSON.parse(text);
-        if (data.ok !== true || String(data.episode_id) !== episode[1] ||
-            typeof data.url !== 'string' || !/^https?:\/\//i.test(data.url)) return;
-        const url = new URL(data.url);
-        const fallback = data.resolved_action === 'fallback';
-        if (fallback && !/\.(mp4|m4v|m3u8)$/i.test(url.pathname)) return;
-        const type = (!fallback && (data.resolved_action === 'hls' || data.master_playlist)) ||
-            /\.m3u8$/i.test(url.pathname) ? 'application/x-mpegURL' : 'video/mp4';
-        const expiry = Date.parse(data.expires_at);
-        post({
-          url: data.url, type: type, page: location.href, xfdmPlayback: true,
-          expiresAtMs: Number.isFinite(expiry) ? expiry : null
-        });
+  if (typeof fetch === 'function') {
+    window.fetch = function (...args) {
+      const pending = fetch.apply(this, args);
+      pending.then(async response => {
+        if (!matches(response.url)) return;
+        let data;
+        try { data = await response.clone().json(); } catch (_) {}
+        report(response.status, response.headers.get('Retry-After'), data);
       }).catch(() => {});
-    }).catch(() => {});
-    return pending;
+      return pending;
+    };
+  }
+  const send = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.send = function (...args) {
+    this.addEventListener('load', () => {
+      if (!matches(this.responseURL)) return;
+      let data;
+      try { data = this.responseType === 'json' ? this.response : JSON.parse(this.responseText); }
+      catch (_) {}
+      report(this.status, this.getResponseHeader('Retry-After'), data);
+    }, {once: true});
+    return send.apply(this, args);
   };
 })();
 ''';
