@@ -465,6 +465,7 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
   private var pageHTTPError: (source: String, status: Int)?
   private var startsOnSefun = false
   private var sefunEpisodePath: String?
+  private var sefunBackup: String?
   private var sefunNavigationOrigin: URL?
   private var userAgent = ""
   private var reply: FlutterResult?
@@ -522,7 +523,7 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
         self.finish(FlutterError(code: "source_http_error",
           message: "\(error.source) 播放页返回 HTTP \(error.status)", details: error.status))
       } else {
-        self.finish(FlutterError(code: "timeout", message: "播放页暂未返回视频流", details: nil))
+        self.finish(FlutterError(code: "timeout", message: "播放页暂未返回视频流", details: self.sefunBackup))
       }
     }
     self.deadline = deadline
@@ -711,11 +712,24 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
         media["xfdmUnavailable"] as? Bool == true
       var referer = page
       if startsOnSefun {
+        // Only the selected main document may supply catalog links. Dart also
+        // checks the series, episode, scheme, host and different road number.
+        if let backup = media["sefunBackup"] as? String {
+          if frame.isMainFrame, let main = frameURL,
+             main.scheme == "https", main.path == sefunEpisodePath,
+             Self.sefunHosts.contains(origin.host.lowercased()),
+             origin.host.lowercased() == main.host?.lowercased(),
+             media["page"] as? String == main.absoluteString,
+             let alternate = networkURL(backup), alternate.host == main.host {
+            sefunBackup = alternate.absoluteString
+          }
+          return
+        }
         guard let sefunReferer else { return }
         if media["sefun"] as? Bool == true && media["unavailable"] as? Bool == true {
           if pendingMedia == nil {
             finish(FlutterError(code: "sefun_player_error", message: "七色番播放器暂未返回本集视频",
-                                details: nil))
+                                details: sefunBackup))
           }
           return
         }
@@ -815,6 +829,9 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
     ]
     if let expiresAtMs { result["expiresAtMs"] = expiresAtMs }
     if issued { result["issued"] = true }
+    if startsOnSefun && videoElement && Self.sefunHosts.contains(referer?.host ?? "") {
+      result["siteVideoElement"] = true
+    }
     if (startsOnMoonci || startsOnSefun || xfdmPath != nil) && !verified && !issued {
       if pendingMedia != nil && (pendingVideoElement || !videoElement) { return true }
       pendingMedia?.cancel()

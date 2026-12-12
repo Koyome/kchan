@@ -184,6 +184,17 @@ class MediaCache {
 
   /// 正在下载的分片文件名（客户端请求与预取共用，避免同一分片重复下载/写坏）
   final Set<String> _inflight = {};
+  int _segmentEpoch = 0;
+  Future<void>? _clearing;
+  Completer<void>? _writesDrained;
+
+  void _endSegmentWrite(String name) {
+    _inflight.remove(name);
+    final drained = _writesDrained;
+    if (_inflight.isEmpty && drained != null && !drained.isCompleted) {
+      drained.complete();
+    }
+  }
   final Set<String> _prewarming = {};
   final Map<String, int> _fileTotals = {};
   bool _prefetching = false;
@@ -1614,6 +1625,7 @@ class MediaCache {
     IOSink? sink;
     var wrote = 0;
     var ownsCacheWrite = false;
+    final epoch = _segmentEpoch;
 
     // 【v2.2.0 · xigua 修复】xgct-video.bzcdn.net 有请求频率限制：
     // 12 路并发预取 + mpv 按需拉取同时打过去 → 一片一片地收 HTTP 429。
@@ -1637,7 +1649,8 @@ class MediaCache {
       if (cl >= 0) res.contentLength = cl;
 
       // 只有「完整 200 响应」才写盘；Range 请求不缓存（避免存半截文件）
-      ownsCacheWrite = resp.statusCode == 200 &&
+      ownsCacheWrite = epoch == _segmentEpoch && _clearing == null &&
+          resp.statusCode == 200 &&
           !hasRange && cl != 0 && !_have.contains(name) && _inflight.add(name);
       var cacheable = ownsCacheWrite;
       if (_segDiag < 5) {
@@ -1678,7 +1691,7 @@ class MediaCache {
       if (cacheable && completedWriter != null && tmp != null) {
         await completedWriter.close();
         sink = null;
-        if (await _commit(tmp, f)) tmp = null;
+        if (epoch == _segmentEpoch && await _commit(tmp, f)) tmp = null;
       }
     } catch (e) {
       kLog('[缓存] 分片代理失败 ${t.url}: $e');
@@ -1690,10 +1703,10 @@ class MediaCache {
         await req.response.close();
       } catch (_) {}
     } finally {
-      if (ownsCacheWrite) _inflight.remove(name);
       try {
         if (tmp != null && await tmp.exists()) await tmp.delete();
       } catch (_) {}
+      if (ownsCacheWrite) _endSegmentWrite(name);
       client.close(force: true);
     }
   }
@@ -2096,9 +2109,10 @@ class MediaCache {
     int budgetBytes = 80 * 1024 * 1024,
     int maxSegments = 160,
   }) async {
-    if (!enabled || _prefetching) return 0;
+    if (!enabled || _prefetching || _clearing != null) return 0;
+    final epoch = _segmentEpoch;
     if (!_looksPlaylist(url)) return 0;
-    if (!await ensureStarted()) return 0;
+    if (!await ensureStarted() || _prefetching || epoch != _segmentEpoch) return 0;
     _prefetching = true;
     var got = 0;
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
@@ -2142,7 +2156,7 @@ class MediaCache {
       // ③ 顺序下载（并发 2，尽量不占满链路）
       final queue = List<String>.of(urls);
       Future<void> worker() async {
-        while (queue.isNotEmpty && got < budgetBytes) {
+        while (epoch == _segmentEpoch && queue.isNotEmpty && got < budgetBytes) {
           final u = queue.removeAt(0);
           final name = _fileNameFor(u);
           if (_have.contains(name)) continue;
@@ -2180,7 +2194,8 @@ class MediaCache {
 
   Future<int> _downloadOne(HttpClient client, String url,
       Map<String, String> headers, String name) async {
-    if (_have.contains(name) || !_inflight.add(name)) return 0;
+    if (_clearing != null || _have.contains(name) || !_inflight.add(name)) return 0;
+    final epoch = _segmentEpoch;
     File? tmp;
     IOSink? sink;
     var wrote = 0;
@@ -2190,7 +2205,7 @@ class MediaCache {
       final resp = await req.close().timeout(const Duration(seconds: 20));
       if (resp.statusCode != 200) return 0;
       final d = _dir;
-      if (d == null) return 0;
+      if (d == null || epoch != _segmentEpoch) return 0;
       tmp = File('${d.path}/tmp-$name-${DateTime.now().microsecondsSinceEpoch}');
       sink = tmp.openWrite();
       await sink.addStream(resp.map((chunk) {
@@ -2199,7 +2214,7 @@ class MediaCache {
       }));
       await sink.close();
       sink = null;
-      if (!await _commit(tmp, File('${d.path}/$name'))) return 0;
+      if (epoch != _segmentEpoch || !await _commit(tmp, File('${d.path}/$name'))) return 0;
       tmp = null;
       return wrote;
     } catch (_) {
@@ -2208,15 +2223,28 @@ class MediaCache {
       } catch (_) {}
       return 0;
     } finally {
-      _inflight.remove(name);
       try {
         if (tmp != null && await tmp.exists()) await tmp.delete();
       } catch (_) {}
+      _endSegmentWrite(name);
     }
   }
 
   /// 清空缓存（设置页「清除媒体缓存」）
-  Future<void> clear() async {
+  Future<void> clear() => _clearing ??= _clear().whenComplete(() {
+    _clearing = null;
+  });
+
+  Future<void> _clear() async {
+    // The HTTP response can finish before its temporary file is renamed.
+    // Invalidate older downloads, then let local writers close without
+    // making the settings screen wait for a slow upstream response.
+    _segmentEpoch++;
+    if (_inflight.isNotEmpty) {
+      final drained = _writesDrained = Completer<void>();
+      await drained.future.timeout(const Duration(milliseconds: 500), onTimeout: () {});
+      _writesDrained = null;
+    }
     final d = _dir ?? await _ensureDir();
     if (d == null) return;
     try {
@@ -2230,7 +2258,8 @@ class MediaCache {
       _have.clear();
       _totalBytes = 0;
       _playlistSegs.clear();
-    _adStrippedSec.clear();
+      _prefetchStarted.clear();
+      _adStrippedSec.clear();
       _targets.clear();
       _adTracePlaylists.clear();
       _targetByKey.clear();

@@ -21,6 +21,7 @@ import 'api/account/account_service.dart';
 import 'api/playback_probe.dart';
 import 'api/ip_pin.dart';
 import 'api/bangumi_api.dart';
+import 'api/cover_cache.dart';
 import 'api/child_process_manager.dart';
 import 'api/follow_updates.dart';
 import 'api/js_gate.dart';
@@ -71,6 +72,7 @@ void _cleanupLegacyDiag() {
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  if (Platform.isAndroid || Platform.isIOS) unawaited(BangumiApi.warmDiskCache());
 
 
   if (!kIsWeb && Platform.isWindows) {
@@ -223,6 +225,7 @@ Future<void> main() async {
   // ─────────────────────────────────────────────────────────────────────────
   kLog('[启动] 首帧前初始化完成，立即 runApp'
       '（e2eSubject=$e2eSubject e2ePage=${e2ePage.isEmpty ? '-' : e2ePage}）');
+  if (Platform.isAndroid || Platform.isIOS) unawaited(CoverStore.shared.warm());
   _syncDiag('before runApp');
   FlutterError.onError = (details) {
     _syncDiag('FlutterError: ${details.exception}');

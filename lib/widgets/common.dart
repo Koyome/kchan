@@ -12,30 +12,13 @@ import '../models.dart';
 import '../api/bangumi_api.dart';
 import '../api/subject_scores.dart';
 import '../api/ip_pin.dart';
+import '../api/cover_cache.dart';
 import '../api/diag_log.dart' show kLog;
 import '../store/local_store.dart';
 import '../theme.dart';
 import 'ios_glass_icon_button.dart';
 
-/// 封面图：**多候选自动降级** + 磁盘缓存 + 解码尺寸限制 + **并行预热**
-///
-/// 【v1.9.2 · 手机端图片专项重写】
-///
-/// 旧实现在手机上有两个真实问题：
-///
-///  1. **降级链要等前一个「失败」才算失败**。Flutter 的 `Image` 在网络不通时
-///     不会很快报错（TCP 握手要等系统超时，实测 `lain.bgm.tv` 直连 **20s**），
-///     于是用户看到的是「一直空白」，而不是切到下一个候选。
-///     → 现在改为：**同时**对前若干候选发一个轻量 HEAD/GET 探测（2.5s 超时），
-///     谁先返回 `image/*` 就用谁的 URL 去喂 `Image`。探测结果是进程级缓存，
-///     同一张图/同一个候选不会重复探。
-///
-///  2. **候选可能包含「会返回 200 但不是图片」的地址**（API 镜像的 `/pic/`
-///     在图不存在时返回 200 + JSON），旧代码把它当成功、解码失败后不再换 →
-///     永远空白。→ 现在探测阶段直接校验 `Content-Type`，非 `image/*` 直接淘汰。
-///
-/// 与桌面端一致：`memCacheWidth/Height` 按显示尺寸 × DPR 限制解码分辨率，
-/// 低端机滚动不掉帧。
+/// 手机端共享原图与请求，按控件尺寸解码。桌面端沿用原有的缓存和候选探测。
 class KCover extends StatefulWidget {
   final String url;
   final double? width;
@@ -218,44 +201,13 @@ Future<String> resolveCoverUrl(List<String> candidates) async {
   return completer.future;
 }
 
-/// 失败封面地址（10 分钟内不再尝试）。
-///
-/// 实测：网络封掉 api.bgm.tv 时，首页每张封面都会「重建→请求→20s 超时→降级」，
-/// 同一批 URL 每秒重试，日志被刷满、带宽被吃光，连播放解析都被拖慢。
-/// 记住失败的 URL，重建时直接跳过，界面走占位图。
-final Map<String, DateTime> _kDeadCover = {};
-
-bool _coverDead(String u) {
-  final at = _kDeadCover[u];
-  if (at == null) return false;
-  if (DateTime.now().difference(at).inMinutes >= 10) {
-    _kDeadCover.remove(u);
-    return false;
-  }
-  return true;
-}
-
 class _KCoverState extends State<KCover> {
   late List<String> _candidates;
-  List<String> _coverCandidates() => Platform.isAndroid
-      ? ImageProxy.androidCoverCandidates(widget.url, subjectId: widget.subjectId)
+  List<String> _coverCandidates() => Platform.isAndroid || Platform.isIOS
+      ? const []
       : ImageProxy.candidates(widget.url, subjectId: widget.subjectId);
-  /// 已确认可用的地址（探测出来之前为空 → 显示骨架色）
-  String? _resolved;
-  /// 还没有候选链（探测全失败后直接把 _candidates 交给 Image 逐级降级）
   int _fallbackIndex = 0;
-  bool _probing = false;
-  /// 是否正在执行失败降级探测（防重入）
   bool _escalating = false;
-  /// 正在找可用候选（UI 上显示加载指示）
-  bool _waitingProbe = false;
-
-  /// 首选候选：**立刻**用来渲染（不等待探测）。
-  ///
-  /// 【v1.9.4】顺序已由 ImageProxy 按可达性重排，首选通常是能通的那个，
-  /// 所以直接开下载 = 0 等待出图。
-  String? get _preferred =>
-      _candidates.isEmpty ? null : _candidates.first;
 
   @override
   void initState() {
@@ -278,9 +230,7 @@ class _KCoverState extends State<KCover> {
     super.didUpdateWidget(old);
     if (old.url != widget.url || old.subjectId != widget.subjectId) {
       _candidates = _coverCandidates();
-      _resolved = null;
       _fallbackIndex = 0;
-      _waitingProbe = false;
       _escalating = false;
       // 【v1.9.5】这里同样不探测：直接让新的首选候选开始渲染。
     }
@@ -299,11 +249,9 @@ class _KCoverState extends State<KCover> {
     if (!mounted || _escalating) return;
     if (_fallbackIndex + 1 >= _candidates.length) {
       // 没有更多候选了，把当前这个标记为最终失败
-      if (mounted) setState(() => _waitingProbe = false);
       return;
     }
     _escalating = true;
-    setState(() => _waitingProbe = true);
     try {
       final rest = _candidates.sublist(_fallbackIndex + 1);
       final hit = await _probeFirstWorking(rest);
@@ -313,13 +261,9 @@ class _KCoverState extends State<KCover> {
         final idx = _candidates.indexOf(hit);
         setState(() {
           _fallbackIndex = idx < 0 ? _fallbackIndex + 1 : idx;
-          _waitingProbe = false;
         });
       } else {
-        setState(() {
-          _fallbackIndex++;
-          _waitingProbe = false;
-        });
+        setState(() => _fallbackIndex++);
       }
     } finally {
       _escalating = false;
@@ -347,7 +291,7 @@ class _KCoverState extends State<KCover> {
 
   @override
   Widget build(BuildContext context) {
-    if ((Platform.isAndroid || Platform.isWindows) && widget.width == null) {
+    if ((Platform.isAndroid || Platform.isIOS || Platform.isWindows) && widget.width == null) {
       return LayoutBuilder(
         builder: (context, constraints) =>
             _buildCover(context, layoutWidth: constraints.hasBoundedWidth ? constraints.maxWidth : null),
@@ -366,19 +310,9 @@ class _KCoverState extends State<KCover> {
     final cacheH =
         widget.height != null ? (widget.height! * dpr * factor).round() : null;
 
-    // 【v1.9.4】首选**同步可用** → 首屏立刻开始下载，不再等探测。
-    // 探测出更优地址后 _resolved 会被换上。
-    final alive = [
-      for (final c in _candidates)
-        if (!_coverDead(c)) c
-    ];
-    final url = Platform.isAndroid
-        ? _fallbackIndex < _candidates.length ? _candidates[_fallbackIndex] : null
-        : (_resolved != null && !_coverDead(_resolved!))
-        ? _resolved
-        : (alive.isEmpty
-            ? null
-            : alive[_fallbackIndex.clamp(0, alive.length - 1)]);
+    final mobile = Platform.isAndroid || Platform.isIOS;
+    final url = mobile ? (widget.url.isEmpty ? null : widget.url)
+        : _fallbackIndex < _candidates.length ? _candidates[_fallbackIndex] : null;
 
     // 【v1.9.4 · 列表滚动优化】用 RepaintBoundary 把封面隔离成独立图层。
     //
@@ -395,74 +329,13 @@ class _KCoverState extends State<KCover> {
         height: widget.height,
         color: cs.surfaceContainerHighest,
         child: url == null
-            ? Icon(
-                Platform.isAndroid && _candidates.isNotEmpty ? Icons.broken_image_outlined : Icons.movie_outlined,
-                color: cs.outline, size: 20,
-              )
-            : Platform.isAndroid
-                ? _androidImage(url, cacheW, cacheH)
-            // ── 手机端：可控实现（Image.network + 超时 + 日志）──
-            : (Platform.isAndroid || Platform.isIOS)
-                ? ValueListenableBuilder<int>(
-                    valueListenable: IpPin.epoch,
-                    builder: (_, ep, __) => Image.network(
-                    url,
-                    // epoch 变化 ⇒ 换了优选 IP ⇒ 用新 key 强制重载
-                    key: ValueKey('$url#$ep'),
-                    fit: BoxFit.cover,
-                    filterQuality: FilterQuality.medium,
-                    cacheWidth: cacheW,
-                    cacheHeight: cacheH,
-                    headers: const {'User-Agent': BangumiApi.userAgent},
-                    frameBuilder: widget.onImageReady == null ? null : (context, child, frame, _) {
-                      if (frame == 0 && context.widget is Image) {
-                        widget.onImageReady?.call((context.widget as Image).image);
-                      }
-                      return child;
-                    },
-                    loadingBuilder: (_, child, progress) {
-                      if (progress == null) return child;
-                      return Container(
-                        color: cs.surfaceContainerHighest,
-                        alignment: Alignment.center,
-                        child: SizedBox(
-                          width: 14,
-                          height: 14,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 1.6,
-                            value: progress.expectedTotalBytes != null
-                                ? progress.cumulativeBytesLoaded /
-                                    progress.expectedTotalBytes!
-                                : null,
-                            color: cs.outline.withValues(alpha: .55),
-                          ),
-                        ),
-                      );
-                    },
-                    errorBuilder: (_, e, __) {
-                      // 只有真的失败才换候选；日志里能看到原因
-                      _kDeadCover[url] = DateTime.now();
-                      ImageProxy.markHostFailed(url);
-                      _kDeadCover[url] = DateTime.now();
-                      kLog('[封面] 失败 $url（$e）');
-                      WidgetsBinding.instance
-                          .addPostFrameCallback((_) => _nextFallback());
-                      return _fallbackIndex + 1 < _candidates.length
-                          ? Container(color: cs.surfaceContainerHighest)
-                          : Icon(Icons.broken_image_outlined,
-                              color: cs.outline, size: 18);
-                    },
-                  ),
-                  )
+            ? Icon(Icons.movie_outlined, color: cs.outline, size: 20)
+            : mobile
+                ? _mobileImage(url, cacheW, cacheH)
                 : CachedNetworkImage(
                 key: ValueKey(url),
                 imageUrl: url,
                 fit: BoxFit.cover,
-                // 【仅手机】带上 App UA：默认 `Dart/3.x (dart:io)`
-                // 会被部分 CDN/边缘当爬虫拦。桌面保持原样（一直正常）。
-                httpHeaders: (Platform.isAndroid || Platform.isIOS)
-                    ? const {'User-Agent': BangumiApi.userAgent}
-                    : null,
                 filterQuality: FilterQuality.medium,
                 memCacheWidth: cacheW,
                 memCacheHeight: cacheH,
@@ -501,57 +374,26 @@ class _KCoverState extends State<KCover> {
     );
   }
 
-  Widget _androidImage(String url, int? cacheWidth, int? cacheHeight) {
-    final index = _fallbackIndex;
-    final candidates = _candidates;
-
-    // 【2026-11-14 · 修「封面一片空白」】
-    //
-    // 原来这里用 CachedNetworkImage + 自建的 CacheManager（kchan_android_covers_v1）。
-    // 真机日志证明：组件渲染了，但自建 CacheManager 的 fileService.get()
-    // **从来没有被调用过**，于是永远停在 placeholder（灰块），既不成功也不报错。
-    // 同一个 App 里 Image.network（头像）是正常的，所以改用系统自带实现：
-    //   · 走 NetworkImage → 全局 HttpOverrides → 优选 IP，和 API 同一条链路；
-    //   · 解码缓存在 Flutter ImageCache，滚动不会重复下载；
-    //   · 失败立刻进 errorBuilder，按候选链换下一个地址。
-    return Image.network(
-      url,
-      key: ValueKey('$url#$index'),
-      fit: BoxFit.cover,
-      filterQuality: FilterQuality.medium,
-      cacheWidth: cacheWidth,
-      cacheHeight: cacheHeight,
-      gaplessPlayback: true,
-      headers: const {'User-Agent': BangumiApi.userAgent},
-      frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
-        if (wasSynchronouslyLoaded || frame != null) return child;
-        return const KCoverSkeleton();
-      },
-      errorBuilder: (context, error, stack) {
-        _kDeadCover[url] = DateTime.now();
-        ImageProxy.markHostFailed(url);
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!mounted || !identical(candidates, _candidates) || index != _fallbackIndex) return;
-          kLog('[封面] $url 失败，切换候选: $error');
-          var next = index + 1;
-          if (next >= candidates.length) {
-            setState(() => _fallbackIndex = candidates.length);
-            return;
-          }
-          // bgm/api 是同一个 Worker 的两个域名，一个挂了另一个基本也挂，跳过重复等待
-          final failed = Uri.parse(url);
-          if (failed.host == 'bgm.kchan.top' &&
-              next < candidates.length &&
-              Uri.parse(candidates[next]) == failed.replace(host: 'api.kchan.top')) {
-            next++;
-          }
-          setState(() => _fallbackIndex = next);
-        });
-        return const KCoverSkeleton();
-      },
+  Widget _mobileImage(String url, int? cacheWidth, int? cacheHeight) {
+    final image = ResizeImage.resizeIfNeeded(cacheWidth, cacheHeight,
+        CoverImage(url, subjectId: widget.subjectId));
+    return ValueListenableBuilder<int>(
+      valueListenable: IpPin.epoch,
+      builder: (_, epoch, _) => Image(
+        key: ValueKey('$url#$epoch'),
+        image: image,
+        fit: BoxFit.cover,
+        filterQuality: FilterQuality.medium,
+        frameBuilder: (context, child, frame, synchronous) {
+          if (frame == null && !synchronous) return const KCoverSkeleton();
+          if (frame == 0) widget.onImageReady?.call(image);
+          return child;
+        },
+        errorBuilder: (context, error, stack) => Icon(Icons.broken_image_outlined,
+            color: Theme.of(context).colorScheme.outline, size: 18),
+      ),
     );
   }
-
 }
 
 /// 竖版番剧卡片（网格/横滑用）

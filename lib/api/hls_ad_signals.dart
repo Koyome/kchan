@@ -91,6 +91,7 @@ HlsAdSignals inspectHlsAdSignals(
   Set<int> knownLines = const {},
   Set<int> suspectedLines = const {},
   Set<int> transportLines = const {},
+  List<HlsAdRange>? detectedRanges,
 }) {
   final segments = <_Segment>[];
   final evidence = <int, String>{};
@@ -378,6 +379,18 @@ HlsAdSignals inspectHlsAdSignals(
   for (final segment in segments) {
     final map = segment.mapLine;
     if (map != null && !retainedMaps.contains(map)) dropped.add(map);
+  }
+  // The optional legacy timeline uses the same evidence as the proxy, with
+  // no extra playlist requests or work on the normal playback path.
+  if (detectedRanges != null) {
+    for (final segment in segments) {
+      if (!evidence.containsKey(segment.uriLine)) continue;
+      var start = segment.startMs.round();
+      if (detectedRanges.isNotEmpty && detectedRanges.last.endMs == start) {
+        start = detectedRanges.removeLast().startMs;
+      }
+      detectedRanges.add((startMs: start, endMs: segment.endMs.round()));
+    }
   }
   return HlsAdSignals(
     dropped,

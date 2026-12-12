@@ -8,8 +8,12 @@ void main() {
   test('播放器缓存有界，后向缓存显著小于前向缓存', () {
     expect(playerBufferBytes, greaterThan(0));
     if (Platform.isWindows) {
-      expect(playerBufferBytes, lessThanOrEqualTo(64 * 1024 * 1024));
       expect(playerBackBufferBytes, lessThan(playerBufferBytes));
+      if (Platform.environment['KCHAN_BUFFER_MB'] == null) {
+        // Matches the existing distinct direct-file and disk-backed HLS budgets.
+        expect(playerBufferBytesFor(diskCachedHls: true), 64 * 1024 * 1024);
+        expect(playerBufferBytes, 192 * 1024 * 1024);
+      }
     }
   });
 

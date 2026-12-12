@@ -4,7 +4,7 @@ import 'package:flutter/painting.dart';
 import 'package:flutter/services.dart';
 
 import '../models.dart';
-import 'bangumi_api.dart';
+import 'cover_cache.dart';
 import 'diag_log.dart';
 import 'playback_artwork.dart';
 
@@ -112,19 +112,12 @@ class IosSystemPlayback {
       final providers = [
         if (poster != null) poster!,
         for (final url in urls.where((url) => url.isNotEmpty))
-          for (final candidate in ImageProxy.candidates(
-            url,
-            subjectId: subject.id,
-          ))
-            ResizeImage(
-              NetworkImage(
-                candidate,
-                headers: const {'User-Agent': BangumiApi.userAgent},
-              ),
-              width: 256,
-              height: 256,
-              policy: ResizeImagePolicy.fit,
-            ),
+          ResizeImage(
+            CoverImage(url, subjectId: subject.id),
+            width: 256,
+            height: 256,
+            policy: ResizeImagePolicy.fit,
+          ),
       ];
       for (final provider in providers.toSet()) {
         if (!current()) return;
@@ -139,8 +132,9 @@ class IosSystemPlayback {
         }
       }
     }
-    if (current() && _artwork != null)
+    if (current() && _artwork != null) {
       await _send('artwork', {'artwork': _artwork});
+    }
   }
 
   void suspend() {

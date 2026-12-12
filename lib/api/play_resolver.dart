@@ -23,11 +23,11 @@ import 'dart:io' show Platform;
 
 import 'android_sniffer.dart';
 import 'ad_detect.dart';
+import 'hls_ad_signals.dart' show inspectHlsAdSignals;
 import 'diag_log.dart';
 import 'playback_probe.dart';
 import 'resolve_gate.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
-import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
 
 import 'kazumi_rules.dart';
@@ -206,7 +206,9 @@ Future<List<({int startMs, int endMs})>> scanInjectedAds(
 
     // 统一走「共享的广告识别」（缓存代理剔除广告用的是同一份实现，
     // 避免两边判据不一致导致「扫到了却没剔」）
-    final ranges = detectAdRanges(text);
+    final ranges = <({int startMs, int endMs})>[];
+    inspectHlsAdSignals(const LineSplitter().convert(text), Uri.parse(playlistUrl),
+        ranges: detectAdRanges(text), detectedRanges: ranges);
     if (ranges.isNotEmpty) {
       kLog('[广告] 播放列表含注入广告 ${ranges.length} 段: '
           '${ranges.map((r) => '${(r.startMs / 1000).toStringAsFixed(1)}~${(r.endMs / 1000).toStringAsFixed(1)}s').join(', ')}');
@@ -1196,12 +1198,14 @@ class PlayResolver {
     this.isCancelled,
     this.iosPlayback = false,
     this.onAdRemoval,
+    this.sefunPlan,
     http.Client? httpClient,
   }) : _http = DirectHttpResolver(httpClient);
 
   final bool Function()? isCancelled;
   final bool iosPlayback;
   final void Function(AdRemoval)? onAdRemoval;
+  final SefunEpisodePlan? sefunPlan;
   bool get _cancelled => isCancelled?.call() ?? false;
 
   void _traceRejectedMedia(String via, String page, String media) {
@@ -1243,6 +1247,7 @@ class PlayResolver {
       final remaining = timeout - watch.elapsed;
       if (remaining <= Duration.zero) break;
       final sefun = isSefunEpisode(target);
+      final plan = sefun && sefunPlan?.primary == target ? sefunPlan : null;
       final xfdm = isXfdmPlayPage(target);
       final giri = isGiriPlayerPage(target);
       final scoped = sefun || xfdm || giri;
@@ -1256,7 +1261,7 @@ class PlayResolver {
       kLog('[Resolver] 解析候选 ${Uri.tryParse(target)?.host}');
       Future<ResolvedStream> attempt(Duration limit) async {
         final result = await webview.resolve(
-          target, referer: candidateReferer, legacy: legacy && !xfdm, timeout: limit,
+          plan?.selected ?? target, referer: candidateReferer, legacy: legacy && !xfdm, timeout: limit,
         );
         if (scoped && !_cancelled && webview.available &&
             (result.isEmpty || !mediaUrlIsFresh(result.expiresAtMs) ||
@@ -1269,8 +1274,12 @@ class PlayResolver {
         final started = watch.elapsed;
         ResolvedStream stream;
         try {
-          final firstBudget = sefun && !iosPlayback && budget >= const Duration(seconds: 12)
-              ? budget * 2 ~/ 3 : budget;
+          // Share one deadline and one retry between Dart and the native resolver.
+          final split = sefun && (!iosPlayback || plan != null) &&
+              budget >= const Duration(seconds: 12);
+          final firstBudget = !split ? budget
+              : plan?.hasBackup == true ? const Duration(seconds: 7)
+              : budget * 2 ~/ 3;
           stream = await attempt(firstBudget);
         } on TransientPlaybackException {
           final left = budget - (watch.elapsed - started);
@@ -1281,6 +1290,7 @@ class PlayResolver {
           final limitedNow = XfdmPlaybackRateLimit.activeFor(target);
           if (limitedNow != null) throw limitedNow;
           kLog('[Resolver] 临时失败，仅重载当前集一次');
+          plan?.retry();
           stream = await attempt(left);
         }
         if (_cancelled) return null;

@@ -7,6 +7,57 @@ bool isSefunEpisode(String value) {
       RegExp(r'^/vodplay/\d+-\d+-\d+\.html$').hasMatch(uri.path);
 }
 
+/// Only use a different road explicitly listed for this exact episode.
+class SefunEpisodePlan {
+  SefunEpisodePlan(this.primary, Iterable<String> catalog) : selected = primary {
+    for (final candidate in catalog) {
+      consider(candidate);
+      if (_backup != null) break;
+    }
+  }
+
+  final String primary;
+  String selected;
+  String? _backup;
+  bool get hasBackup => _backup != null;
+  static final _path = RegExp(r'^/vodplay/(\d+)-([1-9]\d*)-(\d+)\.html$');
+
+  static bool _sameEpisode(String primary, String candidate) {
+    if (!isSefunEpisode(primary) || !isSefunEpisode(candidate)) return false;
+    final uri = Uri.parse(candidate);
+    if (uri.hasQuery || uri.hasFragment) return false;
+    final from = _path.firstMatch(Uri.parse(primary).path);
+    final to = _path.firstMatch(uri.path);
+    return from != null && to != null && from[1] == to[1] &&
+        from[2] != to[2] && from[3] == to[3];
+  }
+
+  // The site's second player serves the video directly. Only use this
+  // preference for automatic starts; explicitly selected roads stay first.
+  static bool preferForAutoStart(String primary, String candidate) =>
+      _sameEpisode(primary, candidate) &&
+      _path.firstMatch(Uri.parse(primary).path)?[2] == '1' &&
+      _path.firstMatch(Uri.parse(candidate).path)?[2] == '2';
+
+  void consider(String candidate) {
+    if (_backup == null && _sameEpisode(primary, candidate)) _backup = candidate;
+  }
+
+  void retry() => selected = _backup ?? primary;
+}
+
+/// The site's progressive file hosts return the video directly. Wrappers,
+/// redirects on other hosts, and HLS still go through the usual checks.
+bool isSefunDirectFile(String value) {
+  final uri = Uri.tryParse(value);
+  if (uri == null || uri.scheme != 'https' || uri.port != 443 ||
+      uri.userInfo.isNotEmpty || !uri.path.toLowerCase().endsWith('.mp4')) {
+    return false;
+  }
+  return uri.host == 'cloudcube.telecomjs.com' ||
+      (uri.host.contains('.obs.') && uri.host.endsWith('.ctyun.cn'));
+}
+
 bool isSefunNavigationPage(Uri page, {Uri? episode}) {
   if (!_isSefunSite(page)) return isSefunPlayerFrame(page);
   return episode == null ||
@@ -43,8 +94,35 @@ bool isSefunPlayerFrame(Uri frame) {
 // Read the media selected by the site's embedded player.
 const sefunMediaScript = r'''
 (() => {
-  const sitePlayer = ['https://www.7sefun.top', 'https://7sefun.top'].includes(location.origin) &&
-      location.pathname.startsWith('/addons/dp/player/');
+  const site = ['https://www.7sefun.top', 'https://7sefun.top'].includes(location.origin);
+  const episodePath = /^\/vodplay\/(\d+)-([1-9]\d*)-(\d+)\.html$/;
+  const current = site && window === window.top && episodePath.exec(location.pathname);
+  if (current) {
+    // History entries only contain one URL. Read visible episode links from the
+    // already-loaded catalog, without following links or issuing any requests.
+    const catalog = () => {
+      for (const link of document.querySelectorAll('a[href*="/vodplay/"]')) {
+        const label = /^第\s*0*(\d+)\s*[集话]$/.exec((link.textContent || '').trim());
+        if (!label || Number(label[1]) !== Number(current[3])) continue;
+        let url;
+        try { url = new URL(link.href, location.href); } catch (_) { continue; }
+        const next = episodePath.exec(url.pathname);
+        if (url.origin !== location.origin || url.search || url.hash || url.username ||
+            url.password || !next || next[1] !== current[1] ||
+            next[2] === current[2] || next[3] !== current[3]) continue;
+        const entry = {sefun: true, page: location.href, sefunBackup: url.href};
+        const ios = window.webkit?.messageHandlers?.KChanMedia;
+        if (ios) ios.postMessage(entry);
+        else window.KChanMedia?.postMessage(JSON.stringify(entry));
+        break;
+      }
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', catalog, {once:true});
+    } else catalog();
+    return;
+  }
+  const sitePlayer = site && location.pathname.startsWith('/addons/dp/player/');
   const lmmEpisode = ['https://www.lmm21.com', 'https://lmm21.com',
                       'https://www.lmm85.com', 'https://lmm85.com'].includes(location.origin) &&
       /^\/play\/\d+_\d+_\d+\.html$/.test(location.pathname);

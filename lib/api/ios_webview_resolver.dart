@@ -23,6 +23,8 @@ import 'xfdm_web_playback.dart';
 /// A player-page-scoped client for the native WKWebView. Closing the client
 /// also prevents PlayResolver from loading further candidates after a switch.
 class IosWebViewResolver implements WebViewResolver {
+  IosWebViewResolver({this.sefunPlan});
+  final SefunEpisodePlan? sefunPlan;
   static const _channel = MethodChannel('me.koyome.kchan/ios_resolver');
   static const _mediaProbeWindow = Duration(seconds: 4);
   static int _nextRequest = 0;
@@ -45,14 +47,17 @@ class IosWebViewResolver implements WebViewResolver {
       if (limited != null) throw limited;
     }
     final direct = isIosDirectPlaybackPage(url);
+    final managed = sefunPlan?.selected == url && isSefunEpisode(url);
     final watch = Stopwatch()..start();
     Future<ResolvedStream> attempt(Duration budget, {bool retry = false}) async {
       // Only reserve a second navigation for an episode page that can
       // actually retry. A slow success is passed through immediately.
-      final loadBudget = !retry && isSefunEpisode(url) && budget >= const Duration(seconds: 14)
-          ? budget * 2 ~/ 3
-          : direct && budget > const Duration(seconds: 8)
-              ? budget - const Duration(seconds: 2) : budget;
+      var loadBudget = budget;
+      if (!managed && !retry && isSefunEpisode(url) && budget >= const Duration(seconds: 14)) {
+        loadBudget = budget * 2 ~/ 3;
+      } else if (!managed && direct && budget > const Duration(seconds: 8)) {
+        loadBudget = budget - const Duration(seconds: 2);
+      }
       final (stream, verified) = await _resolveOnce(
         url,
         referer,
@@ -91,12 +96,23 @@ class IosWebViewResolver implements WebViewResolver {
             (direct && const {'sefun_player_error', 'direct_media_error'}
                 .contains(error.code)) ||
             (isSefunEpisode(url) && error.code == 'timeout');
+        if (!_closed && managed && retryable) {
+          final backup = error.details;
+          if (backup is String && sefunPlan?.primary == url &&
+              const {'timeout', 'sefun_player_error'}.contains(error.code)) {
+            sefunPlan?.consider(backup);
+          }
+          throw TransientPlaybackException(error.message ?? '七色番暂未返回本集视频');
+        }
         if (_closed || remaining < const Duration(seconds: 2) || !retryable) {
           rethrow;
         }
         return await attempt(remaining, retry: true);
       }
     } on TimeoutException {
+      if (managed && !_closed) {
+        throw const TransientPlaybackException('七色番播放页暂未返回视频流');
+      }
       throw const ResolveException('播放页暂未返回视频流');
     } on PlatformException catch (error) {
       final details = error.details;
@@ -298,6 +314,9 @@ class IosWebViewResolver implements WebViewResolver {
               mime?.startsWith('video/') != true &&
               mediaTypeForPath(uri) == null &&
               !isMediaUrl(uri.toString()))) {
+        if (!_closed && sefun && sefunPlan?.selected == url) {
+          throw PlatformException(code: 'sefun_player_error', message: '七色番未取得可播放地址');
+        }
         throw const ResolveException('WKWebView 未取得可播放地址');
       }
       if (expiry != null &&
@@ -324,7 +343,9 @@ class IosWebViewResolver implements WebViewResolver {
       // make the first request rather than spending up to 4s on a second GET.
       final issuedFile = isXfdmPlayPage(url) && result?['issued'] == true &&
           !stream.isHls && isProgressiveMp4Type(mediaTypeForPath(uri));
-      return (stream, result?['verified'] == true || issuedFile);
+      final siteFile = sefun && result?['siteVideoElement'] == true &&
+          !stream.isHls && isSefunDirectFile(stream.url);
+      return (stream, result?['verified'] == true || issuedFile || siteFile);
     } finally {
       if (_request == request) _request = null;
       await _cancelRequest(request);

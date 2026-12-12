@@ -80,3 +80,62 @@ Future<bool> waitForPlaybackSignal(
     updates.removeListener(check);
   }
 }
+
+/// One short observation window after returning to the foreground. No polling
+/// during normal playback and no wait before the first play command.
+class ForegroundPlaybackRecovery {
+  Timer? _timer;
+  int _revision = 0;
+
+  void cancel() {
+    _revision++;
+    _timer?.cancel();
+    _timer = null;
+  }
+
+  void watch({
+    required bool Function() active,
+    required Duration Function() position,
+    required bool Function() buffering,
+    required Future<void> Function() seek,
+    required Future<void> Function() play,
+    required void Function() restart,
+  }) {
+    cancel();
+    final revision = _revision;
+    var initial = position();
+    bool stuck() => revision == _revision && active() &&
+        position() <= initial + const Duration(milliseconds: 100);
+
+    Future<void> nudge() async {
+      if (!stuck()) return;
+      // Allow a slow connection to fill its buffer. A stuck native seek must
+      // not prevent the final check from running.
+      _timer = Timer(Duration(seconds: buffering() ? 6 : 4), () {
+        if (stuck()) restart();
+      });
+      if (!buffering()) {
+        try {
+          await seek().timeout(const Duration(seconds: 1));
+          // A seek may restore the saved position after a native reset to 0.
+          // Only movement after that seek proves playback actually resumed.
+          if (revision == _revision && active()) initial = position();
+        } catch (_) {}
+      }
+      if (revision == _revision && active()) {
+        try {
+          await play();
+        } catch (_) {}
+      }
+    }
+
+    _timer = Timer(const Duration(milliseconds: 1500), () {
+      if (!stuck()) return;
+      if (buffering()) {
+        _timer = Timer(const Duration(seconds: 2), nudge);
+      } else {
+        unawaited(nudge());
+      }
+    });
+  }
+}

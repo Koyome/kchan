@@ -6,6 +6,7 @@ import 'package:kchan/api/ios_webview_resolver.dart';
 import 'package:kchan/api/kazumi_rules.dart';
 import 'package:kchan/api/play_resolver.dart';
 import 'package:kchan/api/resolve_gate.dart';
+import 'package:kchan/api/sefun_playback.dart';
 import 'package:kchan/api/video_sources.dart';
 
 void main() {
@@ -43,6 +44,53 @@ void main() {
     messenger.setMockMethodCallHandler(channel, null);
     ResolveGate.instance.resetForTest();
     await cdn.close(force: true);
+  });
+
+  test('history uses the catalog link from the main document once', () async {
+    const alternate = 'https://www.7sefun.top/vodplay/27092-2-1.html';
+    const video = 'https://cloudcube.telecomjs.com/episode.mp4?sign=ab%252Fc+d';
+    final pages = <String>[];
+    final plan = SefunEpisodePlan(page, []);
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'cancel') return null;
+      pages.add(call.arguments['url'] as String);
+      if (pages.length == 1) {
+        throw PlatformException(code: 'sefun_player_error', details: alternate);
+      }
+      return {
+        'url': video, 'type': 'video/mp4', 'referer': 'https://www.7sefun.top/',
+        'siteVideoElement': true,
+      };
+    });
+    final stream = await PlayResolver(
+      webview: IosWebViewResolver(sefunPlan: plan),
+      iosPlayback: true,
+      sefunPlan: plan,
+    ).resolveEpisode(episodeUrl: page, rule: rule);
+    expect(pages, [page, alternate]);
+    expect(plan.selected, alternate);
+    expect(stream.url, video);
+  });
+
+  test('no nested WKWebView retries and no fallback on HTTP 429', () async {
+    const alternate = 'https://www.7sefun.top/vodplay/27092-2-1.html';
+    for (final limited in [false, true]) {
+      final plan = SefunEpisodePlan(page, [alternate]);
+      final pages = <String>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'cancel') return null;
+        pages.add(call.arguments['url'] as String);
+        if (limited) throw PlatformException(code:'source_http_error',details:429);
+        throw PlatformException(code:'timeout');
+      });
+      final resolution = PlayResolver(
+        webview: IosWebViewResolver(sefunPlan: plan),
+        iosPlayback: true,
+        sefunPlan: plan,
+      ).resolveEpisode(episodeUrl: page, rule: rule);
+      await expectLater(resolution, throwsA(isA<ResolveException>()));
+      expect(pages, [page, if (!limited) alternate]);
+    }
   });
 
   test(

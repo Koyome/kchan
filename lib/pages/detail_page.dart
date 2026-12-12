@@ -7,6 +7,8 @@ import 'package:flutter/foundation.dart' show ValueListenable, defaultTargetPlat
 import 'package:flutter/material.dart';
 
 import '../api/bangumi_api.dart';
+import '../api/cover_cache.dart';
+import '../api/sefun_playback.dart';
 import '../api/diag_log.dart' show kLog;
 import '../api/episode_union.dart';
 import '../api/follow_updates.dart';
@@ -981,7 +983,9 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
                   // 【v1.6.0 移动端】头图按屏幕实际像素解码：手机上原来一律 800px 宽
                   // 解码，低性能机首屏要多吃几 MB 内存、滚动掉帧。
                   image: ResizeImage(
-                    NetworkImage(ImageProxy.candidates(cover, subjectId: s.id).first),
+                    useMobilePresentation
+                        ? CoverImage(cover, subjectId: s.id)
+                        : NetworkImage(ImageProxy.candidates(cover, subjectId: s.id).first),
                     width: (MediaQuery.sizeOf(context).width *
                             MediaQuery.of(context).devicePixelRatio)
                         .clamp(240.0, 720.0)
@@ -1506,7 +1510,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
       AggregatedSource agg) {
     final roads = agg.bangumi.roads.where((r) => r.episodes.isNotEmpty).toList();
     if (roads.isNotEmpty) {
-      return (episode: roads.first.episodes.first, lineIndex: 0);
+      return _automaticRoad(roads, roads.first.episodes.first, 0);
     }
     if (agg.bangumi.episodes.isNotEmpty) {
       return (episode: agg.bangumi.episodes.first, lineIndex: 0);
@@ -2114,6 +2118,22 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
     ];
   }
 
+  static ({SourceEpisode episode, int lineIndex}) _automaticRoad(
+      List<SourceRoad> roads, SourceEpisode first, int index) {
+    if (useMobilePresentation && roads.length > 1 && isSefunEpisode(first.pageUrl)) {
+      for (var i = 0; i < roads.length; i++) {
+        if (i == index) continue;
+        for (final ep in roads[i].episodes) {
+          if (ep.sort == first.sort &&
+              SefunEpisodePlan.preferForAutoStart(first.pageUrl, ep.pageUrl)) {
+            return (episode: ep, lineIndex: i);
+          }
+        }
+      }
+    }
+    return (episode: first, lineIndex: index);
+  }
+
   /// 在某个源的**任意线路**里找指定集数（换源时用；顺带记住是第几条线路）
   ///
   /// 【v2.1.2】支持多候选集号：先按 Bangumi 的 `sort`（本季内编号）匹配，
@@ -2128,7 +2148,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
       if (roads.isNotEmpty) {
         for (var i = 0; i < roads.length; i++) {
           for (final e in roads[i].episodes) {
-            if (e.sort == target) return (episode: e, lineIndex: i);
+            if (e.sort == target) return _automaticRoad(roads, e, i);
           }
         }
       }

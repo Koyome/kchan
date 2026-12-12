@@ -10,7 +10,7 @@
 ///
 /// 现在改成：
 ///   1. 播放列表**逐行改写**，只替换 URI（分片 / KEY / MAP / 变体），其它标签原样保留；
-///   2. 任何 URI 都转成 `http://<手机IP>:<端口>/r?u=<base64url>` 的通用代理；
+///   2. 本次播放清单中的 URI 使用临时会话地址，源地址仅保存在手机上；
 ///   3. 代理收到「还是 m3u8」的响应时会继续改写（支持主列表 → 子列表多层）；
 ///   4. 分片/密钥请求透传 Range，支持拖动与 fMP4。
 library;
@@ -18,6 +18,8 @@ library;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' show Random;
+import 'dart:typed_data' show BytesBuilder;
 
 import 'package:flutter/foundation.dart';
 
@@ -45,6 +47,31 @@ class CastMediaServer extends ChangeNotifier {
 
   /// 每次 prepare 递增；旧会话的请求直接 404，避免串台
   int _session = 0;
+  String _ticket = '';
+  final _ids = <String, int>{};
+  final _resources = <String>[];
+  int _activeRequests = 0;
+  Future<bool>? _opening;
+  int _serverGeneration = 0;
+
+  void _clearSession() {
+    _ticket = '';
+    _ids.clear();
+    _resources.clear();
+    _playlistBody = '';
+    _srcUrl = null;
+    _headers = const {};
+    _segCache.clear();
+    _segCacheOrder.clear();
+    _segCacheBytes = 0;
+    _segOrder.clear();
+    _prefetching.clear();
+    _headRequest = null;
+    _headBytes = const [];
+    _headTotal = -1;
+    _client?.close(force: true);
+    _client = null;
+  }
 
   String? _srcUrl;
   Map<String, String> _headers = const {};
@@ -79,6 +106,9 @@ class CastMediaServer extends ChangeNotifier {
   /// 提前拉好可以让电视的第一批 Range 请求直接命中内存。
   List<int> _headBytes = const [];
   int _headTotal = -1;
+  Future<void>? _headRequest;
+  bool _filterBlocked = false;
+  bool get filterBlocked => _filterBlocked;
 
   /// 播放列表里分片的顺序（绝对 URL），用于预取
   final List<String> _segOrder = [];
@@ -101,10 +131,14 @@ class CastMediaServer extends ChangeNotifier {
     Map<String, String> headers = const {},
     required bool isHls,
   }) async {
-    _session++;
+    final session = ++_session;
+    _clearSession();
+    final random = Random.secure();
+    _ticket = base64Url.encode(List.generate(18, (_) => random.nextInt(256)));
+    _filterBlocked = false;
     _srcUrl = url;
     _allowAdCuts = true;
-    _headers = headers;
+    _headers = Map.unmodifiable(headers);
     _isHls = isHls;
     _playlistBody = '';
     _lastError = '';
@@ -114,8 +148,10 @@ class CastMediaServer extends ChangeNotifier {
       return null;
     }
 
+    if (session != _session) return null;
     if (isHls) {
-      final body = await _fetchAndRewritePlaylist(url);
+      final body = await _fetchAndRewritePlaylist(url, session);
+      if (session != _session) return null;
       if (body == null) {
         if (_lastError.isEmpty) _lastError = '播放列表获取失败';
         return null;
@@ -131,16 +167,20 @@ class CastMediaServer extends ChangeNotifier {
             '已缓存 ${_segCache.length} 片'
             '${_segOrder.isEmpty ? '' : '（首片就绪）'}');
       }));
-      return '$_base/play.m3u8?s=$_session';
+      return '$_base/play.m3u8?s=$_ticket';
     }
     unawaited(_warmHead(url).then((_) {
       kLog('[投屏] mp4 头部预热 ${(_headBytes.length / 1024).toStringAsFixed(0)}KB'
           ' / 总长 ${_headTotal > 0 ? '${(_headTotal / 1024 / 1024).toStringAsFixed(1)}MB' : '未知'}');
     }));
-    return '$_base/play.mp4?s=$_session';
+    return '$_base/play.mp4?s=$_ticket';
   }
 
   Future<void> stop() async {
+    _session++;
+    _serverGeneration++;
+    _opening = null;
+    _clearSession();
     if (_requests > 0) {
       kLog('[投屏] 中转统计：请求 $_requests 次，缓存命中 $_hits 次'
           '（命中率 ${(_hits * 100 / _requests).toStringAsFixed(0)}%）');
@@ -148,13 +188,6 @@ class CastMediaServer extends ChangeNotifier {
     final s = _server;
     _server = null;
     _base = '';
-    _playlistBody = '';
-    _segCache.clear();
-    _segCacheOrder.clear();
-    _segCacheBytes = 0;
-    _segOrder.clear();
-    _client?.close(force: true);
-    _client = null;
     if (s != null) {
       try {
         await s.close(force: true);
@@ -165,26 +198,35 @@ class CastMediaServer extends ChangeNotifier {
 
   // ───────────────────────── HTTP 服务 ─────────────────────────
 
-  Future<bool> _ensureStarted() async {
-    if (_server != null) return true;
+  Future<bool> _ensureStarted() {
+    if (_server != null) return Future.value(true);
+    final generation = _serverGeneration;
+    return _opening ??= _openServer(generation).whenComplete(() {
+      if (_serverGeneration == generation) _opening = null;
+    });
+  }
+
+  Future<bool> _openServer(int generation) async {
     try {
-      final srv =
-          await HttpServer.bind(_bindAddress ?? InternetAddress.anyIPv4, 0);
-      _server = srv;
-      _port = srv.port;
       final ip = _lanIpOverride ?? await _lanIp();
+      if (generation != _serverGeneration) return false;
       if (ip == null) {
-        await srv.close(force: true);
-        _server = null;
         _lastError = '没有可用的局域网 IP';
         return false;
       }
+      final srv = await HttpServer.bind(_bindAddress ?? InternetAddress.anyIPv4, 0);
+      if (generation != _serverGeneration) {
+        await srv.close(force: true);
+        return false;
+      }
+      _server = srv;
+      _port = srv.port;
       _base = 'http://$ip:$_port';
       unawaited(_serve(srv));
       notifyListeners();
       return true;
     } catch (e) {
-      _lastError = '$e';
+      if (generation == _serverGeneration) _lastError = '$e';
       return false;
     }
   }
@@ -211,15 +253,38 @@ class CastMediaServer extends ChangeNotifier {
 
   Future<void> _serve(HttpServer srv) async {
     await for (final req in srv) {
-      try {
+      // A streaming GET must not prevent the TV from seeking or requesting HEAD.
+      unawaited(_dispatch(req));
+    }
+  }
+
+  Future<void> _dispatch(HttpRequest req) async {
+    final session = _session;
+    _activeRequests++;
+    try {
+      final tokens = req.uri.queryParametersAll['s'];
+      final method = req.method;
+      if (_ticket.isEmpty || tokens == null || tokens.length != 1 ||
+          tokens.single != _ticket) {
+        req.response.statusCode = HttpStatus.notFound;
+      } else if (method != 'GET' && method != 'HEAD') {
+        req.response.statusCode = HttpStatus.methodNotAllowed;
+        req.response.headers.set('allow', 'GET, HEAD');
+      } else if (_activeRequests > 16) {
+        req.response.statusCode = HttpStatus.serviceUnavailable;
+      } else {
         await _handle(req);
-      } catch (e) {
-        _lastError = '$e';
-        try {
-          req.response.statusCode = 502;
-          await req.response.close();
-        } catch (_) {}
+        return;
       }
+      await req.response.close();
+    } catch (e) {
+      if (session == _session) _lastError = '$e';
+      try {
+        req.response.statusCode = HttpStatus.badGateway;
+        await req.response.close();
+      } catch (_) {}
+    } finally {
+      _activeRequests--;
     }
   }
 
@@ -231,7 +296,7 @@ class CastMediaServer extends ChangeNotifier {
     // 电视等首帧时这几十~几百毫秒的缓冲会放大成「转圈好几秒」。
     req.response.bufferOutput = false;
 
-    if (path == '/play.m3u8') {
+    if (_isHls && path == '/play.m3u8') {
       final body = _playlistBody;
       if (body.isEmpty) {
         req.response.statusCode = 404;
@@ -248,7 +313,7 @@ class CastMediaServer extends ChangeNotifier {
       return;
     }
 
-    if (path == '/play.mp4') {
+    if (!_isHls && path == '/play.mp4') {
       final src = _srcUrl;
       if (src == null) {
         req.response.statusCode = 404;
@@ -259,16 +324,12 @@ class CastMediaServer extends ChangeNotifier {
       return;
     }
 
-    if (path == '/r') {
-      final b64 = req.uri.queryParameters['u'] ?? '';
-      final target = _decode(b64);
-      if (target == null) {
-        req.response.statusCode = 400;
-        await req.response.close();
+    if (_isHls && path == '/r') {
+      final target = _resource(req.uri);
+      if (target != null) {
+        await _proxyMaybePlaylist(req, target);
         return;
       }
-      await _proxyMaybePlaylist(req, target);
-      return;
     }
 
     req.response.statusCode = 404;
@@ -289,14 +350,14 @@ class CastMediaServer extends ChangeNotifier {
 
   /// 代理一个资源；如果它本身是 m3u8，就继续改写成局域网地址
   Future<void> _proxyMaybePlaylist(HttpRequest req, String url) async {
+    final session = _session;
+    final headers = _headersFor(url);
     // 命中内存缓存 → 立刻返回，电视不用等网络
-    final cached = _segCache[url];
+    final cached = _isHls ? _segCache[url] : null;
     final rangeHdr = req.headers.value(HttpHeaders.rangeHeader);
     // 电视经常用 `Range: bytes=0-` 来「整段取」，这种也应当命中内存缓存，
     // 否则每个分片都回源，预取就白做了。
-    final fullRange = rangeHdr == null ||
-        RegExp(r'^bytes=0-$').hasMatch(rangeHdr.trim()) ||
-        RegExp(r'^bytes=0-\d+$').hasMatch(rangeHdr.trim());
+    final fullRange = rangeHdr == null || rangeHdr.trim() == 'bytes=0-';
     if (cached != null && fullRange) {
       _hits++;
       if (rangeHdr != null) {
@@ -309,17 +370,21 @@ class CastMediaServer extends ChangeNotifier {
       req.response.contentLength = cached.length;
       if (req.method != 'HEAD') req.response.add(cached);
       await req.response.close();
-      _prefetchAround(url);
+      if (session == _session) _prefetchAround(url);
       return;
     }
     final client = _http;
     try {
       final up = await client.getUrl(Uri.parse(url));
-      _headers.forEach((k, v) => up.headers.set(k, v));
+      headers.forEach((k, v) => up.headers.set(k, v));
       final range = req.headers.value(HttpHeaders.rangeHeader);
       if (range != null) up.headers.set(HttpHeaders.rangeHeader, range);
 
       final resp = await up.close().timeout(const Duration(seconds: 20));
+      if (session != _session) {
+        await resp.listen(null).cancel();
+        throw const HttpException('投屏会话已结束');
+      }
       final ct = (resp.headers.contentType?.mimeType ?? '').toLowerCase();
       final isPlaylist =
           ct.contains('mpegurl') || url.toLowerCase().contains('.m3u8');
@@ -331,10 +396,11 @@ class CastMediaServer extends ChangeNotifier {
           await req.response.close();
           return;
         }
+        if (session != _session) throw const HttpException('投屏会话已结束');
         final body = await _rewriteUpstreamPlaylist(text, Uri.parse(url), resp);
         req.response.headers.contentType =
             ContentType('application', 'vnd.apple.mpegurl');
-        req.response.write(body);
+        if (req.method != 'HEAD') req.response.write(body);
         await req.response.close();
         return;
       }
@@ -343,6 +409,7 @@ class CastMediaServer extends ChangeNotifier {
       req.response.headers.contentType =
           ContentType.parse(ct.isEmpty ? 'application/octet-stream' : ct);
       if (req.method == 'HEAD') {
+        await resp.listen(null).cancel();
         if (resp.contentLength >= 0) {
           req.response.contentLength = resp.contentLength;
         }
@@ -356,17 +423,22 @@ class CastMediaServer extends ChangeNotifier {
       if (cr != null) req.response.headers.set('content-range', cr);
       req.response.headers.set('accept-ranges', 'bytes');
       // 小分片读进内存缓存（供重试/预取命中），大文件直接透传不断流
-      if (resp.contentLength >= 0 && resp.contentLength <= 8 * 1024 * 1024) {
+      // Never cache a 206 response as the entire segment for the next seek.
+      if (_isHls && resp.statusCode == HttpStatus.ok && range == null &&
+          resp.contentLength >= 0 && resp.contentLength <= 8 * 1024 * 1024) {
         final bytes = await resp.fold<List<int>>(
             <int>[], (acc, chunk) => acc..addAll(chunk));
-        _segCachePut(url, bytes);
+        if (session == _session) _segCachePut(url, bytes);
         req.response.add(bytes);
         await req.response.close();
       } else {
         await resp.pipe(req.response);
       }
     } catch (e) {
-      _lastError = '代理失败：$e';
+      if (session == _session) {
+        _lastError = '代理失败：$e';
+        if (e is HlsAdFilterException) _filterBlocked = true;
+      }
       try {
         req.response.statusCode = 502;
         await req.response.close();
@@ -416,42 +488,63 @@ class CastMediaServer extends ChangeNotifier {
 
   Future<void> _prefetchOne(String url) async {
     if (_segCache.containsKey(url) || _prefetching.contains(url)) return;
+    final session = _session;
+    final headers = _headersFor(url);
     _prefetching.add(url);
-    HttpClient? client;
     try {
-      client = _http;
-      final req = await client.getUrl(Uri.parse(url));
-      _headers.forEach((k, v) => req.headers.set(k, v));
+      final req = await _http.getUrl(Uri.parse(url));
+      headers.forEach((k, v) => req.headers.set(k, v));
       final resp = await req.close().timeout(const Duration(seconds: 12));
-      if (resp.statusCode != 200) return;
-      if (resp.contentLength > 8 * 1024 * 1024) return;
-      final bytes = await resp.fold<List<int>>(
-          <int>[], (acc, chunk) => acc..addAll(chunk));
-      _segCachePut(url, bytes);
+      const limit = 8 * 1024 * 1024;
+      if (session != _session || resp.statusCode != 200 ||
+          resp.contentLength > limit ||
+          (resp.headers.contentType?.mimeType ?? '').toLowerCase().contains('mpegurl')) {
+        await resp.listen(null).cancel();
+        return;
+      }
+      final data = BytesBuilder(copy: false);
+      await for (final chunk in resp.timeout(const Duration(seconds: 12))) {
+        if (session != _session || data.length + chunk.length > limit) return;
+        data.add(chunk);
+      }
+      if (session == _session && data.isNotEmpty) _segCachePut(url, data.takeBytes());
     } catch (_) {
     } finally {
-      _prefetching.remove(url);
+      if (session == _session) _prefetching.remove(url);
     }
   }
 
   /// 预拉 mp4 头部 512KB（含 moov / 首个 GOP）
-  Future<void> _warmHead(String url) async {
-    _headBytes = const [];
-    _headTotal = -1;
+  Future<void> _warmHead(String url) =>
+      _headRequest ??= _fetchHead(url, _session);
+
+  Future<void> _fetchHead(String url, int session) async {
+    const limit = 512 * 1024;
+    final headers = _headers;
     try {
       final req = await _http.getUrl(Uri.parse(url));
-      _headers.forEach((k, v) => req.headers.set(k, v));
-      req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-524287');
+      headers.forEach((k, v) => req.headers.set(k, v));
+      req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-${limit - 1}');
       final resp = await req.close().timeout(const Duration(seconds: 15));
-      final cr = resp.headers.value('content-range');
-      if (cr != null) {
-        final m = RegExp(r'/(\d+)').firstMatch(cr);
-        if (m != null) _headTotal = int.tryParse(m.group(1)!) ?? -1;
-      } else if (resp.contentLength > 0) {
-        _headTotal = resp.contentLength;
+      final range = RegExp(r'^bytes 0-(\d+)/(\d+)$', caseSensitive: false)
+          .firstMatch(resp.headers.value('content-range') ?? '');
+      final partial = resp.statusCode == HttpStatus.partialContent && range != null;
+      final whole = resp.statusCode == HttpStatus.ok &&
+          resp.contentLength > 0 && resp.contentLength <= limit;
+      // Some CDNs ignore Range and send the whole movie. Stream it on demand.
+      if (!partial && !whole) {
+        await resp.listen(null).cancel();
+        return;
       }
-      final bytes = await resp.fold<List<int>>(
-          <int>[], (acc, chunk) => acc..addAll(chunk));
+      final total = partial ? int.parse(range[2]!) : resp.contentLength;
+      final length = partial ? int.parse(range[1]!) + 1 : resp.contentLength;
+      final bytes = <int>[];
+      await for (final chunk in resp.timeout(const Duration(seconds: 6))) {
+        if (session != _session || bytes.length + chunk.length > limit) return;
+        bytes.addAll(chunk);
+      }
+      if (session != _session || bytes.length != length || total < length) return;
+      _headTotal = total;
       _headBytes = bytes;
     } catch (_) {}
   }
@@ -465,12 +558,23 @@ class CastMediaServer extends ChangeNotifier {
   ///   · 起始位置在头部缓存内 → 先把缓存立刻发出去并 flush；
   ///   · 剩下的字节用 Range 续流，Content-Length 按总长给足。
   Future<void> _serveMp4(HttpRequest req, String src) async {
+    final session = _session;
+    final headers = _headers;
     if (_headBytes.isEmpty) {
       await _warmHead(src).timeout(const Duration(seconds: 6),
           onTimeout: () {});
     }
+    if (session != _session || src != _srcUrl) {
+      req.response.statusCode = HttpStatus.notFound;
+      await req.response.close();
+      return;
+    }
     final head = _headBytes;
     final total = _headTotal;
+    if (head.isEmpty || total <= 0) {
+      await _proxyMaybePlaylist(req, src);
+      return;
+    }
     final rangeHeader = req.headers.value(HttpHeaders.rangeHeader);
 
     var start = 0;
@@ -490,21 +594,20 @@ class CastMediaServer extends ChangeNotifier {
         }
       }
     }
-    if (end == null && total > 0) end = total - 1;
+    if (end == null || end >= total) end = total - 1;
+    if (start > end || start >= total) {
+      req.response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+      req.response.headers.set('content-range', 'bytes */$total');
+      await req.response.close();
+      return;
+    }
 
-    final totalKnown = total > 0;
     req.response.headers.contentType = ContentType('video', 'mp4');
     req.response.headers.set('accept-ranges', 'bytes');
-    if (totalKnown) {
-      req.response.headers.set('content-length',
-          '${(end ?? total - 1) - start + 1}');
-    }
+    req.response.contentLength = end - start + 1;
     if (hasRange) {
       req.response.statusCode = 206;
-      req.response.headers.set(
-          'content-range',
-          'bytes $start-${end ?? (totalKnown ? total - 1 : start + head.length - 1)}'
-          '/${totalKnown ? total : '*'}');
+      req.response.headers.set('content-range', 'bytes $start-$end/$total');
     }
     if (req.method == 'HEAD') {
       await req.response.close();
@@ -512,34 +615,38 @@ class CastMediaServer extends ChangeNotifier {
     }
 
     // 1) 先把头部缓存里能覆盖的部分立刻发出去
-    final headEnd = start < head.length
-        ? (end == null ? head.length - 1 : (end < head.length ? end : head.length - 1))
-        : -1;
+    final headEnd = end < head.length ? end : head.length - 1;
     if (start < head.length && headEnd >= start) {
       req.response.add(head.sublist(start, headEnd + 1));
       await req.response.flush();
       start = headEnd + 1;
-      if (end != null && start > end) {
+      if (start > end) {
         await req.response.close();
         return;
       }
     }
 
+    if (session != _session) {
+      await req.response.close();
+      return;
+    }
     // 2) 剩余部分从上游续流（带 Range，避免重下头部）
     final client = _http;
     try {
       final up = await client.getUrl(Uri.parse(src));
-      _headers.forEach((k, v) => up.headers.set(k, v));
-      up.headers.set(HttpHeaders.rangeHeader,
-          'bytes=$start-${end ?? ''}');
+      headers.forEach((k, v) => up.headers.set(k, v));
+      up.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-$end');
       final resp = await up.close().timeout(const Duration(seconds: 20));
-      await resp.forEach((chunk) async {
-        req.response.add(chunk);
-        await req.response.flush();
-      });
+      final range = resp.headers.value(HttpHeaders.contentRangeHeader) ?? '';
+      if (resp.statusCode != HttpStatus.partialContent ||
+          range.toLowerCase() != 'bytes $start-$end/$total') {
+        await resp.listen(null).cancel();
+        throw const HttpException('Invalid MP4 continuation range');
+      }
+      await req.response.addStream(resp);
       await req.response.close();
     } catch (e) {
-      _lastError = 'mp4 续流失败：$e';
+      if (session == _session) _lastError = 'mp4 续流失败：$e';
       try {
         await req.response.close();
       } catch (_) {}
@@ -555,12 +662,14 @@ class CastMediaServer extends ChangeNotifier {
     ]);
   }
 
-  Future<String?> _fetchAndRewritePlaylist(String url) async {
+  Future<String?> _fetchAndRewritePlaylist(String url, int session) async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
     try {
       final req = await client.getUrl(Uri.parse(url));
+      if (session != _session) return null;
       _headers.forEach((k, v) => req.headers.set(k, v));
       final resp = await req.close().timeout(const Duration(seconds: 20));
+      if (session != _session) return null;
       if (resp.statusCode != 200) {
         _lastError = '播放列表 HTTP ${resp.statusCode}';
         return null;
@@ -570,9 +679,16 @@ class CastMediaServer extends ChangeNotifier {
         _lastError = '播放列表不是 m3u8';
         return null;
       }
+      if (session != _session) return null;
       return await _rewriteUpstreamPlaylist(text, Uri.parse(url), resp);
+    } on HlsAdFilterException catch (error) {
+      if (session == _session) {
+        _lastError = error.message;
+        _filterBlocked = true;
+      }
+      return null;
     } catch (e) {
-      _lastError = '$e';
+      if (session == _session) _lastError = '$e';
       return null;
     } finally {
       client.close(force: true);
@@ -584,6 +700,8 @@ class CastMediaServer extends ChangeNotifier {
     Uri base,
     HttpClientResponse response,
   ) async {
+    final session = _session;
+    final headers = _headersFor(base.toString());
     for (final redirect in response.redirects) {
       base = base.resolveUri(redirect.location);
     }
@@ -596,7 +714,7 @@ class CastMediaServer extends ChangeNotifier {
       base,
       knownLines: verification.removed,
       suspectedLines: verification.candidates,
-      transportLines: await findHlsTransportAds(lines, base, _headers),
+      transportLines: await findHlsTransportAds(lines, base, headers),
     );
     if (ads.unmappedAdBreak ||
         (ads.evidence.isNotEmpty &&
@@ -607,38 +725,55 @@ class CastMediaServer extends ChangeNotifier {
       throw const HlsAdFilterException('检测到广告，但投屏清单无法剔除广告分片');
     }
     final removed = {...ads.lines, ...verification.removed, ...hlsInterstitialLines(lines)};
+    if (session != _session) throw const HttpException('投屏会话已结束');
     return rewriteHls([
       for (final (index, line) in lines.indexed)
         if (!removed.contains(index)) line,
     ].join('\n'), base, _relay);
   }
 
-  static List<String> _extractSegments(String playlist) {
+  Map<String, String> _headersFor(String url) {
+    if (Uri.parse(url).origin == Uri.parse(_srcUrl!).origin) return _headers;
+    const shared = {'user-agent', 'referer', 'origin', 'accept', 'accept-language'};
+    return {for (final item in _headers.entries)
+      if (shared.contains(item.key.toLowerCase())) item.key: item.value};
+  }
+
+  List<String> _extractSegments(String playlist) {
+    // Master lists point to other manifests, not segments to cache as bytes.
+    if (playlist.contains('#EXT-X-STREAM-INF:')) return const [];
     final out = <String>[];
     for (final line in const LineSplitter().convert(playlist)) {
       final s = line.trim();
       if (s.isEmpty || s.startsWith('#')) continue;
-      final m = RegExp(r'[?&]u=([A-Za-z0-9_-]+)').firstMatch(s);
-      if (m != null) {
-        final u = _decode(m.group(1)!);
-        if (u != null) out.add(u);
+      final url = _resource(Uri.parse(s));
+      if (url != null && !Uri.parse(url).path.toLowerCase().endsWith('.m3u8')) {
+        out.add(url);
       }
     }
     return out;
   }
 
-  String _relay(String absoluteUrl) => '$_base/r?s=$_session&u=${_encode(absoluteUrl)}';
+  String? _resource(Uri request) {
+    final values = request.queryParametersAll['u'];
+    if (values == null || values.length != 1) return null;
+    final index = int.tryParse(values.single);
+    if (index == null || index < 0 || index >= _resources.length) return null;
+    return _resources[index];
+  }
 
-  static String _encode(String s) =>
-      base64Url.encode(utf8.encode(s)).replaceAll('=', '');
-
-  static String? _decode(String s) {
-    try {
-      final pad = s.length % 4 == 0 ? '' : '=' * (4 - s.length % 4);
-      return utf8.decode(base64Url.decode('$s$pad'));
-    } catch (_) {
-      return null;
+  String _relay(String absoluteUrl) {
+    final uri = Uri.parse(absoluteUrl);
+    if (!const {'http', 'https'}.contains(uri.scheme) || uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty) {
+      throw const FormatException('无效的投屏资源地址');
     }
+    final id = _ids.putIfAbsent(absoluteUrl, () {
+      if (_resources.length >= 50000) throw const FormatException('播放清单过大');
+      _resources.add(absoluteUrl);
+      return _resources.length - 1;
+    });
+    return '$_base/r?s=$_ticket&u=$id';
   }
 }
 

@@ -5,7 +5,7 @@ import 'package:flutter/painting.dart';
 import 'package:flutter/services.dart';
 
 import '../models.dart';
-import 'bangumi_api.dart';
+import 'cover_cache.dart';
 import 'diag_log.dart';
 
 /// Bridges the current Android player to the system media controls.
@@ -114,36 +114,25 @@ class AndroidPlaybackNotification {
         ? 'https://api.bgm.tv/v0/subjects/${subject.id}/image?type=common'
         : cover;
     if (url.isEmpty) return;
-    for (final candidate in ImageProxy.androidCoverCandidates(
-      url,
-      subjectId: subject.id,
-    )) {
-      if (_active != this) return;
-      ImageInfo? image;
-      try {
-        image = await _resolveArtwork(candidate);
-        if (image == null) continue;
-        final bytes = await image.image.toByteData(
-          format: ui.ImageByteFormat.png,
-        );
-        if (bytes == null) continue;
-        _artwork = bytes.buffer.asUint8List(
-          bytes.offsetInBytes,
-          bytes.lengthInBytes,
-        );
-        if (_active == this) _send('artwork', {'artwork': _artwork});
-        return;
-      } catch (_) {
-        // The system card already has the app icon.
-      } finally {
-        image?.dispose();
-      }
+    if (_active != this) return;
+    ImageInfo? image;
+    try {
+      image = await _resolveArtwork(url);
+      if (image == null || _active != this) return;
+      final bytes = await image.image.toByteData(format: ui.ImageByteFormat.png);
+      if (bytes == null) return;
+      _artwork = bytes.buffer.asUint8List(bytes.offsetInBytes, bytes.lengthInBytes);
+      if (_active == this) _send('artwork', {'artwork': _artwork});
+    } catch (_) {
+      // The system card already has the app icon.
+    } finally {
+      image?.dispose();
     }
   }
 
   Future<ImageInfo?> _resolveArtwork(String url) async {
     final stream = ResizeImage(
-      NetworkImage(url, headers: const {'User-Agent': BangumiApi.userAgent}),
+      CoverImage(url, subjectId: subject.id),
       width: 256,
       height: 256,
       policy: ResizeImagePolicy.fit,

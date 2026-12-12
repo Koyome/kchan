@@ -118,6 +118,7 @@ abstract class VideoHandle implements Listenable {
     bool diskCachedHls = false,
     bool requireMediaKit = false,
     bool requireNative = false,
+    bool startPaused = false,
     String? firstVideoSegment,
   }) async {
     // 【诊断】`KCHAN_FORCE_FVP=1` 强制走 fvp 后端。
@@ -167,7 +168,7 @@ abstract class VideoHandle implements Listenable {
     } else if (mediaKitReady && !(Platform.isIOS && preferAvPlayer)) {
       final handle = MediaKitHandle(url, headers, diskCachedHls: diskCachedHls);
       try {
-        await handle._init(firstVideoSegment: firstVideoSegment);
+        await handle._init(firstVideoSegment: firstVideoSegment, startPaused: startPaused);
         kLog('[播放器] 使用 media-kit(libmpv) 后端');
         return handle;
       } catch (error) {
@@ -370,7 +371,7 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
     }
   }
 
-  Future<void> _init({String? firstVideoSegment}) async {
+  Future<void> _init({String? firstVideoSegment, bool startPaused = false}) async {
     // ═══════════════════════════════════════════════════════════════════
     //  【v1.9.4 · 逐项对齐 Kazumi 的安卓播放优化】
     //
@@ -467,6 +468,7 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
     //   表现为画面几十秒出不来（音频先到）。
     unawaited(_logMediaInfoOnce());
 
+    Duration? errorPosition;
     final subs = [
       _player.stream.playing.listen((v) {
         _playing = v;
@@ -479,6 +481,15 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
         notifyListeners();
       }),
       _player.stream.position.listen((v) {
+        final anchor = errorPosition;
+        if (_hasError && anchor != null && _playing && !_buffering &&
+            v - anchor >= const Duration(milliseconds: 300) &&
+            v - anchor < const Duration(seconds: 3) && _width > 0 && _height > 0) {
+          // mpv can keep decoding after a transient stream error.
+          _hasError = false;
+          _errorText = null;
+          errorPosition = null;
+        }
         _position = v;
         // 【v2.1.11】位置动起来 = 流已经真的在解了。
         // 有些直播/HLS 流永远给不出 duration，用位置兜住「已就绪」。
@@ -517,6 +528,7 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
       _player.stream.error.listen((v) {
         if (v.isNotEmpty) {
           _hasError = true;
+          errorPosition = _position;
           _errorText = v;
           notifyListeners();
         }
@@ -540,9 +552,12 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
     // 就绪与否由 `initialized`（duration / 尺寸 / playing / position 任一）
     // 告知 UI。open 真失败会通过 error 流设 `_hasError`，仍走跨源切换。
     // ═══════════════════════════════════════════════════════════════════
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    final background = Platform.isIOS && (lifecycle == AppLifecycleState.paused ||
+        lifecycle == AppLifecycleState.hidden || lifecycle == AppLifecycleState.detached);
     final openFuture = _player
         .open(Media(_url, httpHeaders: _headers),
-            play: !_isAndroid && !Platform.isWindows)
+            play: !startPaused && !background && !_isAndroid && !Platform.isWindows)
         .timeout(const Duration(seconds: 20));
 
     if (_isAndroid) {
@@ -556,24 +571,8 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
         notifyListeners();
         kLog('[播放器] open 失败：$e');
       }));
-    } else if (_isAndroid) {
-      // 【v2.1.12】Android：open 放后台，但**最多等 5 秒**确认真的起播。
-      // mpv 对某些 CDN 会 `Failed to open`，尽早判定好让上层回落 fvp。
-      unawaited(openFuture.catchError((Object e) {
-        _hasError = true;
-        _errorText = '打开媒体失败：$e';
-        notifyListeners();
-        kLog('[播放器] open 失败：$e');
-      }));
-      final dl = DateTime.now().add(const Duration(seconds: 5));
-      while (!_initialized && DateTime.now().isBefore(dl)) {
-        await Future<void>.delayed(const Duration(milliseconds: 100));
-        if (_hasError) throw StateError(_errorText ?? 'mpv 打开失败');
-      }
-      if (_hasError) throw StateError(_errorText ?? 'mpv 打开失败');
-      if (!_initialized) throw StateError('mpv 5 秒未就绪');
     } else {
-      // 桌面：保持原逻辑 —— 等 open 完成
+      // On iOS and desktop the backend can initialize without an Android surface.
       await openFuture;
       final deadline = DateTime.now().add(
         Duration(seconds: Platform.isWindows ? 8 : 3),
@@ -756,7 +755,8 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
       controller: _vc,
       fit: fit,
       controls: NoVideoControls, // 我们有自己的手势层和控制条
-      resumeUponEnteringForegroundMode: Platform.isIOS,
+      // PlayerPage owns mobile lifecycle transitions and user pause intent.
+      pauseUponEnteringBackgroundMode: !(Platform.isAndroid || Platform.isIOS),
     );
   }
 
@@ -974,9 +974,13 @@ class FvpHandle extends ChangeNotifier implements VideoHandle {
 
   Future<void> _init() async {
     final uri = Uri.parse(_url);
+    // Opt out of video_player's second, independent lifecycle observer.
+    final options = Platform.isAndroid || Platform.isIOS
+        ? VideoPlayerOptions(allowBackgroundPlayback: true)
+        : null;
     _c = (Platform.isIOS || Platform.isWindows) && uri.scheme == 'file'
-        ? VideoPlayerController.file(File.fromUri(uri))
-        : VideoPlayerController.networkUrl(uri, httpHeaders: _headers);
+        ? VideoPlayerController.file(File.fromUri(uri), videoPlayerOptions: options)
+        : VideoPlayerController.networkUrl(uri, httpHeaders: _headers, videoPlayerOptions: options);
     _c.addListener(notifyListeners);
     await _c.initialize();
     if (_disposed) return;

@@ -5,6 +5,7 @@ library;
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:isolate';
 import 'dart:io' show File, HttpClient, Platform;
 import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
 import 'package:http/http.dart' as http;
@@ -634,13 +635,14 @@ class BangumiApi {
     void buildTargets() {
       targets.clear();
       skipped = 0;
+      final seen = <Uri>{};
       for (final b in _orderedBases) {
         final p = _pathFor(b, path);
         if (p == null) {
           skipped++;
           continue;
         }
-        targets.add((b, p));
+        if (seen.add(_u(b, p, q))) targets.add((b, p));
       }
     }
 
@@ -660,7 +662,6 @@ class BangumiApi {
 
     final effective = targets.length;
     var remaining = effective;
-    Object? lastError;
     int? lastStatus;
     final notFound = <int>[];
     final tooMany = <int>[];
@@ -670,44 +671,29 @@ class BangumiApi {
     final raceSw = Stopwatch()..start();
     final outcome = <String>[];
 
-    // 【v2.1.10 · 修「几个 api 不够稳定，有时不可达」】
-    //
-    // 实测（各 8 次请求同一个条目）：
-    //     bgm.kchan.top（自建反代）  8/8   中位  994ms
-    //     bgmapi.anibt.net          4/8   中位 11163ms
-    //     api.kazumi.fyi            0/8   中位  3943ms
-    //
-    // 也就是说**自建反代是最稳的，第三方反而一半不可达**。
-    // 旧逻辑「150ms 错峰同时发」会让不稳的第三方频繁抢先或拖满超时，
-    // 白白浪费一整轮。
-    //
-    // 现在改成「**自建反代优先独占**」：
-    //   · 第一个目标（自建反代，排在 _orderedBases 首位）单独先跑，
-    //     给它 2 秒独占窗口 —— 实测它 994ms 就回，2 秒足够；
-    //   · 2 秒内没回，才放其它镜像入场做兜底；
-    //   · 这样绝大多数请求只打一次网络，不浪费、不互相干扰。
-    final preferredHost = _orderedBases.isNotEmpty
-        ? Uri.tryParse(_orderedBases.first)?.host
-        : null;
-
+    // The three built-in mirrors share a host. Give just the first path a
+    // short head start for cacheable reads. A failure immediately releases the
+    // next path. Keep the original race for live scores and slow connections.
+    final preferredHost = Uri.tryParse(targets.first.$1)?.host;
+    final firstBase = targets.first.$1;
+    final warmCalendar = (path == '/calendar' || path == '/v0/calendar') &&
+        (_cache.containsKey('calendar:result') || _calendarStale != null);
+    final stagger = _isMobile && !isPost && q?['_kchan'] == null &&
+        (warmCalendar || _preferredBase == firstBase) &&
+        (_slowUntil[firstBase] ?? 0) < DateTime.now().millisecondsSinceEpoch;
+    final release = List.generate(effective, (_) => Completer<void>());
     for (var i = 0; i < targets.length; i++) {
       final (base, effPath) = targets[i];
       final host = Uri.tryParse(base)?.host;
       final isPreferred = host != null && host == preferredHost;
-      // 【v2.1.10 · 收紧竞速窗口，把延迟压进 2000ms】
-      //
-      // 旧值：非首选一律 `2000 + 150*i` ms 才发车。
-      // 实测后果：首选（自建反代）若碰上 Cloudflare 抖动，比如 1.2s 没回，
-      // 后面 4 个镜像全都还在睡——最坏要等到 2s 之后才开始试，
-      // 于是「总延迟必超 2 秒」，而且首选的慢会整轮放大。
-      //
-      // 新值：首选独占 800ms（实测它中位 672ms，800ms 足够让它赢），
-      // 之后每 120ms 放一个镜像出去。这样最快的那家能在 ~700ms 定胜负，
-      // 最慢也不会被强制排队到 2s。
-      final delayMs = isPreferred ? 0 : (800 + 120 * i);
+      final delayMs = !isPreferred ? 800 + 120 * i
+          : !stagger || i == 0 ? 0 : i == 1 ? 100 : 280;
       final tag = isPreferred ? '自建反代' : '镜像';
+      final index = i;
       Future<void>(() async {
-        if (delayMs > 0) await Future<void>.delayed(Duration(milliseconds: delayMs));
+        if (delayMs > 0) {
+          await release[index].future.timeout(Duration(milliseconds: delayMs), onTimeout: () {});
+        }
         final reqSw = Stopwatch()..start();
         if (completer.isCompleted) {
           remaining--;
@@ -732,9 +718,9 @@ class BangumiApi {
                   (hc) => hc.get(reqUri,
                       headers: {'User-Agent': userAgent, 'Accept': 'application/json'}),
                   _reqTimeout);
+          if (completer.isCompleted) return;
           if (res.statusCode == 200) {
             _noteLatency(base, reqSw.elapsedMilliseconds);
-            _preferredBase = base;
             _baseCooldown.remove(base);
             // 【v2.1.10】有镜像成功了 → 立刻解除全局冷却
             // （网络恢复/代理打开后不必等满 10 分钟）
@@ -772,7 +758,6 @@ class BangumiApi {
               kLog('[Bangumi] $path ← $tag(${Uri.parse(base).host}) '
                   '响应无法解析为 JSON（${res.bodyBytes.length} 字节），改用其它数据源');
               if (!lowPriority) _baseCooldown[base] = DateTime.now().millisecondsSinceEpoch;
-              lastError = FormatException('响应非 JSON');
               return;
             }
             // 【v2.1.10 · 修「首页空白」】镜像常把 404 塞在 HTTP 200 的
@@ -789,6 +774,7 @@ class BangumiApi {
               return;
             }
             if (!completer.isCompleted) {
+              _preferredBase = base;
               completer.complete(decoded);
             }
             return;
@@ -812,7 +798,6 @@ class BangumiApi {
             return;
           }
         } catch (e) {
-          lastError = e;
           final es = e.toString();
           outcome.add('$tag ${Uri.parse(base).host} 失败 '
               '${raceSw.elapsedMilliseconds}ms '
@@ -821,6 +806,9 @@ class BangumiApi {
           if (!lowPriority) _baseCooldown[base] = DateTime.now().millisecondsSinceEpoch;
         } finally {
           remaining--;
+          if (!completer.isCompleted && index + 1 < effective && !release[index + 1].isCompleted) {
+            release[index + 1].complete();
+          }
           if (remaining == 0 && !completer.isCompleted) {
             // 【v2.1.10 · 可观测性】把每个目标的最终归属打出来 —— 这是
             // 定位「详情页卡住却无日志」的关键（原来失败是静默的）。
@@ -893,11 +881,18 @@ class BangumiApi {
   // 详情页反复进出、放送表切 tab 都命中同一批请求；镜像慢的时候缓存
   // 直接决定「快不快」。只缓存元数据（几十 KB 级），进程内有效。
   static final _cache = <String, ({dynamic data, int at})>{};
-  /// 内存缓存 TTL。
-  ///
-  /// 10 分钟 → 30 秒：旧值会在详情页首帧闪一下（用户感知为「又变回旧数据」），
-  /// 详情页本来就有 exact 强刷兜底，缓存只用于「同一秒内重复点开」。
-  static const _cacheTtlMs = 30 * 1000; // 30 秒
+  // Scores, user data, comments and explicit refreshes keep their own paths.
+  static int _ttlMs(String key, {bool disk = false}) {
+    if (_isMobile) {
+      if (key == 'calendar:result') return _diskTtlMs;
+      if (key.startsWith('chars:') || key.startsWith('rel:') ||
+          key.startsWith('namecn:')) return 30 * 60 * 1000;
+      if (key.startsWith('eps:') || key.startsWith('subject:')) return 2 * 60 * 1000;
+      if (key.startsWith('trends:') || key.startsWith('search:') ||
+          key.startsWith('calsearch:')) return 5 * 60 * 1000;
+    }
+    return disk ? _diskTtlMs : 30000;
+  }
 
   // ---------- 磁盘缓存（v2.1.10） ----------
   //
@@ -926,7 +921,7 @@ class BangumiApi {
   //  - 有独立 TTL（[_diskTtlMs]），过期就不再用。
 
   static Map<String, dynamic>? _disk;
-  static bool _diskLoaded = false;
+  static Future<void>? _warmingDisk;
   static bool _diskDirty = false;
   static DateTime? _diskFlushAt;
   /// 磁盘缓存 TTL：24 小时 → 30 分钟。
@@ -945,7 +940,7 @@ class BangumiApi {
 
   /// 需要落盘缓存的 key 前缀（只放「首屏可见」的，控制文件体积）
   static bool _shouldPersist(String key) =>
-      key.startsWith('calendar:') ||
+      key == 'calendar:result' ||
       key.startsWith('calsearch:') ||
       key.startsWith('search:');
 
@@ -955,60 +950,40 @@ class BangumiApi {
   }
 
   static Future<void> _loadDisk() async {
-    if (_diskLoaded) return;
-    _diskLoaded = true;
+    _disk ??= {};
     try {
       final f = await _diskFile();
-      if (!await f.exists()) {
-        _disk = {};
-        return;
-      }
-      final raw = jsonDecode(await f.readAsString());
-      if (raw is! Map) {
-        _disk = {};
-        return;
-      }
-      // 旧格式（没有版本号 / 版本不对）→ 直接丢弃并删文件，
-      // 避免用上一版留下的旧评分渲染首帧。
-      final ver = (raw['_v'] as num?)?.toInt() ?? 0;
-      if (ver != _diskSchema) {
-        kLog('[Bangumi] 磁盘缓存版本 $ver ≠ $_diskSchema，已清理旧缓存');
-        _disk = {};
-        try {
-          await f.delete();
-        } catch (_) {}
-        return;
-      }
+      if (!await f.exists()) return;
+      final encoded = await f.readAsString();
+      final raw = _isMobile && encoded.length > 256 * 1024
+          ? await Isolate.run(() => jsonDecode(encoded))
+          : jsonDecode(encoded);
+      if (raw is! Map || raw['_v'] != _diskSchema) return;
       final now = DateTime.now().millisecondsSinceEpoch;
-      _disk = <String, dynamic>{};
       var kept = 0;
       raw.forEach((k, v) {
         if (v is! Map) return;
         final at = (v['at'] as num?)?.toInt() ?? 0;
-        if (now - at > _diskTtlMs) return; // 过期丢弃
-        _disk![k.toString()] = v;
+        if (k is! String || !_shouldPersist(k) || at > now ||
+            now - at > _ttlMs(k, disk: true)) {
+          return;
+        }
+        // A network response may have arrived while the file was being read.
+        if (_disk!.containsKey(k) || _disk!.length >= 64) return;
+        _disk![k] = v;
         kept++;
       });
       kLog('[Bangumi] 磁盘缓存载入 $kept 项（原始 ${raw.length} 项）');
     } catch (e) {
       // 损坏就整份重置，绝不让缓存影响功能
       kLog('[Bangumi] 磁盘缓存载入失败（忽略并重建）: $e');
-      _disk = {};
     }
   }
 
-  /// 启动时调用：把磁盘缓存预热进内存，使首帧就能命中。
-  ///
-  /// 【v2.1.10 · 修「预热了却立刻过期」】旧实现把内存时间戳设成 `now`，
-  /// 但 `_cacheGet` 用 [_cacheTtlMs]（10 分钟）判断新鲜度 —— 于是
-  /// 「上次进程留下的数据」刚预热进来就被判过期，等于没预热。
-  ///
-  /// 现在：**磁盘预热进来的数据不受内存 TTL 约束**（它已由 [_diskTtlMs]
-  /// 24 小时把关）。做法是把内存时间戳设为 `now`，同时给这些 key 打标记，
-  /// 让 [_cacheGet] 对它们放宽到磁盘 TTL。
   static final _fromDisk = <String>{};
+  static Future<void> warmDiskCache() => _warmingDisk ??= _restoreDisk();
 
-  static Future<void> warmDiskCache() async {
+  static Future<void> _restoreDisk() async {
     await _loadDisk();
     final d = _disk;
     if (d == null) return;
@@ -1018,13 +993,19 @@ class BangumiApi {
       final v = e.value;
       if (v is! Map) continue;
       final at = (v['at'] as num?)?.toInt() ?? 0;
-      if (now - at > _diskTtlMs) continue;
+      if (now - at > _ttlMs(e.key, disk: true) ||
+          (_cache[e.key]?.at ?? 0) >= at) {
+        continue;
+      }
       // 【v2.1.10】JSON 读回来的是 Map/List，必须还原成真正的对象，
       // 否则 `calendar()` 里 `fresh is List<CalendarDay>` 判不过 → 白预热。
       final restored = _restoreValue(e.key, v['data']);
       if (restored == null) continue;
-      _cache[e.key] = (data: restored, at: now);
-      _fromDisk.add(e.key); // 标记：放宽 TTL
+      _cache[e.key] = (data: restored, at: at);
+      _fromDisk.add(e.key);
+      if (e.key == 'calendar:result' && restored is List<CalendarDay>) {
+        _calendarStale ??= restored;
+      }
       n++;
     }
     kLog('[Bangumi] 磁盘缓存预热 $n 项进内存（首帧即可用）');
@@ -1103,7 +1084,15 @@ class BangumiApi {
   ///   · 失败**打日志**（不再静默吞掉）；
   ///   · 暴露成公开方法，供「日历拿到数据后立刻写」「退出前写」调用；
   ///   · 写完后校验文件真的存在，并在日志里报告大小。
-  static Future<void> flushDiskCache() async {
+  static Future<void> _diskWrites = Future.value();
+
+  static Future<void> flushDiskCache() {
+    if (!_diskDirty) return _diskWrites;
+    return _diskWrites = _diskWrites.then((_) => _writeDiskCache());
+  }
+
+  static Future<void> _writeDiskCache() async {
+    await _warmingDisk;
     if (!_diskDirty) return;
     _diskDirty = false;
     try {
@@ -1113,7 +1102,6 @@ class BangumiApi {
       final tmp = File('${f.path}.tmp');
       final text = jsonEncode({...d, '_v': _diskSchema});
       await tmp.writeAsString(text, flush: true);
-      if (await f.exists()) await f.delete();
       await tmp.rename(f.path);
       kLog('[Bangumi] 磁盘缓存已写入 ${d.length} 项 / '
           '${(text.length / 1024).toStringAsFixed(1)}KB -> ${f.path}');
@@ -1126,8 +1114,7 @@ class BangumiApi {
   static dynamic _cacheGet(String key) {
     final hit = _cache[key];
     if (hit == null) return null;
-    // 磁盘预热进来的数据放宽到磁盘 TTL（24h），不受内存 10 分钟限制
-    final ttl = _fromDisk.contains(key) ? _diskTtlMs : _cacheTtlMs;
+    final ttl = _ttlMs(key, disk: _fromDisk.contains(key));
     if (DateTime.now().millisecondsSinceEpoch - hit.at > ttl) {
       _cache.remove(key);
       _fromDisk.remove(key);
@@ -1145,11 +1132,23 @@ class BangumiApi {
 
   static void _cachePut(String key, dynamic data) {
     final at = DateTime.now().millisecondsSinceEpoch;
+    _cache.remove(key);
     _cache[key] = (data: data, at: at);
+    if (_cache.length > 320) {
+      final oldest = _cache.keys.firstWhere((k) => k != 'calendar:result');
+      _fromDisk.remove(oldest);
+      _cache.remove(oldest);
+    }
     _fromDisk.remove(key); // 新抓到的数据回到正常 TTL
     if (_shouldPersist(key)) {
       _disk ??= {};
+      _disk!.remove(key);
+      _disk!.removeWhere((k, entry) =>
+          at - (entry['at'] as num).toInt() > _ttlMs(k, disk: true));
       _disk![key] = {'at': at, 'data': data};
+      if (_disk!.length > 64) {
+        _disk!.remove(_disk!.keys.firstWhere((k) => k != 'calendar:result'));
+      }
       _diskScheduleFlush();
     }
   }
@@ -1178,74 +1177,34 @@ class BangumiApi {
     return jsonDecode(utf8.decode(res.bodyBytes));
   }
 
-  Future<dynamic> _getCached(String key, String path,
-      [Map<String, String>? q, bool lowPriority = false]) async {
+  /// Only identical, read-only requests share a future. Timeouts and failures
+  /// release the key, and a late response cannot overwrite a newer retry.
+  Future<dynamic> _cachedRead(String key, Future<dynamic> Function() fetch,
+      {int timeoutSeconds = 20}) async {
     final hit = _cacheGet(key);
-    if (hit != null) {
-      return hit;
-    }
+    if (hit != null) return hit;
     final running = _inFlight[key];
-    if (running != null) {
-      return running;
-    }
-    // 【v2.1.10 · 防「僵尸 Future」】给在途请求加硬超时。
-    //
-    // 为什么必须加：`_inFlight[key]` 只有在 Future **完成**时才被清掉
-    // （见 whenComplete）。若 `_race` 因缺陷永不完成，这个死 Future 会
-    // **永久占位** —— 此后同 key 的调用一律直接返回它，连请求都不发，
-    // 表现为「搜同一个词 / 打开同一个番永远转圈」。
-    //
-    // 加超时后：无论 `_race` 内部发生什么，这里最迟 20 秒一定以异常结束，
-    // 从而 `whenComplete` 得以执行、清掉占位 —— 下一次调用能重新发起。
-    final future = _race(path, false, null, q, lowPriority: lowPriority)
-        .timeout(const Duration(seconds: 20), onTimeout: () {
-      throw ApiException('数据源响应超时（$path）；已放弃等待，请重试');
+    if (running != null) return running;
+    final pending = fetch().timeout(Duration(seconds: timeoutSeconds), onTimeout: () {
+      throw ApiException('数据源响应超时，请重试');
     }).then((data) {
-      _cachePut(key, data);
+      if (data != null) _cachePut(key, data);
       return data;
     }).whenComplete(() {
       _inFlight.remove(key);
     });
-    _inFlight[key] = future;
-    return future;
+    _inFlight[key] = pending;
+    return pending;
   }
 
-  /// POST 搜索也走缓存：搜索页反复翻页/切排序/重复搜同一关键词时直接命中，
-  /// 不用再等慢镜像（搜索结果 10 分钟内几乎不变）。
-  /// POST 请求（目前只有 `/v0/search/subjects`）**不走 `_race` 竞速**。
-  ///
-  /// ## 为什么要这么改（实测依据）
-  ///
-  /// 搜索「很卡」的根因有两层，都修在这里：
-  ///
-  /// **① `_race` 会挂死**：它在请求明明成功时（日志有「成功 Nms」）
-  ///    返回的 Future 仍可能永不完成，调用方一直等到超时。
-  ///    而搜索本来就没什么可竞速的 —— `api.kazumi.fyi` 的
-  ///    `POST /v0/search/subjects` 实测返回 **401**，`_pathFor` 也会
-  ///    判它「不支持」直接跳过；目标只剩自建反代一家。
-  ///    所以改成**直连**（与 Kazumi 的搜索做法一致）。
-  ///
-  /// **② `_inFlight` 会存下「僵尸 Future」**（这条更隐蔽）：
-  ///    一旦某个 key 的 Future 永不完成（原因①），它就**永久占着**
-  ///    `_inFlight[key]`，此后所有同 key 调用都直接返回那个死 Future，
-  ///    **连一个请求都不发**。实测表现就是「搜同一个词永远转圈」。
-  ///
-  ///    修法：**不再用 `_inFlight` 合并 POST**。搜索请求本身就少，
-  ///    且有 [_cache] 挡住重复；用「永不清理的在途表」换那点去重收益
-  ///    不值得 —— 一个坏掉的 Future 就能让搜索彻底不可用。
-  ///    每次搜索都是一次全新的、带 10 秒超时的直连请求。
-  Future<dynamic> _postCached(String key, String path, Map<String, dynamic> body, [Map<String, String>? q]) async {
-    final hit = _cacheGet(key);
-    if (hit != null) {
-      kLog('[Bangumi] $path 命中搜索缓存');
-      return hit;
-    }
-    final data = await _postDirect(path, body, q);
-    _cachePut(key, data);
-    return data;
-  }
+  Future<dynamic> _getCached(String key, String path,
+      [Map<String, String>? q, bool lowPriority = false]) =>
+      _cachedRead(key, () => _race(path, false, null, q, lowPriority: lowPriority));
 
-  /// 直接 POST（不竞速）。逐个尝试 bases，第一个成功的就用。
+  Future<dynamic> _postCached(String key, String path, Map<String, dynamic> body,
+      [Map<String, String>? q]) =>
+      _cachedRead(key, () => _postDirect(path, body, q), timeoutSeconds: 32);
+
   Future<dynamic> _postDirect(String path, Map<String, dynamic> body, [Map<String, String>? q]) async {
     Object? lastError;
     for (final base in _orderedBases) {
@@ -1337,6 +1296,10 @@ class BangumiApi {
       }
     }
     try {
+      if (force) {
+        _cache.remove('calendar:main');
+        _cache.remove('calendar:v0');
+      }
       final r = await _calendarRefresh();
       calendarUpdatedAt = DateTime.now();
       return r;
@@ -1414,10 +1377,6 @@ class BangumiApi {
 
   /// 取某部番的更新时刻（没有就返回空串）
   static String airTimeOf(int subjectId) => airTimes[subjectId] ?? '';
-
-  static const _mirrorCooldownMs = 120 * 1000;
-
-
 
   Future<void> _calendarRefreshSafe() async {
     try {
@@ -1626,7 +1585,13 @@ class BangumiApi {
   /// 【v2.1.10】原来这里是「kazumi 镜像 + 通用镜像」两条路径对冲，
   /// 现已**移除 kazumi 路径**（理由见下方注释）—— 只剩通用镜像一条，
   /// 故不再需要对冲计数，逻辑简化为「成功即完成、失败即报错」。
-  Future<List<CalendarDay>> _calendarRefresh() async {
+  Future<List<CalendarDay>>? _refreshingCalendar;
+  Future<List<CalendarDay>> _calendarRefresh() =>
+      _refreshingCalendar ??= _fetchCalendar().whenComplete(() {
+        _refreshingCalendar = null;
+      });
+
+  Future<List<CalendarDay>> _fetchCalendar() async {
     final completer = Completer<List<CalendarDay>>();
 
     void fail() {
@@ -1655,6 +1620,7 @@ class BangumiApi {
       final before = days.fold<int>(0, (a, d) => a + d.items.length);
       _cachePut('calendar:result', filtered);
       _calendarStale = filtered;
+      calendarUpdatedAt = DateTime.now();
       kLog('[Bangumi] 放送表命中：$from（过滤前 $before 部 → 过滤后 $n 部）');
       // 【v2.1.10】立刻落盘，不等 4 秒防抖 —— 放送表是首屏最值钱的数据，
       // 万一用户很快就关掉应用，防抖没触发就等于白抓了。
@@ -1678,9 +1644,6 @@ class BangumiApi {
     //      等于首页慢一倍，得不偿失。
     //   4. 通用镜像（anibt + ECH 官方）已能**稳定**给出 102 部，
     //      少一条路径 = 少一次抢跑，逻辑也更简单。
-    //
-    // 保留 `_mirrorCalendarFailedAt` / `_mirrorCooldownMs` 字段
-    // （其它地方仍引用），但不再发起该请求。
     //
     // 只留通用镜像一条路径：它内部已是「官方 /calendar + v0 回退」
     // 且走完整镜像池竞速，拿到的就是最全的那份。
@@ -1771,28 +1734,7 @@ class BangumiApi {
         return;
       }
 
-      // 桌面：并发竞速（保持原有逻辑）
-      if (_isMobile) {
-        final searchPath = () async {
-          try {
-            settle(await searchBasedCalendar(), '搜索接口');
-          } catch (e) {
-            kLog('[Bangumi] 搜索式放送表失败：$e');
-          }
-        }();
-        final calendarCall = () async {
-          try {
-            await calendarPath();
-          } catch (e) {
-            kLog('[Bangumi] /calendar 失败：$e');
-          }
-        }();
-        await Future.wait([searchPath, calendarCall]);
-        if (!completer.isCompleted) fail();
-        return;
-      }
-
-      // 桌面：保持原有串行逻辑（先搜索，失败再回退 /calendar）
+      // 桌面端保留搜索优先的回退顺序。
       try {
         if (settle(await searchBasedCalendar(), '搜索接口')) return;
       } catch (e) {
@@ -2044,7 +1986,7 @@ class BangumiApi {
       'nsfw': false,
     };
     final j = await _postCached(
-        'search:$keyword:$sort:$offset:$limit:${tags.join(',')}:${airDateGte ?? ''}:${rankGt ?? ''}',
+        'search:${jsonEncode([keyword, sort, offset, limit, tags, airDateGte, rankGt])}',
         '/v0/search/subjects',
         {'keyword': keyword, 'sort': sort, 'filter': filter},
         {
@@ -2069,9 +2011,7 @@ class BangumiApi {
     //    免签名公开接口。这是首页「热门」最快的数据来源。
     try {
       final key = 'trends:kazumi:$limit:$offset';
-      final hit = _cacheGet(key);
-      final dynamic j = hit ??
-          await _requestWithDnsFallback(
+      final dynamic j = await _cachedRead(key, () => _requestWithDnsFallback(
               (client) => client.get(
                 Uri.parse('$kazumiMirror/kazumi/v1/popular/subjects?limit=$limit&offset=$offset'),
                 headers: {'User-Agent': userAgent, 'Accept': 'application/json'},
@@ -2088,8 +2028,7 @@ class BangumiApi {
                   '榜单镜像返回错误信封 code=${(body as Map)['code']}');
             }
             return body;
-          });
-      if (hit == null) _cachePut(key, j);
+          }));
       final data = j is List ? j : (j is Map && j['data'] is List ? j['data'] as List : const []);
       final out = data
           .whereType<Map<String, dynamic>>()
@@ -2343,23 +2282,30 @@ class BangumiApi {
   /// 中文分集标题**），失败再回退旧路径。
   Future<List<Episode>> episodes(int subjectId, {int type = 0}) async {
     final out = <Episode>[];
+    final pages = <String>{};
     var offset = 0;
     const limit = 100;
     while (true) {
       final j = await _episodesPage(subjectId, type, offset, limit);
       final data = asList(j);
-      out.addAll(data.whereType<Map<String, dynamic>>().map(Episode.fromJson));
+      // Some mirrors ignore offset or omit total. Never refetch the same page forever.
+      final page = data.whereType<Map<String, dynamic>>().map(Episode.fromJson).toList();
+      if (page.isEmpty || !pages.add(page.map((e) => '${e.id}/${e.sort}').join(','))) break;
+      out.addAll(page);
       final total = asTotal(j);
       offset += data.length;
-      if (data.isEmpty || (total > 0 && out.length >= total)) break;
+      if (total > 0 && out.length >= total) break;
     }
     return out;
   }
 
   Future<dynamic> _episodesPage(int subjectId, int type, int offset, int limit) async {
-    final key = 'eps:$subjectId:$type:$offset';
-    final hit = _cacheGet(key);
-    if (hit != null) return hit;
+    final key = 'eps:$subjectId:$type:$offset:$limit';
+    return _cachedRead(key, () => _fetchEpisodesPage(subjectId, type, offset, limit),
+        timeoutSeconds: 45);
+  }
+
+  Future<dynamic> _fetchEpisodesPage(int subjectId, int type, int offset, int limit) async {
     final params = {'limit': '$limit', 'offset': '$offset', 'type': '$type'};
     dynamic j;
     final q = {...params, 'subject_id': '$subjectId'};
@@ -2376,7 +2322,6 @@ class BangumiApi {
         if (n > 0) {
           kLog('[Bangumi] 分集页 offset=$offset ← kazumi 直连：$n 条 '
               '${sw.elapsedMilliseconds}ms');
-          _cachePut(key, j);
           return j;
         }
       } catch (e) {
@@ -2398,7 +2343,7 @@ class BangumiApi {
         // 旧回退 `/v0/subjects/{id}/episodes` 不在 Worker 白名单，
         // 固定 403，等于没有兜底。
         j = await _race('/v0/episodes', false, null,
-            {'subject_id': '$subjectId', 'ep_type': '$type'});
+            {'subject_id': '$subjectId', 'ep_type': '$type', 'offset': '$offset', 'limit': '$limit'});
         kLog('[Bangumi] 分集页 ep_type 重试：'
             '${asList(j).length} 条 ${sw2.elapsedMilliseconds}ms');
       } else {
@@ -2408,7 +2353,6 @@ class BangumiApi {
             '${asList(j).length} 条 ${sw2.elapsedMilliseconds}ms');
       }
     }
-    _cachePut(key, j);
     return j;
   }
 
@@ -2649,7 +2593,7 @@ class ImageProxy {
   ///
   /// 熔断器 [ImageProxy._proxyHostDead]：某个国外反代连续失败后，
   /// 在 [ImageProxy._deadTtl] 内不再列入候选，避免每张图都白等一次超时。
-  /// 【v2.1.19】封面失败的「主机熔断」：某主机连续失败后 10 分钟内不再尝试。
+  /// 【v2.1.19】手机封面请求超时后，同一主机在一分钟内排到候选末尾。
   ///
   /// 实测（本机网络屏蔽 api.bgm.tv / lain.bgm.tv 时）每张封面都会先撞一次直连
   /// 超时，首页十几张图 = 几十次 20s 超时，日志被刷满、带宽被吃掉，
@@ -2666,7 +2610,17 @@ class ImageProxy {
     final h = Uri.tryParse(url)?.host;
     if (h == null) return false;
     final at = _deadHosts[h];
-    return at != null && DateTime.now().difference(at).inMinutes < 10;
+    return at != null && DateTime.now().difference(at).inMinutes < 1;
+  }
+
+  static List<String> coverOrder(List<String> urls) {
+    if (urls.length < 2 || _deadHosts.isEmpty) return urls;
+    final ready = <String>[];
+    final slow = <String>[];
+    for (final url in urls) {
+      (_isDeadHost(url) ? slow : ready).add(url);
+    }
+    return [...ready, ...slow];
   }
 
   static List<String> candidates(String url, {int subjectId = 0}) =>
@@ -2824,6 +2778,7 @@ class ImageProxy {
 
   /// 由封面探测层在**成功**时调用（把熔断计数清零）
   static void reportProxyReachable(String candidateUrl) {
+    _deadHosts.remove(Uri.tryParse(candidateUrl)?.host);
     for (final prefix in [wsrvPrefix, weservPrefix, ...customImageBases]) {
       final host = _hostOf(prefix);
       if (host.isEmpty || !candidateUrl.contains(host)) continue;
