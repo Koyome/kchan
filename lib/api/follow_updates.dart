@@ -41,6 +41,7 @@ import 'dart:async';
 
 import '../models.dart';
 import 'diag_log.dart';
+import 'source_access.dart';
 import 'video_sources.dart';
 
 /// 读取某部番的快照（返回 null = 还没扫过）
@@ -350,6 +351,9 @@ class FollowUpdateService {
           kLog('[追番] 没有启用的线路，无法扫描');
           failed = pending.length;
         } else {
+          // Per-scan skip list for sources requiring manual verification/login
+          // so background scans do not hammer captcha gates across every anime.
+          final blockedSources = <String>{};
           // worker pool：一次最多 concurrency 部，避免打爆网络
           final cursor = <int>[0];
           Future<void> worker() async {
@@ -358,7 +362,7 @@ class FollowUpdateService {
               final i = cursor[0]++;
               if (i >= pending.length) return;
               final s = pending[i];
-              final res = await _scanOne(s, sources);
+              final res = await _scanOne(s, sources, blockedSources);
               scanned++;
               if (res.hasNewEpisode) {
                 updated++;
@@ -396,12 +400,16 @@ class FollowUpdateService {
   }
 
   /// 扫一部番：各源竞速，取第一个非空结果的最新集数
-  Future<FollowUpdateResult> _scanOne(Subject s, List<VideoSource> sources) async {
+  Future<FollowUpdateResult> _scanOne(
+    Subject s,
+    List<VideoSource> sources,
+    Set<String> blockedSources,
+  ) async {
     final baseline = _read(s.id);
     final keywords = _keywordCandidates(s);
 
     try {
-      final found = await _probeAllSources(sources, keywords);
+      final found = await _probeAllSources(sources, keywords, blockedSources);
       final now = DateTime.now().millisecondsSinceEpoch;
 
       if (found == null) {
@@ -478,17 +486,19 @@ class FollowUpdateService {
   Future<({double sort, String source})?> _probeAllSources(
     List<VideoSource> sources,
     List<String> keywords,
+    Set<String> blockedSources,
   ) async {
     if (sources.isEmpty) return null;
     final results = <({double sort, String source})>[];
 
     final pending = <Future<void>>[
       for (final src in sources)
-        _probeOne(src, keywords).then((sort) {
-          if (sort != null && sort > 0) {
-            results.add((sort: sort, source: src.name));
-          }
-        }, onError: (_) {/* 单源失败只跳过，不拖垮整轮 */}),
+        if (!blockedSources.contains(src.id))
+          _probeOne(src, keywords, blockedSources).then((sort) {
+            if (sort != null && sort > 0) {
+              results.add((sort: sort, source: src.name));
+            }
+          }, onError: (_) {/* 单源失败只跳过，不拖垮整轮 */}),
     ];
 
     await Future.wait(pending).timeout(
@@ -506,10 +516,15 @@ class FollowUpdateService {
   }
 
   /// 单个源：按关键词顺序试，取到非空剧集列表就返回最大集数
-  Future<double?> _probeOne(VideoSource src, List<String> keywords) async {
+  Future<double?> _probeOne(
+    VideoSource src,
+    List<String> keywords,
+    Set<String> blockedSources,
+  ) async {
     // 关键词收敛到前 3 个（主名 + 另一语言名 + 去括号版）：
     // 检测只需集数，主名基本都命中；全试一遍会白白拖慢整源。
     for (final kw in keywords.take(3)) {
+      if (blockedSources.contains(src.id)) return null;
       try {
         final hits = await src.search(kw).timeout(probeTimeout);
         if (hits.isEmpty) continue;
@@ -527,6 +542,9 @@ class FollowUpdateService {
             .timeout(probeTimeout);
         final maxSort = _maxSortOf(detail);
         if (maxSort != null && maxSort > 0) return maxSort;
+      } on SourceAccessRequired {
+        blockedSources.add(src.id);
+        return null;
       } catch (_) {
         continue; // 换下一个关键词
       }

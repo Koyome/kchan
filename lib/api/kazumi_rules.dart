@@ -1384,6 +1384,7 @@ class RuleRegistry {
     //     需要时在「设置 → 线路」里手动打开。
     'xfdmnext',
     '7sefun',
+    'mutefun',
   ];
 
   /// 首屏「优先聚合」的源数量上限。

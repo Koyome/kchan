@@ -124,8 +124,8 @@ class AndroidGateWebView extends JsGateFetcher {
       _onPageFinished?.call(() {
         if (!finished.isCompleted) finished.complete();
       });
-      await _loadUrl!(url);
-      await finished.future.timeout(const Duration(seconds: 12),
+      await _loadUrl!(url).timeout(const Duration(seconds: 10));
+      await finished.future.timeout(const Duration(seconds: 10),
           onTimeout: () {});
       // CycAni is a normal SPA. Read its visible catalog as soon as links
       // arrive, without blocking every request on the generic six-second wait.
@@ -135,7 +135,8 @@ class AndroidGateWebView extends JsGateFetcher {
         for (var i = 0; i < 20; i++) {
           final ready = await _evalJs!(query
               ? r'''!!document.querySelector('a[href^="/anime/"],input[name="verify"]') || /没有找到|暂无相关|共\s*0\s*部/.test(document.body.innerText)'''
-              : '''!!document.querySelector('a[title][href*="/play/"],input[name="verify"]')''');
+              : '''!!document.querySelector('a[title][href*="/play/"],input[name="verify"]')''')
+              .timeout(const Duration(seconds: 4));
           if (ready == 'true' || ready == '1') break;
           if (i == 19) return null;
           await Future<void>.delayed(const Duration(milliseconds: 150));
@@ -145,7 +146,8 @@ class AndroidGateWebView extends JsGateFetcher {
         await Future<void>.delayed(wait);
       }
       final html = await _evalJs!(
-          'document.documentElement ? document.documentElement.outerHTML : ""');
+          'document.documentElement ? document.documentElement.outerHTML : ""')
+          .timeout(const Duration(seconds: 4));
       return _unquote(html);
     } catch (e) {
       kLog('[JsGate] Android 渲染失败: $e');
@@ -160,7 +162,8 @@ class AndroidGateWebView extends JsGateFetcher {
       final expected = Uri.parse(url);
       if (expected.scheme != 'https') return '';
       final origin = jsonEncode(expected.origin);
-      final c = await _evalJs!('location.origin === $origin ? document.cookie : ""');
+      final c = await _evalJs!('location.origin === $origin ? document.cookie : ""')
+          .timeout(const Duration(seconds: 3));
       return _unquote(c) ?? '';
     } catch (_) {
       return '';
@@ -240,7 +243,9 @@ Future<String?> bypassJsGate(
   }
   final String? html;
   try {
-    html = await fetcher.fetchRendered(url);
+    html = await fetcher
+        .fetchRendered(url)
+        .timeout(const Duration(seconds: 18), onTimeout: () => null);
   } finally {
     ResolveGate.instance.release();
   }

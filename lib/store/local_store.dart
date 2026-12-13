@@ -527,6 +527,18 @@ class SettingsStore extends ChangeNotifier {
       unawaited(_w(() => _sp.setString(
           _kSourceOverrides, jsonEncode(overrides))));
     }
+    // 【v2.3.5】mutefun 默认启用（支持应用内验证码）：对老用户只补开一次，
+    // 之后用户手动关闭不会被再次覆盖。
+    if (_sp.getBool('sources_v235_mutefun_seeded') != true) {
+      if (overrides['mutefun'] != true) {
+        overrides = {...overrides, 'mutefun': true};
+        sourceOverrides = overrides;
+        unawaited(_w(() => _sp.setString(
+            _kSourceOverrides, jsonEncode(overrides))));
+      }
+      unawaited(_w(() => _sp.setBool('sources_v235_mutefun_seeded', true)));
+      debugPrint('[设置] 已默认启用线路 mutefun');
+    }
     for (final e in overrides.entries) {
       SourceRegistry.setEnabled(e.key, e.value);
     }

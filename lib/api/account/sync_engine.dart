@@ -180,25 +180,31 @@ class SyncEngine extends ChangeNotifier {
   }
 
   Future<void> _syncOnce() async {
-    await _pullAll();
+    final uid = _uid;
+    if (!_attached || uid == null) return;
+    await _pullAll(uid);
+    if (!_attached || _uid != uid) return;
     await _applyTombstonesToLocal();
+    if (!_attached || _uid != uid) return;
     await _flushPush();
   }
 
   /* ───────── 拉 ───────── */
 
-  Future<void> _pullAll() async {
+  Future<void> _pullAll(String uid) async {
     final a = Account.instance;
-    if (!a.loggedIn) return;
+    if (!a.loggedIn || !_attached || _uid != uid) return;
     final token = a.token!;
     var since = _hasPulled ? _cursor : 0;
     final got = <SyncRecord>[];
     for (var page = 0; page < _maxPages; page++) {
       final r = await AccountApi.instance.pull(token, since: since);
+      if (!_attached || _uid != uid) return;
       got.addAll(r.records);
       since = r.cursor;
       if (!r.hasMore || r.records.isEmpty) break;
     }
+    if (!_attached || _uid != uid) return;
     _cursor = since;
     _hasPulled = true;
     lastPulled = got.length;

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:convert';
 
@@ -8,8 +9,11 @@ import 'package:http/testing.dart';
 import 'package:kchan/api/js_gate.dart';
 import 'package:kchan/api/kazumi_rules.dart';
 import 'package:kchan/api/play_resolver.dart';
+import 'package:kchan/api/playback_source_order.dart';
+import 'package:kchan/api/resolve_gate.dart';
 import 'package:kchan/api/source_access.dart';
 import 'package:kchan/api/video_sources.dart';
+import 'package:kchan/pages/source_access_page.dart';
 import 'package:kchan/store/local_store.dart';
 import 'package:kchan/widgets/playback_levels.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -177,24 +181,112 @@ void main() {
       );
     },
   );
-  test('CycAni uses the rendered search and filters exact episode paths', () async {
+  test('CycAni uses direct JSON search and sections API without opening the website', () async {
+    final r = rule('ciyuancheng');
+    final seen = <String>[];
+    final source = RuleVideoSource(
+      r,
+      client: MockClient((req) async {
+        seen.add('${req.url.path}?${req.url.query}');
+        expect(req.headers['x-app-name'], 'cyc_web');
+        expect(req.headers['x-app-version'], 'cycweb');
+        if (req.url.path == '/api/videos/search') {
+          expect(req.url.queryParameters['q'], '葬送的芙莉莲');
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode({
+                'code': 0,
+                'msg': '',
+                'data': {
+                  'list': [
+                    {'video_id': 2964, 'title': '葬送的芙莉莲'},
+                  ],
+                },
+              }),
+            ),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
+        if (req.url.path == '/api/videos/2964') {
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode({
+                'code': 0,
+                'msg': '',
+                'data': {
+                  'id': 2964,
+                  'title': '葬送的芙莉莲',
+                  'play_from': [
+                    {'code': 'cychub', 'title': 'CYC_Main', 'count': 2},
+                  ],
+                },
+              }),
+            ),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
+        if (req.url.path == '/api/videos/2964/sections') {
+          expect(req.url.queryParameters['player_code'], 'cychub');
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode({
+                'code': 0,
+                'msg': '',
+                'data': {
+                  'list': [
+                    {'id': 40100, 'title': '第01集'},
+                    {'id': 40101, 'title': '第02集'},
+                  ],
+                  'pager': {'page': 1, 'page_size': 100, 'total': 2},
+                },
+              }),
+            ),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
+        throw StateError('Unexpected CycAni URL: ${req.url}');
+      }),
+    );
+    final hits = await source.search('葬送的芙莉莲');
+    expect(hits.single.title, '葬送的芙莉莲');
+    expect(hits.single.url, 'https://www.cycani.org/anime/2964');
+    final detail = await source.bangumiDetail(
+      fallbackTitle: hits.single.title,
+      seeds: hits,
+    );
+    expect(detail.roads.single.name, 'CYC_Main');
+    expect(detail.episodes.map((e) => e.pageUrl).toList(), [
+      'https://www.cycani.org/anime/2964/play/1?from=cychub',
+      'https://www.cycani.org/anime/2964/play/2?from=cychub',
+    ]);
+    expect(
+      loginSiteForEpisode(detail.episodes.first.pageUrl),
+      'ciyuancheng',
+    );
+    expect(seen.length, 3);
+  });
+
+  test('CycAni falls back to rendered search and filters exact episode paths', () async {
     final r = rule('ciyuancheng');
     expect(r.buildSearchUrl('A'), 'https://www.cycani.org/category?q=A');
     final original = jsGateHook;
     addTearDown(() => jsGateHook = original);
     jsGateHook = (String url, {String referer = ''}) async {
       final body = url.contains('/category')
-          ? '<a href="/anime/2964"><span>8.5</span><div class="line-clamp-2">葬送的芙莉莲</div></a>'
+          ? '<a href="/anime/2964"><span>8.5</span><div class="line-clamp-2">间谍过家家</div></a>'
           : '<a href="/anime/2964/play/1">开始观看</a><a href="/anime/2964/play/1" title="第01集">1</a>'
                 '<a href="/anime/9999/play/2" title="第02集">2</a>';
       return '$body<!--${'x' * 512}-->';
     };
     final source = RuleVideoSource(
       r,
-      client: MockClient((_) async => throw StateError('No shell GET needed')),
+      client: MockClient((_) async => throw StateError('API unavailable')),
     );
-    final hits = await source.search('葬送的芙莉莲');
-    expect(hits.single.title, '葬送的芙莉莲');
+    final hits = await source.search('间谍过家家');
+    expect(hits.single.title, '间谍过家家');
     final detail = await source.bangumiDetail(
       fallbackTitle: hits.single.title,
       seeds: hits,
@@ -203,6 +295,221 @@ void main() {
       detail.episodes.single.pageUrl,
       'https://www.cycani.org/anime/2964/play/1',
     );
+  });
+
+  test('parseSetCookies preserves multi-cookie headers containing Expires commas', () {
+    const raw =
+        'cmspro_captcha_browser=abc123; expires=Tue, 12 Jan 2027 08:39:48 GMT; Max-Age=2592000; path=/; secure; httponly; samesite=lax,'
+        'XSRF-TOKEN=tok456%3D; expires=Sun, 13 Dec 2026 10:39:48 GMT; Max-Age=7200; path=/; secure; samesite=lax,'
+        'cms-session=sess789%3D; expires=Sun, 13 Dec 2026 10:39:48 GMT; Max-Age=7200; path=/; secure; httponly; samesite=lax';
+    final parsed = parseSetCookies(raw);
+    expect(parsed, {
+      'cmspro_captcha_browser': 'abc123',
+      'XSRF-TOKEN': 'tok456%3D',
+      'cms-session': 'sess789%3D',
+    });
+  });
+
+  test('MuteFun inline captcha verifies inside Kchan and auto-retries HTTP search with cookies', () async {
+    // 1x1 transparent PNG
+    const tinyPngB64 =
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const gateHtml = '''<!DOCTYPE html><html><head>
+      <title>安全验证 - MuteFun动漫</title>
+      <meta name="csrf-token" content="csrf-token-1">
+    </head><body>
+      <form method="post" action="https://www.mutedm.com/captcha/verify" data-captcha-gate-form>
+        <input type="hidden" name="_token" value="csrf-token-1">
+        <input type="hidden" name="scene" value="search">
+        <input type="hidden" name="id" value="cid-1">
+        <img src="data:image/png;base64,$tinyPngB64" width="190" height="66">
+        <input id="gate-answer" name="answer" maxlength="5">
+      </form>
+    </body></html>''';
+    const setCookieHeader =
+        'cmspro_captcha_browser=b1; expires=Tue, 12 Jan 2027 08:39:48 GMT; path=/; httponly,'
+        'cms-session=s1; expires=Sun, 13 Dec 2026 10:39:48 GMT; path=/; httponly';
+
+    final originalCookieFn = gateCookieFor;
+    gateCookieFor = GateCookies.forUrl;
+    addTearDown(() {
+      gateCookieFor = originalCookieFn;
+      GateCookies.clear('https://www.mutedm.com/');
+    });
+
+    var verified = false;
+    final mockClient = MockClient((req) async {
+      if (req.url.path == '/search') {
+        if (verified && (req.headers['cookie'] ?? '').contains('cms-session=s2')) {
+          return http.Response.bytes(
+            utf8.encode(
+              '<a href="/video/3130"><span class="video-card-title">胆大党</span></a><!--${'x' * 512}-->',
+            ),
+            200,
+            headers: {'content-type': 'text/html; charset=utf-8'},
+          );
+        }
+        return http.Response.bytes(
+          utf8.encode(gateHtml),
+          403,
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'set-cookie': setCookieHeader,
+          },
+        );
+      }
+      if (req.url.path == '/captcha/verify') {
+        expect(req.headers['x-csrf-token'], 'csrf-token-1');
+        expect(req.headers['cookie'], contains('cmspro_captcha_browser=b1'));
+        final payload = jsonDecode(req.body) as Map<String, dynamic>;
+        if (payload['answer'] == '00000') {
+          return http.Response.bytes(
+            utf8.encode(jsonEncode({'message': '验证码错误，请重新输入。'})),
+            422,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        expect(payload, {'scene': 'search', 'id': 'cid-2', 'answer': '54321'});
+        verified = true;
+        return http.Response.bytes(
+          utf8.encode(jsonEncode({'passed': true})),
+          200,
+          headers: {
+            'content-type': 'application/json',
+            'set-cookie': 'cms-session=s2; expires=Sun, 13 Dec 2026 10:59:48 GMT; path=/; httponly',
+          },
+        );
+      }
+      if (req.url.path == '/captcha/challenge') {
+        return http.Response.bytes(
+          utf8.encode(
+            jsonEncode({
+              'passed': false,
+              'scene': 'search',
+              'id': 'cid-2',
+              'image': 'data:image/png;base64,$tinyPngB64',
+            }),
+          ),
+          200,
+          headers: {'content-type': 'application/json'},
+        );
+      }
+      throw StateError('Unexpected MuteFun URL: ${req.url}');
+    });
+
+    final source = RuleVideoSource(rule('mutefun'), client: mockClient);
+    late InlineCaptchaChallenge inline;
+    try {
+      await source.search('胆大党');
+      fail('Expected inline captcha challenge');
+    } on SourceAccessRequired catch (access) {
+      expect(access.action, SiteAction.image);
+      expect(access.inlineCaptcha, isNotNull);
+      inline = access.inlineCaptcha!;
+      expect(inline.keyword, '胆大党');
+      expect(inline.challengeId, 'cid-1');
+      expect(inline.csrfToken, 'csrf-token-1');
+      expect(inline.cookies['cmspro_captcha_browser'], 'b1');
+      expect(inline.cookies['cms-session'], 's1');
+    }
+
+    final session = InlineCaptchaSession(inline, client: mockClient);
+    final wrong = await session.submit('00000');
+    expect(wrong.ok, isFalse);
+    expect(wrong.message, contains('验证码错误'));
+    expect(wrong.refreshed, isTrue);
+    expect(session.challengeId, 'cid-2');
+
+    final right = await session.submit('54321');
+    expect(right.ok, isTrue);
+    expect(GateCookies.forUrl('https://www.mutedm.com/search?q=test'), contains('cms-session=s2'));
+
+    final hits = await source.search('胆大党');
+    expect(hits.single.title, '胆大党');
+    expect(hits.single.url, 'https://www.mutedm.com/video/3130');
+  });
+
+  testWidgets('InlineCaptchaDialog displays in-app captcha and submits without opening WebView', (tester) async {
+    const tinyPngB64 =
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    final challenge = InlineCaptchaChallenge(
+      source: 'mutefun',
+      entry: Uri.parse('https://www.mutedm.com/search?q=%E8%91%AC%E9%80%81%E7%9A%84%E8%8A%99%E8%8E%89%E8%8E%B2'),
+      verifyUri: Uri.parse('https://www.mutedm.com/captcha/verify'),
+      refreshUri: Uri.parse('https://www.mutedm.com/captcha/challenge?scene=search'),
+      csrfToken: 'tok-ui',
+      scene: 'search',
+      challengeId: 'ui-cid-1',
+      imageBytes: decodeDataUriImage('data:image/png;base64,$tinyPngB64')!,
+      cookies: const {'cms-session': 'ui-s1'},
+      keyword: '葬送的芙莉莲',
+    );
+    addTearDown(() => GateCookies.clear('https://www.mutedm.com/'));
+    final client = MockClient((req) async {
+      if (req.url.path == '/captcha/verify') {
+        final body = jsonDecode(req.body) as Map<String, dynamic>;
+        if (body['answer'] != '98765') {
+          return http.Response.bytes(
+            utf8.encode(jsonEncode({'message': '验证码不正确'})),
+            422,
+          );
+        }
+        return http.Response.bytes(utf8.encode(jsonEncode({'passed': true})), 200);
+      }
+      return http.Response.bytes(
+        utf8.encode(jsonEncode({
+          'passed': false,
+          'id': 'ui-cid-2',
+          'image': 'data:image/png;base64,$tinyPngB64',
+        })),
+        200,
+      );
+    });
+
+    bool? result;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: TextButton(
+              onPressed: () async {
+                result = await openSourceAccess(
+                  context,
+                  'mutefun',
+                  challenge.entry.toString(),
+                  challenge: SourceAccessRequired(
+                    'mutefun',
+                    challenge.entry,
+                    SiteAction.image,
+                    inlineCaptcha: challenge,
+                    keyword: challenge.keyword,
+                  ),
+                  captchaClient: client,
+                );
+              },
+              child: const Text('open'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('mutefun · 安全验证'), findsOneWidget);
+    expect(find.textContaining('葬送的芙莉莲'), findsOneWidget);
+    expect(find.text('换一张'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField), '11111');
+    await tester.tap(find.text('验证并继续'));
+    await tester.pumpAndSettle();
+    expect(find.text('验证码不正确'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField), '98765');
+    await tester.tap(find.text('验证并继续'));
+    await tester.pumpAndSettle();
+    expect(result, isTrue);
+    expect(find.text('mutefun · 安全验证'), findsNothing);
   });
 
   test('verified session is attached only to same HTTPS origin', () async {
@@ -300,4 +607,120 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  test(
+    'mutefun is enabled by default while ciyuancheng stays opt-in and migrates once',
+    () async {
+      expect(RuleRegistry.defaultEnabledNames.contains('mutefun'), isTrue);
+      expect(RuleRegistry.defaultEnabledNames.contains('ciyuancheng'), isFalse);
+
+      SharedPreferences.setMockInitialValues({});
+      final store = SettingsStore();
+      await store.init();
+      expect(store.sourceOverrides['mutefun'], isTrue);
+
+      await store.setSourceOverrides({...store.sourceOverrides, 'mutefun': false});
+      final reloaded = SettingsStore();
+      await reloaded.init();
+      expect(reloaded.sourceOverrides['mutefun'], isFalse);
+    },
+  );
+
+  test(
+    'MuteFun HTTP 200 with zero hits does not invoke browser jsGate fallback',
+    () async {
+      final prevHook = jsGateHook;
+      var browserCalls = 0;
+      jsGateHook = (url, {String referer = ''}) async {
+        browserCalls++;
+        return null;
+      };
+      addTearDown(() => jsGateHook = prevHook);
+
+      final emptyPage =
+          '<html><head><title>搜索结果 - MuteFun</title></head><body>'
+          '<div class="module-items">没有找到相关影片</div>'
+          '<!-- ${'padding ' * 80} --></body></html>';
+      final source = RuleVideoSource(
+        rule('mutefun'),
+        client: MockClient((req) async {
+          return http.Response(
+            emptyPage,
+            200,
+            headers: {'content-type': 'text/html; charset=utf-8'},
+          );
+        }),
+      );
+
+      final hits = await source.search('不存在的冷门番剧标题xyz');
+      expect(hits, isEmpty);
+      expect(browserCalls, 0);
+    },
+  );
+
+  test('ResolveGate timeout does not leak active slot', () async {
+    final gate = ResolveGate.instance;
+    gate.resetForTest();
+    addTearDown(gate.resetForTest);
+
+    final g1 = gate.acquire(foreground: true);
+    expect(g1, isNotNull);
+    await g1;
+    expect(gate.busy, isTrue);
+
+    await expectLater(
+      gate.acquire(foreground: true, wait: const Duration(milliseconds: 25)),
+      throwsA(isA<TimeoutException>()),
+    );
+
+    gate.release();
+    expect(gate.busy, isFalse);
+
+    final bg = gate.acquire(foreground: false);
+    expect(bg, isNotNull);
+    await bg;
+    gate.release();
+    expect(gate.busy, isFalse);
+  });
+
+  testWidgets(
+    'PlaybackLevels clamps zero brightness without slider assertion',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      await Store.settings.init();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 320,
+              child: PlaybackLevels(
+                currentBrightness: 0,
+                onBrightness: (_) {},
+                onVolume: (_) {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(tester.widget<Slider>(find.byType(Slider).first).value, 1.0);
+    },
+  );
+
+  test('orderPlaybackSources ranks ready before needsAccess before failed', () {
+    final items = [
+      (name: 'failedSrc', ready: false, access: false, eps: 0),
+      (name: 'mutefun', ready: false, access: true, eps: 0),
+      (name: 'moonci', ready: true, access: false, eps: 12),
+    ];
+    final ordered = orderPlaybackSources(
+      items,
+      (x) => x.name,
+      ready: (x) => x.ready,
+      needsAccess: (x) => x.access,
+      episodeCount: (x) => x.eps,
+    );
+    expect(ordered.map((x) => x.name).toList(), ['moonci', 'mutefun', 'failedSrc']);
+  });
 }

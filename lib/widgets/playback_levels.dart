@@ -27,7 +27,7 @@ class _PlaybackLevelsState extends State<PlaybackLevels> {
   @override
   void initState() {
     super.initState();
-    _system = widget.currentBrightness ?? _system;
+    _system = (widget.currentBrightness ?? _system).clamp(1.0, 100.0);
     _sample();
   }
 
@@ -58,7 +58,9 @@ class _PlaybackLevelsState extends State<PlaybackLevels> {
         : _volume == null
         ? null
         : _volume! * 100;
-    final value = level ?? (light ? _system : 100.0);
+    final raw = level ?? (light ? _system : 100.0);
+    final minVal = light ? 1.0 : 0.0;
+    final value = raw.clamp(minVal, 100.0).toDouble();
     final title = light ? '播放亮度' : '播放音量';
     final colors = Theme.of(context).colorScheme;
     return Column(

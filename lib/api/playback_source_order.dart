@@ -35,6 +35,7 @@ List<T> orderPlaybackSources<T>(
   Iterable<T> sources,
   String Function(T) name, {
   bool Function(T)? ready,
+  bool Function(T)? needsAccess,
   int Function(T)? episodeCount,
   bool Function(T)? mp4,
 }) {
@@ -44,7 +45,9 @@ List<T> orderPlaybackSources<T>(
           (
             source: source,
             name: name(source),
-            status: (ready?.call(source) ?? true) ? 0 : 1,
+            status: (ready?.call(source) ?? true)
+                ? 0
+                : ((needsAccess?.call(source) ?? false) ? 1 : 2),
             episodes: episodeCount?.call(source) ?? 0,
             rank: _menuRank(
               name(source),

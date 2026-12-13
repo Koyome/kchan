@@ -1446,8 +1446,8 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
   ///   ③ 播放线路条数多的优先（可切换的余量）；
   ///   ④ 健康分/延迟（SourceHealth），最后按名字稳定排序。
   int _sourceCompare(AggregatedSource a, AggregatedSource b) {
-    final oa = _usable(a) ? 0 : 1;
-    final ob = _usable(b) ? 0 : 1;
+    final oa = _usable(a) ? 0 : (a.access != null ? 1 : 2);
+    final ob = _usable(b) ? 0 : (b.access != null ? 1 : 2);
     if (oa != ob) return oa - ob;
     final ea = a.bangumi.episodes.length;
     final eb = b.bangumi.episodes.length;
@@ -1474,6 +1474,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
           _sources.values,
           (group) => group.source.name,
           ready: _usable,
+          needsAccess: (group) => group.access != null,
           episodeCount: (group) => group.bangumi.playableEpisodeCount,
           mp4: (group) => isMp4PlaybackSource(group.source.name, [
             for (final episode in group.bangumi.episodes) episode.pageUrl,
@@ -1554,11 +1555,14 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
       final s = _detail ?? widget.initial;
       if (s != null) unawaited(_loadSources(s));
     }
-    // 默认展开面板里排序第一的可播源。
+    // 默认展开面板里排序第一的可播源；无可用源时优先展开需验证的源。
     final groups = _sourceMenuGroups;
     final firstOk =
         groups.where((g) => g.error == null && g.bangumi.hasPlayableLine).toList();
-    final autoExpand = firstOk.isNotEmpty ? firstOk.first.source.id : null;
+    final firstAccess = groups.where((g) => g.access != null).toList();
+    final autoExpand = firstOk.isNotEmpty
+        ? firstOk.first.source.id
+        : (firstAccess.isNotEmpty ? firstAccess.first.source.id : null);
 
     if (!mounted) return;
     await showModalBottomSheet(
@@ -1657,6 +1661,44 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
                           ),
                           child: const Text('当前线路',
                               style: TextStyle(fontSize: 9, color: Colors.white, height: 1.3)),
+                        ),
+                      ] else if (agg.access != null) ...[
+                        const SizedBox(width: 6),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFF5A623).withValues(alpha: .16),
+                            borderRadius: BorderRadius.circular(4),
+                            border: Border.all(
+                              color: const Color(0xFFF5A623).withValues(alpha: .55),
+                              width: .8,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Container(
+                                width: 5,
+                                height: 5,
+                                decoration: const BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: Color(0xFFF5A623),
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                agg.access!.action == SiteAction.signIn ? '需登录' : '需验证',
+                                style: TextStyle(
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: Theme.of(context).brightness == Brightness.dark
+                                      ? const Color(0xFFFFCA58)
+                                      : const Color(0xFFAD6200),
+                                  height: 1.3,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ],
                     ],
@@ -2537,6 +2579,9 @@ class _PlaySourcesSheetState extends State<_PlaySourcesSheet> {
     for (final g in groups) {
       if (_ok(g)) return g;
     }
+    for (final g in groups) {
+      if (g.access != null) return g;
+    }
     return groups.first;
   }
 
@@ -2568,6 +2613,7 @@ class _PlaySourcesSheetState extends State<_PlaySourcesSheet> {
         final prog = widget.progressOf();
         final playable =
             groups.where((g) => g.error == null && g.bangumi.hasPlayableLine).length;
+        final accessCount = groups.where((g) => g.access != null).length;
         final totalLines = groups
             .where((g) => g.error == null)
             .fold<int>(0, (a, g) => a + widget.lineCountOf(g));
@@ -2595,10 +2641,14 @@ class _PlaySourcesSheetState extends State<_PlaySourcesSheet> {
                         Text(
                           playable > 0
                               ? '$playable 个可用来源 · $totalLines 条播放线路'
+                                  '${accessCount > 0 ? " · $accessCount 个需验证" : ""}'
                                   '${loading ? " · 仍在探测 ${prog.done}/${prog.planned}" : ""}'
-                              : (loading
-                                  ? '正在探测线路 ${prog.done}/${prog.planned}…'
-                                  : '暂无可播放线路'),
+                              : (accessCount > 0
+                                  ? '$accessCount 个来源需验证后可用'
+                                      '${loading ? " · 仍在探测 ${prog.done}/${prog.planned}" : ""}'
+                                  : (loading
+                                      ? '正在探测线路 ${prog.done}/${prog.planned}…'
+                                      : '暂无可播放线路')),
                           style: theme.textTheme.bodySmall
                               ?.copyWith(color: cs.onSurfaceVariant),
                         ),
@@ -2713,17 +2763,25 @@ class _PlaySourcesSheetState extends State<_PlaySourcesSheet> {
     );
   }
 
-  /// 单个线路 tab（带状态点：绿=可用，灰=失败）
+  /// 单个线路 tab（带状态点：绿=可用，黄=需验证/登录，灰=失败）
   Widget _tab(AggregatedSource agg) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
+    final dark = theme.brightness == Brightness.dark;
     final selected = _active?.source.id == agg.source.id;
     final ok = _ok(agg);
+    final access = agg.access;
+    const amberDot = Color(0xFFF5A623);
+    const amberSelectedDot = Color(0xFFFFD54F);
+    final amberText = dark ? const Color(0xFFFFCA58) : const Color(0xFFAD6200);
+    final accessTag = access == null
+        ? null
+        : (access.action == SiteAction.signIn ? '需登录' : '需验证');
     return InkWell(
       borderRadius: BorderRadius.circular(20),
       onTap: () {
         setState(() => _activeId = agg.source.id);
-        if (agg.access != null) {
+        if (access != null) {
           _verify(agg);
         } else if (!ok) {
           widget.onRetry(agg);
@@ -2733,8 +2791,18 @@ class _PlaySourcesSheetState extends State<_PlaySourcesSheet> {
         duration: const Duration(milliseconds: 150),
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
         decoration: BoxDecoration(
-          color: selected ? cs.primary : cs.surfaceContainerHigh,
+          color: selected
+              ? cs.primary
+              : (access != null
+                  ? amberDot.withValues(alpha: dark ? .18 : .14)
+                  : cs.surfaceContainerHigh),
           borderRadius: BorderRadius.circular(20),
+          border: access != null && !selected
+              ? Border.all(
+                  color: amberDot.withValues(alpha: dark ? .55 : .60),
+                  width: 1,
+                )
+              : null,
         ),
         child: Row(
           children: [
@@ -2746,18 +2814,31 @@ class _PlaySourcesSheetState extends State<_PlaySourcesSheet> {
               ),
             ),
             const SizedBox(width: 6),
-            if (agg.access != null)
-              Icon(Icons.lock_outline_rounded, size: 14, color: selected ? cs.onPrimary : cs.primary)
-            else Container(
+            Container(
               width: 7,
               height: 7,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                color: ok
-                    ? (selected ? cs.onPrimary : const Color(0xFF3FBF6B))
-                    : (selected ? cs.onPrimary.withValues(alpha: .5) : cs.outline),
+                color: access != null
+                    ? (selected ? amberSelectedDot : amberDot)
+                    : (ok
+                        ? (selected ? cs.onPrimary : const Color(0xFF3FBF6B))
+                        : (selected ? cs.onPrimary.withValues(alpha: .5) : cs.outline)),
               ),
             ),
+            if (accessTag != null) ...[
+              const SizedBox(width: 4),
+              Text(
+                accessTag,
+                style: theme.textTheme.labelSmall?.copyWith(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: selected
+                      ? cs.onPrimary.withValues(alpha: .92)
+                      : amberText,
+                ),
+              ),
+            ],
           ],
         ),
       ),
@@ -2786,16 +2867,67 @@ class _PlaySourcesSheetState extends State<_PlaySourcesSheet> {
     final access = agg.access;
     if (access != null) {
       final busy = widget.refreshing(agg);
-      return Padding(padding: const EdgeInsets.symmetric(vertical: 12),
-        child: Column(children: [
-          Text(access.action == SiteAction.signIn ? access.message :
-              '${agg.source.name} · ${access.entry.host} 需要${access.label}',
-              textAlign: TextAlign.center, style: theme.textTheme.bodyMedium),
-          const SizedBox(height: 12),
-          if (busy) const LinearProgressIndicator(minHeight: 2)
-          else FilledButton.tonalIcon(onPressed: () => _verify(agg),
-              icon: const Icon(Icons.lock_open_rounded, size: 18), label: Text(access.label)),
-        ]));
+      final dark = theme.brightness == Brightness.dark;
+      const amber = Color(0xFFF5A623);
+      final amberText = dark ? const Color(0xFFFFCA58) : const Color(0xFFAD6200);
+      final statusTag = access.action == SiteAction.signIn ? '需登录' : '需验证';
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 12),
+        child: Column(
+          children: [
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              decoration: BoxDecoration(
+                color: amber.withValues(alpha: dark ? .18 : .14),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: amber.withValues(alpha: .55), width: .9),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 7,
+                    height: 7,
+                    decoration: const BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: amber,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    statusTag,
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: amberText,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              access.action == SiteAction.signIn
+                  ? access.message
+                  : '${agg.source.name} · ${access.entry.host} 需要${access.label}',
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodyMedium,
+            ),
+            const SizedBox(height: 12),
+            if (busy)
+              const LinearProgressIndicator(minHeight: 2)
+            else
+              FilledButton.tonalIcon(
+                onPressed: () => _verify(agg),
+                style: FilledButton.styleFrom(
+                  backgroundColor: amber.withValues(alpha: dark ? .22 : .16),
+                  foregroundColor: amberText,
+                ),
+                icon: const Icon(Icons.lock_open_rounded, size: 18),
+                label: Text(access.label),
+              ),
+          ],
+        ),
+      );
     }
     final roads = _roadsOf(agg);
     if (roads.isEmpty) {

@@ -38,11 +38,18 @@ class ResolveGate {
       return null;
     }
     final c = Completer<void>();
-    _queue.add(_Waiter(c, foreground));
+    final waiter = _Waiter(c, foreground);
+    _queue.add(waiter);
     _pump();
     if (wait == null) return c.future;
     return c.future.timeout(wait, onTimeout: () {
-      _queue.removeWhere((w) => w.c == c);
+      waiter.cancelled = true;
+      _queue.remove(waiter);
+      if (c.isCompleted) {
+        // The slot was already granted in the same turn as timeout; return it
+        // immediately so _active cannot permanently leak.
+        release();
+      }
       kLog('[解析闸门] 排队超时（>${wait.inSeconds}s），跳过');
       throw TimeoutException('resolve gate queue timeout', wait);
     });
@@ -54,7 +61,9 @@ class ResolveGate {
   }
 
   void _pump() {
-    if (_active > 0 || _queue.isEmpty) return;
+    if (_active > 0) return;
+    _queue.removeWhere((w) => w.cancelled || w.c.isCompleted);
+    if (_queue.isEmpty) return;
     // 前台优先
     _queue.sort((a, b) =>
         (a.foreground == b.foreground) ? 0 : (a.foreground ? -1 : 1));
@@ -73,5 +82,6 @@ class ResolveGate {
 class _Waiter {
   final Completer<void> c;
   final bool foreground;
+  bool cancelled = false;
   _Waiter(this.c, this.foreground);
 }

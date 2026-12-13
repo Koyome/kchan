@@ -1,6 +1,8 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../api/js_gate.dart';
@@ -19,12 +21,25 @@ Future<bool> openSourceAccess(
   String url, {
   SourceAccessRequired? challenge,
   RuleVideoSource? catalog,
+  http.Client? captchaClient,
 }) async {
   final entry = Uri.tryParse(url);
   if (!trustedSite(source, entry) ||
       challenge != null &&
           (source != challenge.name || entry != challenge.entry)) {
     return false;
+  }
+  final inline = challenge?.inlineCaptcha;
+  if (inline != null) {
+    return await showDialog<bool>(
+          context: context,
+          barrierDismissible: false,
+          builder: (_) => InlineCaptchaDialog(
+            challenge: inline,
+            client: captchaClient,
+          ),
+        ) ==
+        true;
   }
   final form = _SourceAccessPage(
     entry: entry!,
@@ -49,6 +64,256 @@ Future<bool> openSourceAccess(
             FractionallySizedBox(heightFactor: .92, child: form),
       ) ==
       true;
+}
+
+/// Native K酱 captcha dialog: shows only the site's captcha image and input
+/// inside K酱 while K酱 keeps ownership of searching the anime.
+class InlineCaptchaDialog extends StatefulWidget {
+  const InlineCaptchaDialog({
+    super.key,
+    required this.challenge,
+    this.client,
+  });
+
+  final InlineCaptchaChallenge challenge;
+  final http.Client? client;
+
+  @override
+  State<InlineCaptchaDialog> createState() => _InlineCaptchaDialogState();
+}
+
+class _InlineCaptchaDialogState extends State<InlineCaptchaDialog> {
+  late final InlineCaptchaSession _session;
+  final _input = TextEditingController();
+  final _focus = FocusNode();
+  bool _submitting = false;
+  bool _refreshing = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _session = InlineCaptchaSession(widget.challenge, client: widget.client);
+  }
+
+  @override
+  void dispose() {
+    _session.dispose();
+    _input.dispose();
+    _focus.dispose();
+    super.dispose();
+  }
+
+  bool get _busy => _submitting || _refreshing;
+
+  Future<void> _refresh() async {
+    if (_busy) return;
+    setState(() {
+      _refreshing = true;
+      _error = null;
+    });
+    final res = await _session.refresh();
+    if (!mounted) return;
+    if (res.passed) {
+      Navigator.of(context).pop(true);
+      return;
+    }
+    setState(() {
+      _refreshing = false;
+      if (res.ok) {
+        _input.clear();
+      } else if (res.message.isNotEmpty) {
+        _error = res.message;
+      }
+    });
+    _focus.requestFocus();
+  }
+
+  Future<void> _submit() async {
+    if (_busy) return;
+    final code = _input.text.trim();
+    if (code.isEmpty) {
+      setState(() => _error = '请输入验证码');
+      _focus.requestFocus();
+      return;
+    }
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
+    final res = await _session.submit(code);
+    if (!mounted) return;
+    if (res.ok) {
+      Navigator.of(context).pop(true);
+      return;
+    }
+    setState(() {
+      _submitting = false;
+      _error = res.message.isNotEmpty ? res.message : '验证失败，请重试';
+      if (res.refreshed) _input.clear();
+    });
+    _focus.requestFocus();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final ch = widget.challenge;
+    final subtitle = ch.keyword.isNotEmpty
+        ? 'K酱正在为你搜索「${ch.keyword}」，请输入下方验证码继续。'
+        : '请输入下方验证码，验证后 K酱将自动继续搜索。';
+
+    return Dialog(
+      insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 360),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(20, 18, 20, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.verified_user_outlined, size: 20, color: cs.primary),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '${ch.source} · 安全验证',
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: '关闭',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: _submitting
+                        ? null
+                        : () => Navigator.of(context).pop(false),
+                    icon: const Icon(Icons.close, size: 18),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                subtitle,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: cs.onSurfaceVariant,
+                  height: 1.45,
+                ),
+              ),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  Expanded(
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(10),
+                      onTap: _busy ? null : _refresh,
+                      child: Container(
+                        height: 68,
+                        alignment: Alignment.center,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF7F7F7),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: cs.outlineVariant.withValues(alpha: .7),
+                          ),
+                        ),
+                        child: _refreshing
+                            ? const SizedBox(
+                                width: 20,
+                                height: 20,
+                                child: CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            : Image.memory(
+                                _session.imageBytes,
+                                height: 60,
+                                fit: BoxFit.contain,
+                                gaplessPlayback: true,
+                              ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  TextButton.icon(
+                    onPressed: _busy ? null : _refresh,
+                    icon: const Icon(Icons.refresh, size: 18),
+                    label: const Text('换一张'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                controller: _input,
+                focusNode: _focus,
+                autofocus: true,
+                enabled: !_submitting,
+                keyboardType: ch.numeric
+                    ? TextInputType.number
+                    : TextInputType.text,
+                inputFormatters: ch.numeric
+                    ? [FilteringTextInputFormatter.digitsOnly]
+                    : null,
+                maxLength: ch.maxLength,
+                textInputAction: TextInputAction.done,
+                onChanged: (_) {
+                  if (_error != null) setState(() => _error = null);
+                },
+                onSubmitted: (_) => _submit(),
+                decoration: InputDecoration(
+                  labelText: '验证码',
+                  hintText: ch.numeric ? '输入 ${ch.maxLength} 位数字' : '输入图片中的验证码',
+                  counterText: '',
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 12,
+                  ),
+                ),
+              ),
+              if (_error != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _error!,
+                  style: theme.textTheme.bodySmall?.copyWith(color: cs.error),
+                ),
+              ],
+              const SizedBox(height: 16),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  TextButton(
+                    onPressed: _submitting
+                        ? null
+                        : () => Navigator.of(context).pop(false),
+                    child: const Text('取消'),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    onPressed: _busy ? null : _submit,
+                    child: _submitting
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Text('验证并继续'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class _SourceAccessPage extends StatefulWidget {

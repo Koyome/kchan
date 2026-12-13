@@ -443,21 +443,227 @@ class RuleVideoSource implements VideoSource {
     return true;
   }
 
-  void _checkSite(String url, String text, {int status = 200}) {
-    final action = accessForResponse(rule, url, text, status: status);
+  void _checkSite(
+    String url,
+    String text, {
+    int status = 200,
+    Map<String, String> responseHeaders = const {},
+    String keyword = '',
+  }) {
+    final action = accessForResponse(
+      rule,
+      url,
+      text,
+      status: status,
+      responseHeaders: responseHeaders,
+      keyword: keyword,
+      userAgent: _ua,
+    );
     if (action != null) {
       _verifiedSearchUntil = null;
       throw action;
     }
   }
 
-  Future<String> _get(String url) async {
+  bool get _isCycAniApi =>
+      name.toLowerCase() == 'ciyuancheng' &&
+      Uri.tryParse(rule.baseURL)?.host == 'www.cycani.org';
+
+  Map<String, String> _cycAniHeaders(Uri uri) {
+    final headers = <String, String>{
+      'User-Agent': _ua,
+      'Accept': 'application/json',
+      'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+      'Referer': 'https://www.cycani.org/',
+      'X-App-Name': 'cyc_web',
+      'X-App-Version': 'cycweb',
+      'X-Time-Zone': 'Asia/Shanghai',
+    };
+    if (trustedSite(name, uri)) {
+      final session = gateCookieFor?.call(uri.toString());
+      if (session != null && session.isNotEmpty) headers['Cookie'] = session;
+    }
+    return headers;
+  }
+
+  Future<List<RuleSearchItem>?> _searchCycAniApi(String kw) async {
+    final q = kw.trim();
+    if (q.isEmpty) return const [];
+    final uri = Uri.https('www.cycani.org', '/api/videos/search', {
+      'q': q,
+      'page': '1',
+      'page_size': '24',
+    });
+    try {
+      final res = await _c
+          .get(uri, headers: _cycAniHeaders(uri))
+          .timeout(_kRequestTimeout);
+      final text = _decodeBody(res);
+      _checkSite(
+        uri.toString(),
+        text,
+        status: res.statusCode,
+        responseHeaders: res.headers,
+        keyword: q,
+      );
+      if (res.statusCode < 200 || res.statusCode >= 300) return null;
+      final root = jsonDecode(text);
+      if (root is! Map<String, dynamic> || root['code'] != 0) return null;
+      final data = root['data'];
+      final rawList = data is Map<String, dynamic>
+          ? (data['list'] ?? data['items'])
+          : (data is List ? data : null);
+      if (rawList is! List) return const [];
+      final out = <RuleSearchItem>[];
+      final seen = <String>{};
+      for (final row in rawList) {
+        if (row is! Map) continue;
+        final vid = int.tryParse('${row['video_id'] ?? row['id'] ?? ''}');
+        final title = '${row['title'] ?? ''}'.trim();
+        if (vid == null || vid <= 0 || title.isEmpty) continue;
+        final url = 'https://www.cycani.org/anime/$vid';
+        if (!seen.add(url)) continue;
+        out.add(RuleSearchItem(title: title, url: url));
+      }
+      return out;
+    } on SourceAccessRequired {
+      rethrow;
+    } catch (e) {
+      kLog('[源搜索] ${rule.name} API 搜索回退: ${e.toString().split('\n').first}');
+      return null;
+    }
+  }
+
+  Future<RuleBangumiDetail?> _detailCycAniApi(String detailUrl) async {
+    final parsed = Uri.tryParse(detailUrl);
+    if (!trustedSite(name, parsed)) return null;
+    final idMatch = RegExp(r'^/anime/(\d+)/?$').firstMatch(parsed!.path);
+    if (idMatch == null) return null;
+    final videoId = idMatch.group(1)!;
+    final detailUri = Uri.https('www.cycani.org', '/api/videos/$videoId');
+    try {
+      final res = await _c
+          .get(detailUri, headers: _cycAniHeaders(detailUri))
+          .timeout(_kRequestTimeout);
+      final text = _decodeBody(res);
+      _checkSite(
+        detailUri.toString(),
+        text,
+        status: res.statusCode,
+        responseHeaders: res.headers,
+      );
+      if (res.statusCode < 200 || res.statusCode >= 300) return null;
+      final root = jsonDecode(text);
+      if (root is! Map<String, dynamic> || root['code'] != 0) return null;
+      final data = root['data'];
+      if (data is! Map<String, dynamic>) return null;
+
+      final roads = <RuleRoad>[];
+      final playFrom = data['play_from'];
+      if (playFrom is List && playFrom.isNotEmpty) {
+        for (final rawRoad in playFrom.take(6)) {
+          if (rawRoad is! Map) continue;
+          final code = '${rawRoad['code'] ?? ''}'.trim();
+          if (code.isEmpty) continue;
+          final roadName = '${rawRoad['title'] ?? ''}'.trim();
+          final eps = <RuleEpisode>[];
+          final seenUrls = <String>{};
+          var page = 1;
+          var seq = 0;
+          while (page <= 10) {
+            final secUri = Uri.https(
+              'www.cycani.org',
+              '/api/videos/$videoId/sections',
+              {
+                'player_code': code,
+                'page': '$page',
+                'page_size': '100',
+              },
+            );
+            final secRes = await _c
+                .get(secUri, headers: _cycAniHeaders(secUri))
+                .timeout(_kRequestTimeout);
+            final secText = _decodeBody(secRes);
+            _checkSite(
+              secUri.toString(),
+              secText,
+              status: secRes.statusCode,
+              responseHeaders: secRes.headers,
+            );
+            if (secRes.statusCode < 200 || secRes.statusCode >= 300) break;
+            final secRoot = jsonDecode(secText);
+            if (secRoot is! Map<String, dynamic> || secRoot['code'] != 0) break;
+            final secData = secRoot['data'];
+            final rawItems = secData is Map<String, dynamic>
+                ? (secData['list'] ?? secData['items'] ?? secData['sections'])
+                : (secData is List ? secData : null);
+            if (rawItems is! List || rawItems.isEmpty) break;
+            for (final item in rawItems) {
+              if (item is! Map) continue;
+              seq++;
+              final order = int.tryParse('${item['order'] ?? ''}') ?? 0;
+              final num = order > 0 ? order : seq;
+              final rawTitle = '${item['title'] ?? ''}'.trim();
+              final epTitle = rawTitle.isNotEmpty ? rawTitle : '第$num集';
+              final epUrl =
+                  'https://www.cycani.org/anime/$videoId/play/$num?from=${Uri.encodeQueryComponent(code)}';
+              if (!seenUrls.add(epUrl)) continue;
+              eps.add(RuleEpisode(title: epTitle, url: epUrl, sort: num));
+            }
+            final pager = secData is Map<String, dynamic> ? secData['pager'] : null;
+            final total = pager is Map
+                ? (int.tryParse('${pager['total'] ?? ''}') ?? eps.length)
+                : eps.length;
+            if (eps.length >= total || rawItems.length < 100) break;
+            page++;
+          }
+          if (eps.isNotEmpty) {
+            roads.add(
+              RuleRoad(
+                name: roadName.isNotEmpty ? roadName : code,
+                episodes: eps,
+              ),
+            );
+          }
+        }
+      }
+      if (roads.isEmpty && data['sections'] is List) {
+        final eps = <RuleEpisode>[];
+        var seq = 0;
+        for (final item in data['sections'] as List) {
+          if (item is! Map) continue;
+          seq++;
+          final order = int.tryParse('${item['order'] ?? ''}') ?? 0;
+          final num = order > 0 ? order : seq;
+          final rawTitle = '${item['title'] ?? ''}'.trim();
+          eps.add(
+            RuleEpisode(
+              title: rawTitle.isNotEmpty ? rawTitle : '第$num集',
+              url: 'https://www.cycani.org/anime/$videoId/play/$num',
+              sort: num,
+            ),
+          );
+        }
+        if (eps.isNotEmpty) {
+          roads.add(RuleRoad(name: '默认线路', episodes: eps));
+        }
+      }
+      return RuleBangumiDetail(roads: roads);
+    } on SourceAccessRequired {
+      rethrow;
+    } catch (e) {
+      kLog('[源详情] ${rule.name} API 详情回退: ${e.toString().split('\n').first}');
+      return null;
+    }
+  }
+
+  Future<String> _get(String url, {String keyword = ''}) async {
     // The current CycAni catalog is rendered client-side. Its initial HTML
     // contains only an empty root. Avoid fetching that same shell twice.
     if (name.toLowerCase() == 'ciyuancheng' && trustedSite(name, Uri.tryParse(url))) {
       final rendered = await _renderViaBrowser(url);
       if (rendered != null) return rendered;
-      throw SourceAccessRequired(name, Uri.parse(url), SiteAction.catalog);
+      throw StateError('CycAni 页面渲染失败 @ $url');
     }
     // 【v2.1.19】反爬源（实测 moonci 全站 403、gpjda 直接断连）：
     // 旧实现不检查状态码，把 403/444 的错误页当正文去解析 → 永远「无命中」。
@@ -469,7 +675,13 @@ class RuleVideoSource implements VideoSource {
             .get(Uri.parse(url), headers: headers)
             .timeout(_kRequestTimeout);
         final text = _decodeBody(res);
-        _checkSite(url, text, status: res.statusCode);
+        _checkSite(
+          url,
+          text,
+          status: res.statusCode,
+          responseHeaders: res.headers,
+          keyword: keyword,
+        );
         if (res.statusCode < 200 || res.statusCode >= 300) {
           throw StateError('HTTP ${res.statusCode} @ $url');
         }
@@ -482,7 +694,7 @@ class RuleVideoSource implements VideoSource {
       if (rendered != null) return rendered;
       rethrow;
     }
-    _checkSite(url, body);
+    _checkSite(url, body, keyword: keyword);
     if (body.trim().length < 512) {
       final rendered = await _renderViaBrowser(url);
       if (rendered != null) return rendered;
@@ -565,7 +777,13 @@ class RuleVideoSource implements VideoSource {
       res = await _c.get(uri, headers: headers).timeout(_kRequestTimeout);
     }
     final text = _decodeBody(res);
-    _checkSite(uri.toString(), text, status: res.statusCode);
+    _checkSite(
+      uri.toString(),
+      text,
+      status: res.statusCode,
+      responseHeaders: res.headers,
+      keyword: '${vars['keyword'] ?? ''}',
+    );
     return text;
   }
 
@@ -651,6 +869,10 @@ class RuleVideoSource implements VideoSource {
       final raw = await _apiRequest(rule.searchApiConfig.request, {'keyword': kw});
       return (hits: KazumiParser(rule).parseSearchJson(raw), kw: kw);
     }
+    if (_isCycAniApi) {
+      final apiHits = await _searchCycAniApi(kw);
+      if (apiHits != null) return (hits: apiHits, kw: kw);
+    }
     final url = rule.buildSearchUrl(kw);
     final verified = _verifiedSearch;
     if (verified != null && Uri.parse(url).toString() == verified.url) {
@@ -661,9 +883,11 @@ class RuleVideoSource implements VideoSource {
         const {'mutefun','lmm'}.contains(name.toLowerCase()) &&
         trustedSite(name, Uri.tryParse(url));
     final sharedResult = inBrowser ? await _renderViaBrowser(url) : null;
-    final html = sharedResult ?? await _get(url);
+    final html = sharedResult ?? await _get(url, keyword: kw);
     var hits = KazumiParser(rule).parseSearch(html);
-    if (hits.isEmpty && sharedResult == null && name.toLowerCase() != 'ciyuancheng') {
+    if (hits.isEmpty &&
+        sharedResult == null &&
+        !const {'ciyuancheng', 'mutefun'}.contains(name.toLowerCase())) {
       // 【v2.1.19】反爬源（gpjda 实测直接断连/返回拦截页）：
       // 纯 HTTP 拿到 0 条时，用浏览器内核再渲染一次。
       final rendered = await _renderViaBrowser(rule.buildSearchUrl(kw));
@@ -836,11 +1060,22 @@ class RuleVideoSource implements VideoSource {
               break;
             }
           }
+          if (_isCycAniApi) {
+            final apiDetail = await _detailCycAniApi(detailUrl);
+            if (apiDetail != null) {
+              detail = apiDetail;
+              kLog('[源详情] ${rule.name} API → 解析到 '
+                  '${detail.allEpisodes.length} 集');
+              if (detail.allEpisodes.isNotEmpty) break;
+              continue;
+            }
+          }
           final html = await _get(detailUrl);
           detail = parser.parseDetail(html, detailUrl: detailUrl);
           kLog('[源详情] ${rule.name} HTML ${html.length}B → 解析到 '
               '${detail.allEpisodes.length} 集');
-          if (detail.allEpisodes.isEmpty && name.toLowerCase() != 'ciyuancheng') {
+          if (detail.allEpisodes.isEmpty &&
+              !const {'ciyuancheng', 'mutefun'}.contains(name.toLowerCase())) {
             // 反爬源常常返回「200 但无内容」的占位页 → 浏览器渲染再试一次
             final rendered = await _renderViaBrowser(detailUrl);
             if (rendered != null) {
