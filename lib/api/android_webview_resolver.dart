@@ -409,6 +409,22 @@ class AndroidWebViewResolver implements WebViewResolver {
       );
 
       // 每次导航都重新挂钩子（多页/换线路场景）
+      Future<bool> loginRequired() async {
+        if (loginSiteForEpisode(url) == null || finished || completer.isCompleted) return false;
+        try {
+          final current = await ctrl.currentUrl();
+          if (current == null || loginSiteForEpisode(current) != loginSiteForEpisode(url)) return false;
+          final required = await ctrl.runJavaScriptReturningResult(loginProbe(url));
+          if (required == true || required == 'true' || required == 1) {
+            if (!finished && !completer.isCompleted) {
+              completer.completeError(SourcePageException(loginMessage(url)));
+            }
+            return true;
+          }
+        } catch (_) {}
+        return false;
+      }
+
       await ctrl.setNavigationDelegate(NavigationDelegate(
         onNavigationRequest: (req) {
           final u = req.url;
@@ -441,17 +457,7 @@ class AndroidWebViewResolver implements WebViewResolver {
         },
         onPageFinished: (u) async {
           if (finished || completer.isCompleted) return;
-          if (isMilimiliWatchPage(u)) {
-            try {
-              final needsLogin = await ctrl.runJavaScriptReturningResult(milimiliSignInVisible);
-              if (needsLogin == true || needsLogin == 'true') {
-                if (!completer.isCompleted) {
-                  completer.completeError(const SourcePageException(milimiliSignInMessage));
-                }
-                return;
-              }
-            } catch (_) {}
-          }
+          if (loginSiteForEpisode(url) != null && await loginRequired()) return;
           if (finished || completer.isCompleted) return;
           note('加载完成 $u');
           if (xfdm && documentScriptView == null) {
@@ -550,6 +556,7 @@ class AndroidWebViewResolver implements WebViewResolver {
       for (final ms in [1200, 2500, 4000, 6500, 9000, 13000, 15000, 17000, 19000, 21000, 24000]) {
         if (ms >= timeout.inMilliseconds) break;
         timers.add(Timer(Duration(milliseconds: ms), () async {
+          if (loginSiteForEpisode(url) != null && await loginRequired()) return;
           if (finished || completer.isCompleted) return;
           try {
             await ctrl.runJavaScript(iframeHookScript);

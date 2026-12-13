@@ -194,6 +194,8 @@ class SettingsStore extends ChangeNotifier {
   static const _kAdFilter = 'ad_filter';
   static const _kSearchHistory = 'search_history';
   static const _kAutoNext = 'auto_next';
+  static const _kPlayerBrightness = 'player_brightness_percent';
+  static const _kPlayerVolume = 'player_volume_gain';
   static const _kPlaybackSpeed = 'playback_speed'; // v1.8.0 倍速记忆
   static const _kSuperResolution = 'super_resolution'; // v2.2.0 超分档位（0关/1效率/2质量）
   static const _kWindowsSuperResolution = 'super_resolution_windows';
@@ -257,6 +259,10 @@ class SettingsStore extends ChangeNotifier {
   bool autoNext = true;
   /// v1.8.0：倍速记忆（默认 1.0）
   double playbackSpeed = 1.0;
+
+  // No stored override means system backlight and unattenuated media volume.
+  double? playerBrightness;
+  double? playerVolume;
 
   /// 实时超分档位：0=关闭，1=效率档，2=质量档，3=Windows 轻量档。
   int superResolutionMode = 0;
@@ -342,6 +348,8 @@ class SettingsStore extends ChangeNotifier {
     adFilterEnabled = _sp.getBool(_kAdFilter) ?? true;
       autoNext = _sp.getBool(_kAutoNext) ?? true;
       playbackSpeed = _sp.getDouble(_kPlaybackSpeed) ?? 1.0;
+      playerBrightness = _sp.getDouble(_kPlayerBrightness)?.clamp(1.0, 100.0);
+      playerVolume = _sp.getDouble(_kPlayerVolume)?.clamp(0.0, 1.0);
       final legacySuperResolution = _sp.getInt(_kSuperResolution) ?? 0;
       superResolutionMode = Platform.isWindows
           ? _sp.getInt(_kWindowsSuperResolution) ??
@@ -653,6 +661,26 @@ class SettingsStore extends ChangeNotifier {
   Future<void> setAutoNext(bool v) async {
     autoNext = v;
     await _w(() => _sp.setBool(_kAutoNext, v));
+  }
+
+  Future<void> setPlayerBrightness(double? value) async {
+    final level = value?.clamp(1.0, 100.0);
+    if (playerBrightness == level) return;
+    playerBrightness = level;
+    await _w(() => level == null
+        ? _sp.remove(_kPlayerBrightness)
+        : _sp.setDouble(_kPlayerBrightness, level));
+    notifyListeners();
+  }
+
+  Future<void> setPlayerVolume(double? value) async {
+    final gain = value?.clamp(0.0, 1.0);
+    if (playerVolume == gain) return;
+    playerVolume = gain;
+    await _w(() => gain == null
+        ? _sp.remove(_kPlayerVolume)
+        : _sp.setDouble(_kPlayerVolume, gain));
+    notifyListeners();
   }
 
   Future<void> setPlaybackSpeed(double v) async {

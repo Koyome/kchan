@@ -176,7 +176,6 @@ class SourceClassifier {
     'AGE',        // 搜索页 JS 渲染，静态抓取拿不到结果（用户反馈「一直不可用」）
     'aafun',      // 全站 JS 闸门
     'mgnacg',     // JS 闸门
-    'mutefun',    // JS 闸门
     'dalvdm',     // JS 闸门
   };
 }

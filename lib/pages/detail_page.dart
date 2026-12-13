@@ -18,6 +18,8 @@ import '../api/source_health.dart';
 import '../api/playback_source_order.dart';
 import '../api/subject_scores.dart';
 import '../api/video_sources.dart';
+import '../api/source_access.dart';
+import 'source_access_page.dart';
 import '../models.dart';
 import '../store/local_store.dart';
 import '../theme.dart';
@@ -499,9 +501,15 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
   ///      实测 FQDM 用中文名搜不到「转生就是剑 第二季」，换日文名即命中。
   ///
   /// 超时只对慢源生效；各源并发聚合，快车道的首屏不受影响。
+  void _requireAccess(VideoSource s, String title, SourceAccessRequired access) {
+    _sources[s.id] = AggregatedSource(source: s, bangumi: SourceBangumi(title: title),
+        error: access.label, access: access);
+  }
+
   Future<void> _runOneSource(VideoSource s, String title, {bool isManualRefresh = false}) async {
     if (isManualRefresh) {
       setState(() => _refreshingSources.add(s.id));
+      _sourcesRevision.value++;
     }
     // 【v2.1.16】手机端单个源的超时从 15s 收到 10s：
     // 实测正常源 1~3s 就有结论，15s 只对「已经半死的源」有意义，
@@ -521,7 +529,8 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
           final altHits = await s
               .search(alt)
               .timeout(perSourceTimeout)
-              .catchError((_) => const <SourceSearchItem>[]);
+              .catchError((_) => const <SourceSearchItem>[],
+                  test: (e) => e is! SourceAccessRequired);
           if (altHits.isNotEmpty) {
             kLog('[聚合] ${s.name} 主名「$title」未命中，备用名「$alt」命中 ${altHits.length} 条');
             await _fillSource(s, alt, altHits, sw);
@@ -530,6 +539,8 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
         }
       }
       await _fillSource(s, title, hits, sw);
+    } on SourceAccessRequired catch (access) {
+      _requireAccess(s, title, access);
     } catch (e) {
       // 主名抛错（超时/连接失败）也试一次备用名：有的源只是对某个词不响应
       final alt = _sourceAltTitle;
@@ -541,6 +552,9 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
             await _fillSource(s, alt, altHits, sw);
             return;
           }
+        } on SourceAccessRequired catch (access) {
+          _requireAccess(s, alt, access);
+          return;
         } catch (_) {/* 备用名也失败，落回原错误 */}
       }
       // 被动健康：这个源这次真的连不上，记一笔（连续 2 次才降权）
@@ -555,7 +569,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
       // 进度与面板刷新统一放在 finally，避免提前 return 把计数漏掉。
       if (mounted) {
         setState(() {
-          _sourceDone++;
+          if (!isManualRefresh) _sourceDone++;
         });
         // 让已经打开着的线路面板立刻看到这条结果
         _sourcesRevision.value++;
@@ -679,8 +693,9 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
   /// 手动刷新单条线路（卡片上的刷新按钮）
   Future<void> _refreshSource(AggregatedSource agg) async {
     if (_refreshingSources.contains(agg.source.id)) return;
-    final title = _sourceTitle.isNotEmpty
-        ? _sourceTitle
+    final title = agg.access != null && agg.bangumi.title.isNotEmpty
+        ? agg.bangumi.title
+        : _sourceTitle.isNotEmpty ? _sourceTitle
         : ((_detail ?? widget.initial)?.displayName ?? '');
     if (title.isEmpty) return;
     await _runOneSource(agg.source, title, isManualRefresh: true);
@@ -1560,6 +1575,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
         loadingOf: () => _sourceLoading,
         progressOf: () => (done: _sourceDone, planned: _sourcePlanned),
         autoExpandId: autoExpand,
+        refreshing: (agg) => _refreshingSources.contains(agg.source.id),
         lineCountOf: _lineCountOf,
         onPick: (agg, hit) {
           Navigator.pop(ctx);
@@ -2473,6 +2489,7 @@ class _PlaySourcesSheet extends StatefulWidget {
   final bool Function() loadingOf;
   final ({int done, int planned}) Function() progressOf;
   final String? autoExpandId;
+  final bool Function(AggregatedSource) refreshing;
   final int Function(AggregatedSource) lineCountOf;
   final void Function(AggregatedSource, ({SourceEpisode episode, int lineIndex}))
       onPick;
@@ -2488,6 +2505,7 @@ class _PlaySourcesSheet extends StatefulWidget {
     required this.loadingOf,
     required this.progressOf,
     required this.autoExpandId,
+    required this.refreshing,
     required this.lineCountOf,
     required this.onPick,
     required this.onRetry,
@@ -2553,7 +2571,7 @@ class _PlaySourcesSheetState extends State<_PlaySourcesSheet> {
         final totalLines = groups
             .where((g) => g.error == null)
             .fold<int>(0, (a, g) => a + widget.lineCountOf(g));
-        final failCount = groups.where((g) => g.error != null).length;
+        final failCount = groups.where((g) => g.error != null && g.access == null).length;
 
         return Column(
           mainAxisSize: MainAxisSize.min,
@@ -2705,7 +2723,11 @@ class _PlaySourcesSheetState extends State<_PlaySourcesSheet> {
       borderRadius: BorderRadius.circular(20),
       onTap: () {
         setState(() => _activeId = agg.source.id);
-        if (!ok) widget.onRetry(agg);
+        if (agg.access != null) {
+          _verify(agg);
+        } else if (!ok) {
+          widget.onRetry(agg);
+        }
       },
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 150),
@@ -2724,7 +2746,9 @@ class _PlaySourcesSheetState extends State<_PlaySourcesSheet> {
               ),
             ),
             const SizedBox(width: 6),
-            Container(
+            if (agg.access != null)
+              Icon(Icons.lock_outline_rounded, size: 14, color: selected ? cs.onPrimary : cs.primary)
+            else Container(
               width: 7,
               height: 7,
               decoration: BoxDecoration(
@@ -2740,9 +2764,39 @@ class _PlaySourcesSheetState extends State<_PlaySourcesSheet> {
     );
   }
 
+  bool _verifying = false;
+
+  Future<void> _verify(AggregatedSource agg) async {
+    final access = agg.access;
+    if (access == null || _verifying || widget.refreshing(agg)) return;
+    _verifying = true;
+    try {
+      final source = agg.source;
+      final done = await openSourceAccess(context, source.name, access.entry.toString(),
+          challenge: access, catalog: source is RuleVideoSource ? source : null);
+      if (mounted && done) widget.onRetry(agg);
+    } finally {
+      _verifying = false;
+    }
+  }
+
   Widget _body(AggregatedSource agg, {required bool showAll}) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
+    final access = agg.access;
+    if (access != null) {
+      final busy = widget.refreshing(agg);
+      return Padding(padding: const EdgeInsets.symmetric(vertical: 12),
+        child: Column(children: [
+          Text(access.action == SiteAction.signIn ? access.message :
+              '${agg.source.name} · ${access.entry.host} 需要${access.label}',
+              textAlign: TextAlign.center, style: theme.textTheme.bodyMedium),
+          const SizedBox(height: 12),
+          if (busy) const LinearProgressIndicator(minHeight: 2)
+          else FilledButton.tonalIcon(onPressed: () => _verify(agg),
+              icon: const Icon(Icons.lock_open_rounded, size: 18), label: Text(access.label)),
+        ]));
+    }
     final roads = _roadsOf(agg);
     if (roads.isEmpty) {
       return Padding(

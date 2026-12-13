@@ -7,6 +7,7 @@ import WebKit
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private var originalBrightness: CGFloat?
+  private var lastPlaybackBrightness: CGFloat?
   private weak var brightnessScreen: UIScreen?
   private var avatarResult: FlutterResult?
   private var resolver: PlaybackWebView?
@@ -94,11 +95,14 @@ import WebKit
         return
       }
       let display = screen
-      if originalBrightness == nil {
+      if brightnessScreen !== display { restoreBrightness() }
+      // Keep any new system value chosen from Control Center.
+      if originalBrightness == nil || lastPlaybackBrightness.map({ abs(display.brightness - $0) > 0.01 }) == true {
         originalBrightness = display.brightness
         brightnessScreen = display
       }
       display.brightness = min(1, max(0.01, value / 100))
+      lastPlaybackBrightness = display.brightness
       result(true)
     case "get":
       result(Int((screen.brightness * 100).rounded()))
@@ -112,7 +116,11 @@ import WebKit
 
   @objc private func restoreBrightness() {
     if let originalBrightness {
-      brightnessScreen?.brightness = originalBrightness
+      if let screen = brightnessScreen, let lastPlaybackBrightness,
+         abs(screen.brightness - lastPlaybackBrightness) <= 0.01 {
+        screen.brightness = originalBrightness
+      }
+      self.lastPlaybackBrightness = nil
       self.originalBrightness = nil
       brightnessScreen = nil
     }
@@ -512,7 +520,7 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
     if startsOnSefun { request.cachePolicy = .reloadIgnoringLocalCacheData }
     if let referer { request.setValue(referer.absoluteString, forHTTPHeaderField: "Referer") }
     webView.load(request)
-    if !scan.isEmpty {
+    if !scan.isEmpty || signInProbe != nil {
       timer = Timer.scheduledTimer(withTimeInterval: 1.25, repeats: true) { [weak self] _ in
         self?.probe()
       }
@@ -547,21 +555,20 @@ private final class PlaybackWebView: NSObject, WKNavigationDelegate, WKScriptMes
 
   private func probe() {
     if !scan.isEmpty { webView.evaluateJavaScript(scan, completionHandler: nil) }
+    guard let signInProbe, let page = webView.url,
+          page.scheme == "https", page.user == nil, (page.port ?? 443) == 443,
+          let host = page.host?.lowercased() else { return }
+    let mili = ["milimili.moe", "www.milimili.moe"].contains(host) && page.path == "/watch"
+    let cyc = ["cycani.org", "www.cycani.org"].contains(host) &&
+      page.path.range(of: #"^/anime/\d+/play/\d+/?$"#, options: .regularExpression) != nil
+    guard mili || cyc else { return }
+    webView.evaluateJavaScript(signInProbe) { [weak self] value, _ in
+      guard let self, self.webView.url == page, value as? Bool == true else { return }
+      self.finish(FlutterError(code: "source_login_required", message: nil, details: nil))
+    }
   }
 
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-    if let signInProbe, let page = webView.url, page.path == "/watch",
-       ["milimili.moe", "www.milimili.moe"].contains(page.host ?? "") {
-      webView.evaluateJavaScript(signInProbe) { [weak self] value, _ in
-        guard let self, self.webView.url == page else { return }
-        if value as? Bool == true {
-          self.finish(FlutterError(code: "source_login_required", message: nil, details: nil))
-        } else {
-          self.probe()
-        }
-      }
-      return
-    }
     probe()
   }
 

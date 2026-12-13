@@ -33,6 +33,7 @@ import '../api/playback_probe.dart';
 import '../api/player_backend.dart';
 import '../api/play_resolver.dart';
 import '../api/screen_brightness.dart';
+import '../widgets/playback_levels.dart';
 import '../api/cast/cast_service.dart';
 import '../widgets/cast_sheet.dart';
 import '../api/super_resolution.dart';
@@ -298,6 +299,7 @@ class _PlayerPageState extends State<PlayerPage> {
     if (user) {
       _foregroundRecovery.cancel();
       _userSeekRevision++;
+      MediaCache.instance.cancelReadAhead(_cacheHandle?.playlistId);
       _lastKnownPosMs = 0;
     }
   }
@@ -469,7 +471,10 @@ class _PlayerPageState extends State<PlayerPage> {
   /// 【v2.2.0 修正】用户明确要求「调整屏幕亮度、0–100」：
   /// 不再用 mpv 的 `brightness`（那是画面 EQ，会让黑色发灰、UI 不跟着变），
   /// 改为原生窗口亮度（见 `screen_brightness.dart`）。
-  double _brightness = 100;
+  double _brightness = 50;
+  int _lightRevision = 0;
+  bool _lightChanged = false;
+  bool _gainChanged = false;
 
   /// 松手后 HUD 再停留约 1 秒（只在拖动时显示会「一闪而过」，很难确认调到多少）
   bool _brightnessHud = false;
@@ -593,6 +598,11 @@ class _PlayerPageState extends State<PlayerPage> {
       if (controller != null) _syncIosSystemPlayback(controller);
     }, onError: (Object _) {});
     _lifecycle.state = WidgetsBinding.instance.lifecycleState;
+    if (_isMobile) {
+      _volume = Store.settings.playerVolume ?? 1.0;
+      _muted = _volume <= 0.001;
+      _applyScreenLevel();
+    }
     WidgetsBinding.instance.addObserver(_lifecycle);
     _lifecycle.onPause = () {
       _footprintRevision++;
@@ -648,7 +658,47 @@ class _PlayerPageState extends State<PlayerPage> {
        _lifecycle.state == AppLifecycleState.hidden ||
        _lifecycle.state == AppLifecycleState.detached);
 
+  // Only sample system brightness in follow mode. A late read must not
+  // overwrite a gesture, another foreground transition or a slider change.
+  Future<void> _sampleScreen() async {
+    final revision = ++_lightRevision;
+    final value = await ScreenBrightness.current();
+    if (mounted && !_disposed && revision == _lightRevision && value != null &&
+        Store.settings.playerBrightness == null) {
+      setState(() => _brightness = value.toDouble().clamp(1.0, 100.0));
+    }
+  }
+
+  void _applyScreenLevel() {
+    if (!_brightnessSupported || _inBackground) return;
+    final level = Store.settings.playerBrightness;
+    if (level == null) {
+      unawaited(_sampleScreen());
+    } else {
+      _lightRevision++;
+      _brightness = level;
+      unawaited(ScreenBrightness.set(level));
+    }
+  }
+
+  void _previewLight(double? value) {
+    if (_disposed || !mounted) return;
+    _lightRevision++;
+    if (value == null) {
+      unawaited(ScreenBrightness.reset().then((_) {
+        if (mounted && !_disposed) return _sampleScreen();
+      }));
+    } else {
+      setState(() => _brightness = value);
+      if (!_inBackground) unawaited(ScreenBrightness.set(value));
+    }
+  }
+
   void _onMobileInactive() {
+    _lightRevision++;
+    if (_lifecycle.state == AppLifecycleState.paused) {
+      unawaited(ScreenBrightness.reset());
+    }
     _foregroundRecovery.cancel();
     _outWatchdog?.cancel();
     _rangeTimer?.cancel();
@@ -677,6 +727,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
   void _onMobileResume() {
     if (!mounted || _disposed) return;
+    _applyScreenLevel();
     final c = _controller;
     final resume = _resumeOnReturn;
     _resumeOnReturn = false;
@@ -1096,14 +1147,14 @@ class _PlayerPageState extends State<PlayerPage> {
     _setVolumeLevel((_volume + delta).clamp(0.0, 1.0));
   }
 
-  void _setVolumeLevel(double v) {
+  void _setVolumeLevel(double v, {bool hint = true}) {
     _volume = v;
     _muted = v <= 0.001;
     try {
       _controller?.setVolume(v);
     } catch (_) {}
     if (mounted) setState(() {});
-    _showHint('音量 ${(v * 100).round()}%');
+    if (hint) _showHint('音量 ${(v * 100).round()}%');
   }
 
   void _toggleMute() {
@@ -1364,7 +1415,8 @@ class _PlayerPageState extends State<PlayerPage> {
         kLog('[播放] 已取消旧解析：${rule.name}');
       } else if (ok) {
         SourceHealth.reportSuccess(rule.name, sw.elapsedMilliseconds);
-      } else {
+      } else if (loginSiteForEpisode(pageUrl) == null ||
+          _sefunError != loginMessage(pageUrl)) {
         SourceHealth.reportFailure(rule.name);
       }
     }
@@ -1470,7 +1522,7 @@ class _PlayerPageState extends State<PlayerPage> {
           (isIosDirectPlaybackPage(pageUrl) || e is SourcePageException) &&
           _isCurrent(gen)) {
         _sefunError = e.message;
-        if (isMilimiliWatchPage(pageUrl)) _manualUrl = pageUrl;
+        if (loginSiteForEpisode(pageUrl) != null) _manualUrl = pageUrl;
         setState(() => _statusText = e.message);
       }
       debugPrint('[Player] 解析异常: $e');
@@ -1801,6 +1853,7 @@ class _PlayerPageState extends State<PlayerPage> {
     }
     // 清掉上一集/上一条线路的缓存状态，避免进度条串台
     // （v2.2.0：广告区间已不在播放器侧，无需清理）
+    MediaCache.instance.releasePlayback(_cacheHandle);
     _cacheHandle = null;
     _cachedRanges.value = const [];
     _currentPlayUrl = null;
@@ -2078,7 +2131,13 @@ class _PlayerPageState extends State<PlayerPage> {
       info,
       onAdTrace: adTraceId == null ? null : (trace) => localTrace = trace,
     );
-    if (!_isCurrent(gen)) return false;
+    if (!_isCurrent(gen)) {
+      MediaCache.instance.releasePlayback(cacheHandle);
+      return false;
+    }
+    if (cacheHandle.playlistId == null || _cacheHandle?.playlistId != cacheHandle.playlistId) {
+      MediaCache.instance.releasePlayback(_cacheHandle);
+    }
     _cacheHandle = cacheHandle;
 
     var proxyUrl = _cacheHandle?.playUrl ?? info.url;
@@ -2131,6 +2190,7 @@ class _PlayerPageState extends State<PlayerPage> {
       if (!_isCurrent(gen)) return false;
       final canFallback = (proxyUrl != info.url);
       if (!canFallback) rethrow;
+      MediaCache.instance.releasePlayback(cacheHandle);
       fellBack = true;
       kLog('[缓存] 代理链路起播失败: $e');
       diskCachedHls = false;
@@ -2373,7 +2433,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Future<void> _applyStartSettings(VideoHandle c) async {
     try {
-      c.setVolume(1.0);
+      c.setVolume(_volume);
     } catch (_) {}
     final speed = Store.settings.playbackSpeed;
     if (speed != 1.0) {
@@ -3207,6 +3267,9 @@ class _PlayerPageState extends State<PlayerPage> {
         info.headers,
         isHls: info.isHls,
         isMp4: info.isProgressiveMp4,
+        followPlayback: _isMobile && !_iosAirPlay && const {
+          'girigirilove', 'lmm', 'milimili', 'ciyuancheng', 'mutefun'
+        }.contains(_rule?.name.toLowerCase()),
         adLabel: adLabel,
       );
       if (handle.proxied || !requireFilteredHls) return handle;
@@ -3510,7 +3573,8 @@ class _PlayerPageState extends State<PlayerPage> {
       // 【v2.1.16】连「数据」一起预热：把下一集前 ~48MB 分片写进磁盘缓存。
       // 切集时 mpv 的第一批请求直接命中本地文件，起播不再等 CDN。
       // 只预热分片、不抢前台：`prefetch` 内部并发 2 且同一时刻只跑一个。
-      if (_useMediaCache && MediaCache.enabled) {
+      if (_useMediaCache && MediaCache.enabled && stream.isHls &&
+          _controller?.isBuffering == false && !_seekDragging) {
         unawaited(MediaCache.instance.prefetch(
           playUrl,
           stream.headers,
@@ -3631,6 +3695,7 @@ class _PlayerPageState extends State<PlayerPage> {
       return;
     }
     if (dx < width * 0.55) return; // 中间过渡带不响应，避免误触
+    _gainChanged = false;
     setState(() => _volumeDragging = true);
     _uiTimer?.cancel();
   }
@@ -3642,13 +3707,13 @@ class _PlayerPageState extends State<PlayerPage> {
     // 竖向全高拖动 ≈ 整段音量
     final next = (_volume - dy / height).clamp(0.0, 1.0).toDouble();
     if ((next - _volume).abs() < 0.001) return;
-    _volume = next;
-    c.setVolume(_volume);
-    setState(() {});
+    _gainChanged = true;
+    _setVolumeLevel(next, hint: false);
   }
 
   void _onVolumeDragEnd() {
     if (!_volumeDragging) return;
+    if (_isMobile && _gainChanged) unawaited(Store.settings.setPlayerVolume(_volume));
     setState(() => _volumeDragging = false);
     _volumeHintTimer?.cancel();
     _volumeHintTimer = Timer(const Duration(milliseconds: 900), () {
@@ -3666,26 +3731,22 @@ class _PlayerPageState extends State<PlayerPage> {
       _brightnessHud = true;
     });
     _uiTimer?.cancel();
-    // 同步一次「当前实际亮度」：用户可能刚在系统里调过
-    unawaited(ScreenBrightness.current().then((v) {
-      if (v != null && mounted && !_brightnessDragging) {
-        setState(() => _brightness = v.toDouble());
-      }
-    }));
+    _lightChanged = false;
+    if (Store.settings.playerBrightness == null) unawaited(_sampleScreen());
   }
 
   void _onBrightnessDragUpdate(double dy, double height) {
     if (!_brightnessDragging) return;
     // 竖向全高拖动 ≈ 100 个亮度单位；向上（dy<0）变亮
-    final next = (_brightness - dy / height * 100).clamp(0.0, 100.0);
-    if ((next - _brightness).abs() < 0.5) return;
-    _brightness = next;
-    unawaited(ScreenBrightness.set(_brightness));
-    setState(() {});
+    final next = (_brightness - dy / height * 100).clamp(1.0, 100.0);
+    if (next == _brightness) return;
+    _lightChanged = true;
+    _previewLight(next);
   }
 
   void _onBrightnessDragEnd() {
     if (!_brightnessDragging) return;
+    if (_lightChanged) unawaited(Store.settings.setPlayerBrightness(_brightness));
     setState(() => _brightnessDragging = false);
     _brightnessHintTimer?.cancel();
     _brightnessHintTimer = Timer(const Duration(milliseconds: 1000), () {
@@ -3913,104 +3974,27 @@ class _PlayerPageState extends State<PlayerPage> {
     );
   }
 
-  /// 亮度面板：0–100 滑杆（可拖动实时预览）+ 跟随系统
   void _showBrightnessSheet() {
-    if (!_brightnessSupported) {
-      _showHint('当前平台不支持屏幕亮度调节');
-      return;
-    }
-    var draft = _brightness;
+    if (!_brightnessSupported) return;
+    _uiTimer?.cancel();
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
-      backgroundColor: Theme.of(context).colorScheme.surface,
-      constraints: BoxConstraints(
-        maxHeight: MediaQuery.sizeOf(context).height * 0.86,
-      ),
-      builder: (ctx) {
-        final cs = Theme.of(ctx).colorScheme;
-        return StatefulBuilder(
-          builder: (ctx2, setSheet) => SafeArea(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(18, 16, 18, 2),
-                  child: Row(
-                    children: [
-                      Icon(Icons.brightness_6_outlined,
-                          size: 18, color: cs.primary),
-                      const SizedBox(width: 8),
-                      const Text('屏幕亮度',
-                          style: TextStyle(
-                              fontSize: 15, fontWeight: FontWeight.w700)),
-                      const Spacer(),
-                      Text('${draft.round()}',
-                          style: TextStyle(
-                              fontSize: 15,
-                              fontWeight: FontWeight.w700,
-                              fontFamily: K.monoFamily,
-                              fontFamilyFallback: K.monoFallback,
-                              color: K.accent)),
-                    ],
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: Row(
-                    children: [
-                      const Icon(Icons.brightness_low, size: 17),
-                      Expanded(
-                        child: Slider(
-                          value: draft.clamp(0, 100).toDouble(),
-                          min: 0,
-                          max: 100,
-                          divisions: 100,
-                          label: '${draft.round()}',
-                          onChanged: (v) {
-                            draft = v;
-                            _brightness = v;
-                            setSheet(() {});
-                            unawaited(ScreenBrightness.set(v));
-                          },
-                        ),
-                      ),
-                      const Icon(Icons.brightness_high, size: 19),
-                    ],
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(18, 0, 18, 10),
-                  child: Row(
-                    children: [
-                      TextButton.icon(
-                        onPressed: () async {
-                          await ScreenBrightness.reset();
-                          final cur = await ScreenBrightness.current();
-                          if (!ctx2.mounted) return;
-                          setSheet(() {
-                            _brightness = cur?.toDouble() ?? 100;
-                            draft = _brightness;
-                          });
-                        },
-                        icon: const Icon(Icons.restart_alt, size: 16),
-                        label: const Text('跟随系统',
-                            style: TextStyle(fontSize: 12)),
-                      ),
-                      const Spacer(),
-                      Text('只影响本应用，退出播放页自动恢复',
-                          style: TextStyle(
-                              fontSize: 10.5, color: cs.onSurfaceVariant)),
-                    ],
-                  ),
-                ),
-              ],
-            ),
+      showDragHandle: true,
+      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * .9),
+      builder: (ctx) => SafeArea(
+        child: SingleChildScrollView(
+          child: PlaybackLevels(
+            currentBrightness: _brightness,
+            onBrightness: _previewLight,
+            onVolume: (gain) => _setVolumeLevel(gain ?? 1.0, hint: false),
           ),
-        );
-      },
-    );
+        ),
+      ),
+    ).whenComplete(() {
+      if (mounted && !_disposed) _autoHideUi();
+    });
   }
 
   /// 顶栏右侧的超分档位胶囊（关闭 / 效率 / 质量）
@@ -4390,9 +4374,10 @@ class _PlayerPageState extends State<PlayerPage> {
   /// 在系统浏览器里打开（全部源都失败后的最后手段，Android/Windows 均可用）
   Future<void> _openExternal(String url) async {
     if (url.isEmpty) return;
-    if (_isMobile && isMilimiliWatchPage(url)) {
+    final loginSite = loginSiteForEpisode(url);
+    if (_isMobile && loginSite != null) {
       final generation = _switchGen;
-      final returned = await openSourceAccess(context, 'MiliMili', url);
+      final returned = await openSourceAccess(context, loginSite, url);
       if (returned && _isCurrent(generation)) _retryCurrentSource();
       return;
     }
@@ -4488,6 +4473,8 @@ class _PlayerPageState extends State<PlayerPage> {
     _rangeTimer = null;
     _brightnessHintTimer?.cancel();
     // 【v2.2.0】离开播放页把屏幕亮度交还系统（否则整机会一直按你的值显示）
+    _volumeHintTimer?.cancel();
+    MediaCache.instance.releasePlayback(_cacheHandle);
     if (_isMobile) unawaited(ScreenBrightness.reset());
     _epGridCtrl?.dispose();
     _cachedRanges.dispose();
@@ -5318,7 +5305,7 @@ class _PlayerPageState extends State<PlayerPage> {
                             child: OutlinedButton.icon(
                               onPressed: () => _openExternal(_manualUrl!),
                               icon: const Icon(Icons.open_in_browser, size: 17),
-                              label: Text(isMilimiliWatchPage(_manualUrl!) ? '站点登录' : '浏览器打开',
+                              label: Text(loginSiteForEpisode(_manualUrl!) != null ? '站点登录' : '浏览器打开',
                                   style: TextStyle(fontSize: 13)),
                               style: OutlinedButton.styleFrom(
                                 foregroundColor: Colors.white,

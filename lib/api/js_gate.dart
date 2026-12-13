@@ -20,6 +20,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart';
@@ -52,27 +53,28 @@ abstract class JsGateFetcher {
   Future<String> readCookies(String url);
 }
 
-/// 内存 cookie 罐：host → cookie 字符串（进程级，无需持久化）
+/// Session-only cookies. Never send a verified HTTPS session to plaintext,
+/// a different port, or other sites in a remotely updated rule.
 class GateCookies {
   static final Map<String, String> _jar = {};
 
-  static String? forUrl(String url) {
-    final host = Uri.tryParse(url)?.host ?? '';
-    if (host.isEmpty) return null;
-    return _jar[host];
+  static String? _origin(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null || uri.scheme != 'https' || uri.host.isEmpty || uri.userInfo.isNotEmpty) {
+      return null;
+    }
+    return uri.origin;
   }
+
+  static String? forUrl(String url) => _jar[_origin(url)];
 
   static void store(String url, String cookie) {
-    final host = Uri.tryParse(url)?.host ?? '';
-    if (host.isEmpty || cookie.trim().isEmpty) return;
-    _jar[host] = cookie.trim();
-    kLog('[JsGate] $host cookie 已缓存 (${cookie.length} 字符)');
+    final origin = _origin(url);
+    if (origin == null || cookie.trim().isEmpty || cookie.contains(RegExp(r'[\r\n]'))) return;
+    _jar[origin] = cookie.trim();
   }
 
-  static void clear(String url) {
-    final host = Uri.tryParse(url)?.host ?? '';
-    _jar.remove(host);
-  }
+  static void clear(String url) => _jar.remove(_origin(url));
 }
 
 // ───────────────────── Android：常驻离屏 WebView ─────────────────────
@@ -125,8 +127,23 @@ class AndroidGateWebView extends JsGateFetcher {
       await _loadUrl!(url);
       await finished.future.timeout(const Duration(seconds: 12),
           onTimeout: () {});
-      // 给挑战页留跑 JS / 二次跳转的时间
-      await Future<void>.delayed(wait);
+      // CycAni is a normal SPA. Read its visible catalog as soon as links
+      // arrive, without blocking every request on the generic six-second wait.
+      final page = Uri.parse(url);
+      if (page.host == 'www.cycani.org') {
+        final query = page.path == '/category';
+        for (var i = 0; i < 20; i++) {
+          final ready = await _evalJs!(query
+              ? r'''!!document.querySelector('a[href^="/anime/"],input[name="verify"]') || /没有找到|暂无相关|共\s*0\s*部/.test(document.body.innerText)'''
+              : '''!!document.querySelector('a[title][href*="/play/"],input[name="verify"]')''');
+          if (ready == 'true' || ready == '1') break;
+          if (i == 19) return null;
+          await Future<void>.delayed(const Duration(milliseconds: 150));
+        }
+      } else if (!(page.host == 'www.mutedm.com' && page.path == '/search') &&
+          !(page.host == 'www.lmm21.com' && page.path == '/vod/search.html')) {
+        await Future<void>.delayed(wait);
+      }
       final html = await _evalJs!(
           'document.documentElement ? document.documentElement.outerHTML : ""');
       return _unquote(html);
@@ -140,7 +157,10 @@ class AndroidGateWebView extends JsGateFetcher {
   Future<String> readCookies(String url) async {
     if (!_ready) return '';
     try {
-      final c = await _evalJs!('document.cookie || ""');
+      final expected = Uri.parse(url);
+      if (expected.scheme != 'https') return '';
+      final origin = jsonEncode(expected.origin);
+      final c = await _evalJs!('location.origin === $origin ? document.cookie : ""');
       return _unquote(c) ?? '';
     } catch (_) {
       return '';
@@ -149,16 +169,13 @@ class AndroidGateWebView extends JsGateFetcher {
 
   /// webview_flutter 的 runJavaScriptReturningResult 会带 JSON 引号与转义
   static String? _unquote(String raw) {
-    var s = raw;
-    if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
-      s = s.substring(1, s.length - 1);
+    if (raw.startsWith('"') && raw.endsWith('"')) {
+      try {
+        final value = jsonDecode(raw);
+        return value is String && value.isNotEmpty ? value : null;
+      } catch (_) { return null; }
     }
-    s = s
-        .replaceAll(r'\"', '"')
-        .replaceAll(r'\n', '\n')
-        .replaceAll(r'\t', '\t')
-        .replaceAll(r'\\', r'\');
-    return s.length > 32 ? s : null;
+    return raw.isEmpty || raw == 'null' ? null : raw;
   }
 }
 

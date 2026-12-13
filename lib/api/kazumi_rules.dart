@@ -728,7 +728,74 @@ class KazumiParser {
   }
 
   /// 在已解析的 DOM 上解析搜索结果（复用 DOM 的场景用这个）
+  static Iterable<dom.Element> _links(dom.Node doc) => switch (doc) {
+    dom.Document d => d.querySelectorAll('a[href]'),
+    dom.Element e => e.querySelectorAll('a[href]'),
+    dom.DocumentFragment f => f.querySelectorAll('a[href]'),
+    _ => const [],
+  };
+
+  bool get _catalogSite => (rule.name.toLowerCase() == 'ciyuancheng' &&
+      Uri.tryParse(rule.baseURL)?.host == 'www.cycani.org') ||
+      (rule.name.toLowerCase() == 'mutefun' && Uri.tryParse(rule.baseURL)?.host == 'www.mutedm.com');
+
+  // Both catalogs use full-page links and badges inside a single anchor.
+  // Restrict matching to the actual video path and never use the poster or
+  // the status badge as an episode title.
+  List<RuleSearchItem> _catalogResults(dom.Node doc) {
+    final base = Uri.parse(rule.baseURL);
+    final cyc = base.host == 'www.cycani.org';
+    final path = cyc ? RegExp(r'^/anime/\d+/?$') : RegExp(r'^/video/\d+/?$');
+    final seen = <String>{};
+    final out = <RuleSearchItem>[];
+    for (final a in _links(doc)) {
+      final href = Uri.tryParse(a.attributes['href']!);
+      if (href == null) continue;
+      final link = base.resolveUri(href);
+      if (link.scheme != 'https' || link.host.isEmpty || link.origin != base.origin || link.userInfo.isNotEmpty || !path.hasMatch(link.path)) continue;
+      final title = (a.querySelector('.video-card-title, .line-clamp-2, h3, h4')?.text ??
+          a.attributes['title'] ?? a.querySelector('img')?.attributes['alt'] ??
+          a.text).trim();
+      if (title.isEmpty || !seen.add(link.path)) continue;
+      out.add(RuleSearchItem(title: title, url: '${base.origin}${link.path}'));
+    }
+    return out;
+  }
+
+  RuleBangumiDetail _catalogEpisodes(dom.Node doc, String? detailUrl) {
+    final base = Uri.parse(rule.baseURL);
+    final cyc = base.host == 'www.cycani.org';
+    final path = cyc ? RegExp(r'^(/anime/\d+)/play/(\d+)/?$') :
+        RegExp(r'^(/video/\d+)/play/(\d+)/(\d+)/?$');
+    final parent = detailUrl == null ? null :
+        Uri.tryParse(detailUrl)?.path.replaceFirst(RegExp(r'/$'), '');
+    final groups = <String, Map<String, RuleEpisode>>{};
+    for (final a in _links(doc)) {
+      final href = Uri.tryParse(a.attributes['href']!);
+      if (href == null) continue;
+      final link = base.resolveUri(href);
+      if (link.scheme != 'https' || link.host.isEmpty || link.origin != base.origin || link.userInfo.isNotEmpty) continue;
+      final match = path.firstMatch(link.path);
+      if (match == null || parent != null && match[1] != parent) continue;
+      final label = (a.attributes['title'] ?? a.text).trim();
+      if (label.isEmpty || label.contains('开始观看') || label.contains('继续观看')) continue;
+      final route = cyc ? '1' : match[2]!;
+      final n = int.tryParse(match[cyc ? 2 : 3]!);
+      if (n == null) continue;
+      final index = _episodeFromTitle(label);
+      (groups[route] ??= {})[link.path] = RuleEpisode(title: label,
+          url: link.toString(), sort: index ?? n, guessedSort: index == null);
+    }
+    final roads = <RuleRoad>[];
+    for (final entries in groups.values) {
+      final episodes = entries.values.toList()..sort((a,b) => a.sort.compareTo(b.sort));
+      roads.add(RuleRoad(name: cyc ? '次元城' : 'M${roads.length + 1}线路', episodes: episodes));
+    }
+    return RuleBangumiDetail(roads: roads);
+  }
+
   List<RuleSearchItem> parseSearchDom(dom.Node doc) {
+    if (_catalogSite) return _catalogResults(doc);
     final out = <RuleSearchItem>[];
     final items = tryXPath(doc, rule.searchList);
     for (final it in items) {
@@ -751,11 +818,12 @@ class KazumiParser {
   }
 
   /// 解析详情页的分集（多线路，HTML + XPath）
-  RuleBangumiDetail parseDetail(String htmlText) {
-    return parseDetailDom(parseHtml(htmlText));
+  RuleBangumiDetail parseDetail(String htmlText, {String? detailUrl}) {
+    return parseDetailDom(parseHtml(htmlText), detailUrl: detailUrl);
   }
 
-  RuleBangumiDetail parseDetailDom(dom.Node doc) {
+  RuleBangumiDetail parseDetailDom(dom.Node doc, {String? detailUrl}) {
+    if (_catalogSite) return _catalogEpisodes(doc, detailUrl);
     final roads = <RuleRoad>[];
     final roadNodes = tryXPath(doc, rule.chapterRoads);
     for (final rn in roadNodes) {

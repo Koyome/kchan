@@ -35,7 +35,6 @@ class ScreenBrightness {
     try {
       final v = percent.clamp(0.0, 100.0);
       final ok = await _ch.invokeMethod<bool>('set', {'value': v});
-      kLog('[播放] 屏幕亮度 → ${v.round()}');
       return ok ?? false;
     } catch (e) {
       kLog('[播放] 设置屏幕亮度失败（忽略）: $e');
@@ -51,7 +50,7 @@ class ScreenBrightness {
     } catch (_) {}
   }
 
-  /// 读取当前窗口亮度（0–100）；跟随系统时返回 null
+  /// 读取窗口亮度或系统亮度（0–100），读取失败返回 null
   static Future<int?> current() async {
     if (!supported) return null;
     try {

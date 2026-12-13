@@ -1,0 +1,245 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:kchan/api/giri_range_cache.dart';
+import 'package:kchan/api/media_cache.dart';
+
+Future<({int status, String? range, List<int> bytes})> get(
+  HttpClient c,
+  Uri url, [
+  String? range,
+  String method = 'GET',
+]) async {
+  final req = await c.openUrl(method, url);
+  req.followRedirects = false;
+  if (range != null) req.headers.set('range', 'bytes=$range');
+  final res = await req.close().timeout(const Duration(seconds: 4));
+  return (
+    status: res.statusCode,
+    range: res.headers.value('content-range'),
+    bytes: await res.fold<List<int>>([], (v, b) => v..addAll(b)),
+  );
+}
+
+void main() {
+  test(
+    'MP4 box sizes locate the tail index only when verified by the header',
+    () {
+      final prefix = ByteData(128)
+        ..setUint32(0, 32)
+        ..setUint32(4, 0x66747970)
+        ..setUint32(32, 8)
+        ..setUint32(36, 0x66726565)
+        ..setUint32(40, 294841605)
+        ..setUint32(44, 0x6d646174);
+      final bytes = prefix.buffer.asUint8List();
+      expect(GiriRangeCache.trailingIndex(bytes, 295836667), 294841645);
+      prefix.setUint32(40, 1);
+      prefix.setUint64(48, 294841605);
+      expect(GiriRangeCache.trailingIndex(bytes, 295836667), 294841645);
+      expect(GiriRangeCache.trailingIndex(bytes, 44000), isNull);
+      prefix.setUint32(44, 0x6d6f6f76);
+      expect(GiriRangeCache.trailingIndex(bytes, 295836667), isNull);
+      prefix.setUint32(44, 0x6d646174);
+      prefix.setUint32(40, 0);
+      expect(GiriRangeCache.trailingIndex(bytes, 295836667), isNull);
+    },
+  );
+
+  late HttpServer origin;
+  late HttpServer local;
+  late GiriRangeCache session;
+  late Uri url;
+  late HttpClient client;
+  final data = List.generate(12593, (i) => i % 251);
+  final reads = <int>[];
+  final segments = <String>[];
+  var failed = false;
+  late Directory dir;
+  setUpAll(() async {
+    dir = await Directory.systemTemp.createTemp('kchan-giri-');
+    MediaCache.overrideDir = dir;
+    MediaCache.enabled = true;
+    MediaCache.autoPrefetch = true;
+    origin = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    origin.listen((req) async {
+      final out = req.response;
+      if (req.uri.path == '/root.m3u8') {
+        out.write('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000\nvod.m3u8\n');
+      } else if (req.uri.path == '/vod.m3u8') {
+        out.write('#EXTM3U\n#EXT-X-TARGETDURATION:4\n');
+        for (var i = 0; i < 40; i++) {
+          out.write('#EXTINF:4.0,\nseg$i.ts\n');
+        }
+        out.write('#EXT-X-ENDLIST\n');
+      } else if (req.uri.path.endsWith('.ts')) {
+        segments.add(req.uri.path);
+        out.contentLength = 1024;
+        out.add(data.sublist(0, 1024));
+      } else {
+        final values = req.headers.value('range')!.substring(6).split('-');
+        final start = int.parse(values[0]);
+        final end = min(int.parse(values[1]), data.length - 1);
+        reads.add(start);
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        if (start > end) {
+          out.statusCode = 416;
+        } else {
+          out.statusCode = 206;
+          out.headers.set(
+            'content-range',
+            'bytes ${failed ? start + 1 : start}-$end/${data.length}',
+          );
+          out.contentLength = end - start + 1;
+          out.add(data.sublist(start, end + 1));
+        }
+      }
+      await out.close();
+    });
+  });
+  tearDownAll(() async {
+    await origin.close(force: true);
+    await MediaCache.instance.clear();
+    if (await dir.list().isEmpty) await dir.delete();
+  });
+  setUp(() async {
+    failed = false;
+    reads.clear();
+    segments.clear();
+    client = HttpClient();
+    local = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    url = Uri.parse('http://127.0.0.1:${local.port}/range.mp4');
+    session = GiriRangeCache(
+      Uri.parse('http://127.0.0.1:${origin.port}/origin.mp4'),
+      {},
+      blockSize: 1024,
+    );
+    local.listen(session.serve);
+  });
+  tearDown(() async {
+    client.close(force: true);
+    session.close();
+    await local.close(force: true);
+  });
+
+  test(
+    'Giri direct policy excludes unrelated CDNs, playlists and init segments',
+    () {
+      expect(
+        GiriRangeCache.supports(
+          'https://ana.girigirilove.com/full.mp4?token=1',
+        ),
+        isTrue,
+      );
+      for (final url in [
+        'http://ana.girigirilove.com/1.mp4',
+        'https://notgirigirilove.com/1.mp4',
+        'https://ana.girigirilove.com/init.mp4',
+        'https://ana.girigirilove.com/1.m3u8',
+        'https://ana.girigirilove.com.evil.invalid/clip.mp4',
+      ]) {
+        expect(GiriRangeCache.supports(url), isFalse);
+      }
+    },
+  );
+  test(
+    'MP4 two-byte probe, metadata, arbitrary seeks and backtracking reuse actual bytes',
+    () async {
+      final probe = await get(client, url, '0-1');
+      expect(probe.status, 206);
+      expect(probe.range, 'bytes 0-1/12593');
+      expect(probe.bytes, [0, 1]);
+      expect(
+        (await get(client, url, '-100')).bytes,
+        data.sublist(data.length - 100),
+      );
+      expect(
+        (await get(client, url, '3180-6201')).bytes,
+        data.sublist(3180, 6202),
+      );
+      final hits = reads.length;
+      expect(
+        (await get(client, url, '3190-6099')).bytes,
+        data.sublist(3190, 6100),
+      );
+      expect((await get(client, url, '2-256')).bytes, data.sublist(2, 257));
+      expect(reads.length, hits);
+      expect((await get(client, url, '13500-')).status, 416);
+      expect((await get(client, url, '20-10')).status, 416);
+      expect((await get(client, url, '0-1', 'HEAD')).bytes, isEmpty);
+    },
+  );
+  test(
+    'MP4 duplicate simultaneous seeks share upstream and window is bounded',
+    () async {
+      final results = await Future.wait(
+        List.generate(3, (_) => get(client, url, '991-1450')),
+      );
+      expect(reads, [991]);
+      for (final result in results) {
+        expect(result.bytes, data.sublist(991, 1451));
+      }
+      expect((await get(client, url)).bytes, data);
+      expect(session.bufferedBytes, lessThanOrEqualTo(48 * 1024));
+      expect((await get(client, url, '12340-')).bytes, data.sublist(12340));
+    },
+  );
+  test(
+    'malformed upstream range redirects without storing incorrect bytes',
+    () async {
+      failed = true;
+      final result = await get(client, url, '330-450');
+      expect(result.status, 307);
+      expect(session.bufferedBytes, 0);
+    },
+  );
+  test(
+    'VOD demand at episode midpoint warms nearby segments and serves byte ranges locally',
+    () async {
+      final cache = MediaCache.instance;
+      final h = await cache.prepare(
+        'http://127.0.0.1:${origin.port}/root.m3u8',
+        {},
+        isHls: true,
+        followPlayback: true,
+      );
+      expect(h.proxied, isTrue);
+      addTearDown(() => cache.releasePlayback(h));
+      final top = Uri.parse(h.playUrl);
+      Future<List<Uri>> entries(Uri uri) async {
+        final text = utf8.decode((await get(client, uri)).bytes);
+        return text
+            .split('\n')
+            .where((x) => x.isNotEmpty && !x.startsWith('#'))
+            .map(uri.resolve)
+            .toList();
+      }
+
+      final listed = await entries((await entries(top)).first);
+      expect(listed.length, 40);
+      segments.clear();
+      expect((await get(client, listed[24])).bytes, data.sublist(0, 1024));
+      for (var i = 0; i < 60 && !segments.contains('/seg28.ts'); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(segments, containsAll(['/seg24.ts', '/seg25.ts', '/seg28.ts']));
+      expect(segments, isNot(contains('/seg0.ts')));
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      final part = await get(client, listed[25], '17-220');
+      expect(part.status, 206);
+      expect(part.range, 'bytes 17-220/1024');
+      expect(part.bytes, data.sublist(17, 221));
+      expect(segments.where((s) => s == '/seg25.ts').length, 1);
+      expect((await get(client, listed[25], '2048-')).status, 416);
+      cache.cancelReadAhead(h.playlistId);
+      await get(client, listed[4]);
+      for (var i = 0; i < 60 && !segments.contains('/seg6.ts'); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(segments, contains('/seg6.ts'));
+    },
+  );
+}

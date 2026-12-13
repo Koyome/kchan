@@ -39,8 +39,9 @@ import 'package:http/io_client.dart';
 import 'kazumi_rules.dart';
 import 'diag_log.dart' show kLog;
 import 'play_resolver.dart'
-    show gateAwareGet, hlsMediaType, isProgressiveMp4Type, jsGateHook, mediaTypeForUrl, SourcePageException;
+    show gateAwareGet, hlsMediaType, isProgressiveMp4Type, jsGateHook, mediaTypeForUrl, gateCookieFor;
 import 'source_groups.dart';
+import 'source_access.dart';
 import 'source_health.dart';
 
 /// 【v1.8.0】浏览器渲染钩子：直接复用 JS 闸门那套内核（Windows 无头 Edge CDP /
@@ -360,7 +361,8 @@ class RuleVideoSource implements VideoSource {
   @override
   bool enabled;
 
-  late final http.Client _c = _buildClient();
+  late final http.Client _c = _injectedClient ?? _buildClient();
+  final http.Client? _injectedClient;
 
   /// 默认用普通 client；规则显式允许时才对该源域名放宽证书校验。
   http.Client _buildClient() {
@@ -375,8 +377,9 @@ class RuleVideoSource implements VideoSource {
     return IOClient(inner);
   }
 
-  RuleVideoSource(this.rule, {bool? enabled})
-      : enabled = enabled ?? RuleRegistry.defaultEnabledNames.contains(rule.name);
+  RuleVideoSource(this.rule, {bool? enabled, http.Client? client})
+      : _injectedClient = client,
+        enabled = enabled ?? RuleRegistry.defaultEnabledNames.contains(rule.name);
 
   @override
   String get id => rule.name;
@@ -410,7 +413,52 @@ class RuleVideoSource implements VideoSource {
         if (rule.cookie.isNotEmpty) 'Cookie': rule.cookie,
       };
 
+  // Retain parsed titles and URLs only, never HTML or fields of the form.
+  DateTime? _verifiedSearchUntil;
+  ({String url, List<RuleSearchItem> hits, DateTime expires})? _verifiedSearch;
+  ({String url, RuleBangumiDetail detail, DateTime expires})? _verifiedDetail;
+
+  bool acceptSiteResult(SourceAccessRequired request, String html) {
+    if (request.name != name || request.action == SiteAction.signIn ||
+        !trustedSite(name, request.entry) || html.isEmpty || html.length > 3000000) {
+      return false;
+    }
+    final url = request.entry.toString();
+    if (accessForResponse(rule, url, html) != null) return false;
+    final parser = KazumiParser(rule);
+    final expires = DateTime.now().add(const Duration(seconds: 30));
+    final search = Uri.tryParse(rule.buildSearchUrl('example'));
+    if (request.entry.path == search?.path) {
+      final hits = parser.parseSearch(html).where((e) => trustedSite(name, Uri.tryParse(e.url))).toList();
+      if (hits.isEmpty) return false;
+      _verifiedSearch = (url: url, hits: hits, expires: expires);
+      // Some search forms use HttpOnly sessions. Keep the next search in
+      // the browser's own cookie store after an explicit manual verification.
+      _verifiedSearchUntil = DateTime.now().add(const Duration(minutes: 15));
+    } else {
+      final detail = parser.parseDetail(html, detailUrl: url);
+      if (detail.allEpisodes.isEmpty) return false;
+      _verifiedDetail = (url: url, detail: detail, expires: expires);
+    }
+    return true;
+  }
+
+  void _checkSite(String url, String text, {int status = 200}) {
+    final action = accessForResponse(rule, url, text, status: status);
+    if (action != null) {
+      _verifiedSearchUntil = null;
+      throw action;
+    }
+  }
+
   Future<String> _get(String url) async {
+    // The current CycAni catalog is rendered client-side. Its initial HTML
+    // contains only an empty root. Avoid fetching that same shell twice.
+    if (name.toLowerCase() == 'ciyuancheng' && trustedSite(name, Uri.tryParse(url))) {
+      final rendered = await _renderViaBrowser(url);
+      if (rendered != null) return rendered;
+      throw SourceAccessRequired(name, Uri.parse(url), SiteAction.catalog);
+    }
     // 【v2.1.19】反爬源（实测 moonci 全站 403、gpjda 直接断连）：
     // 旧实现不检查状态码，把 403/444 的错误页当正文去解析 → 永远「无命中」。
     // 现在：非 200 或正文过短 → 用浏览器内核渲染一次再解析。
@@ -421,16 +469,20 @@ class RuleVideoSource implements VideoSource {
             .get(Uri.parse(url), headers: headers)
             .timeout(_kRequestTimeout);
         final text = _decodeBody(res);
+        _checkSite(url, text, status: res.statusCode);
         if (res.statusCode < 200 || res.statusCode >= 300) {
           throw StateError('HTTP ${res.statusCode} @ $url');
         }
         return text;
       }, _headers);
+    } on SourceAccessRequired {
+      rethrow;
     } catch (e) {
       final rendered = await _renderViaBrowser(url);
       if (rendered != null) return rendered;
       rethrow;
     }
+    _checkSite(url, body);
     if (body.trim().length < 512) {
       final rendered = await _renderViaBrowser(url);
       if (rendered != null) return rendered;
@@ -446,11 +498,14 @@ class RuleVideoSource implements VideoSource {
     try {
       final html = await hook(url,
           referer: rule.referer.isNotEmpty ? rule.referer : rule.baseURL);
+      if (html != null) _checkSite(url, html);
       if (html != null && html.trim().length >= 512) {
         kLog('[源渲染] ${rule.name} 浏览器兜底成功 ${html.length}B: $url');
         return html;
       }
       kLog('[源渲染] ${rule.name} 浏览器兜底内容过短（${html?.length ?? 0}B）');
+    } on SourceAccessRequired {
+      rethrow;
     } catch (e) {
       kLog('[源渲染] ${rule.name} 浏览器兜底失败: $e');
     }
@@ -476,6 +531,10 @@ class RuleVideoSource implements VideoSource {
         e.key.toLowerCase(): renderTemplate('${e.value}', vars),
     };
 
+    if (trustedSite(name, uri)) {
+      final session = gateCookieFor?.call(uri.toString());
+      if (session != null && session.isNotEmpty) headers['Cookie'] = session;
+    }
     final method = cfg.method.toUpperCase();
     http.Response res;
     if (method == 'POST') {
@@ -505,7 +564,9 @@ class RuleVideoSource implements VideoSource {
     } else {
       res = await _c.get(uri, headers: headers).timeout(_kRequestTimeout);
     }
-    return _decodeBody(res);
+    final text = _decodeBody(res);
+    _checkSite(uri.toString(), text, status: res.statusCode);
+    return text;
   }
 
   /// 递归渲染结构化请求体里的 `@变量`（字符串值才替换，其它类型原样保留）
@@ -590,13 +651,19 @@ class RuleVideoSource implements VideoSource {
       final raw = await _apiRequest(rule.searchApiConfig.request, {'keyword': kw});
       return (hits: KazumiParser(rule).parseSearchJson(raw), kw: kw);
     }
-    final html = await _get(rule.buildSearchUrl(kw));
-    if (rule.name.toLowerCase() == 'lmm' &&
-        (html.contains('<title>搜索验证') || html.contains('<title>身份验证'))) {
-      throw const SourcePageException('路漫漫要求先在站点完成搜索验证');
+    final url = rule.buildSearchUrl(kw);
+    final verified = _verifiedSearch;
+    if (verified != null && Uri.parse(url).toString() == verified.url) {
+      _verifiedSearch = null;
+      if (DateTime.now().isBefore(verified.expires)) return (hits: verified.hits, kw: kw);
     }
+    final inBrowser = _verifiedSearchUntil?.isAfter(DateTime.now()) == true &&
+        const {'mutefun','lmm'}.contains(name.toLowerCase()) &&
+        trustedSite(name, Uri.tryParse(url));
+    final sharedResult = inBrowser ? await _renderViaBrowser(url) : null;
+    final html = sharedResult ?? await _get(url);
     var hits = KazumiParser(rule).parseSearch(html);
-    if (hits.isEmpty) {
+    if (hits.isEmpty && sharedResult == null && name.toLowerCase() != 'ciyuancheng') {
       // 【v2.1.19】反爬源（gpjda 实测直接断连/返回拦截页）：
       // 纯 HTTP 拿到 0 条时，用浏览器内核再渲染一次。
       final rendered = await _renderViaBrowser(rule.buildSearchUrl(kw));
@@ -608,7 +675,6 @@ class RuleVideoSource implements VideoSource {
     return (hits: hits, kw: kw);
   }
 
-  @override
   /// 【v2.2.0】搜索结果缓存：同一部番反复进出详情页时不再重复联网。
   ///
   /// 为什么需要：用户「点进详情 → 返回 → 再点进」是高频操作，而每条源
@@ -620,6 +686,7 @@ class RuleVideoSource implements VideoSource {
 
   static const Duration _searchCacheTtl = Duration(minutes: 10);
 
+  @override
   Future<List<SourceSearchItem>> search(String keyword, {int? categoryId}) async {
     if (!supported) {
       kLog('[源搜索] ${rule.name} 跳过：规则 api=${rule.api} 超出本客户端支持');
@@ -638,7 +705,9 @@ class RuleVideoSource implements VideoSource {
     String usedKw = keyword;
 
     // ① 并发竞速最可能命中的前 N 个变体（谁先给出非空结果就采用谁）
-    final race = variants.take(_kVariantRace).toList();
+    // Do not race several searches against the same interactive challenge.
+    final interactive = rule.antiCrawler.enabled && trustedSite(name, Uri.tryParse(homepage));
+    final race = variants.take(interactive ? 1 : _kVariantRace).toList();
     var r = await _raceFirstNonEmpty(race);
     if (r != null) {
       hits = r.hits;
@@ -647,7 +716,15 @@ class RuleVideoSource implements VideoSource {
 
     // ② 都没命中才补试剩余变体（同样并发，只在必要时发生）
     if (hits.isEmpty && variants.length > race.length) {
-      r = await _raceFirstNonEmpty(variants.skip(_kVariantRace).toList());
+      final rest = variants.skip(race.length);
+      if (interactive) {
+        for (final variant in rest) {
+          r = await _raceFirstNonEmpty([variant]);
+          if (r != null) break;
+        }
+      } else {
+        r = await _raceFirstNonEmpty(rest.toList());
+      }
       if (r != null) {
         hits = r.hits;
         usedKw = r.kw;
@@ -695,6 +772,8 @@ class RuleVideoSource implements VideoSource {
             completer.complete(r);
             return;
           }
+        } on SourceAccessRequired catch (access) {
+          if (!completer.isCompleted) completer.completeError(access);
         } catch (e) {
           kLog('[源搜索] ${rule.name} kw="$kw" 异常: ${e.toString().split('\n').first}');
         } finally {
@@ -749,21 +828,31 @@ class RuleVideoSource implements VideoSource {
               rule.chapterApiConfig.request, {'source': detailUrl});
           detail = parser.parseDetailJson(raw, source: detailUrl);
         } else {
+          final verified = _verifiedDetail;
+          if (verified != null && Uri.parse(detailUrl).toString() == verified.url) {
+            _verifiedDetail = null;
+            if (DateTime.now().isBefore(verified.expires)) {
+              detail = verified.detail;
+              break;
+            }
+          }
           final html = await _get(detailUrl);
-          detail = parser.parseDetail(html);
+          detail = parser.parseDetail(html, detailUrl: detailUrl);
           kLog('[源详情] ${rule.name} HTML ${html.length}B → 解析到 '
               '${detail.allEpisodes.length} 集');
-          if (detail.allEpisodes.isEmpty) {
+          if (detail.allEpisodes.isEmpty && name.toLowerCase() != 'ciyuancheng') {
             // 反爬源常常返回「200 但无内容」的占位页 → 浏览器渲染再试一次
             final rendered = await _renderViaBrowser(detailUrl);
             if (rendered != null) {
-              final d2 = parser.parseDetail(rendered);
+              final d2 = parser.parseDetail(rendered, detailUrl: detailUrl);
               kLog('[源详情] ${rule.name} 浏览器渲染 ${rendered.length}B → '
                   '${d2.allEpisodes.length} 集');
               if (d2.allEpisodes.isNotEmpty) detail = d2;
             }
           }
         }
+      } on SourceAccessRequired {
+        rethrow;
       } catch (e) {
         failures++;
         lastError = e;
@@ -964,5 +1053,6 @@ class AggregatedSource {
   final VideoSource source;
   final SourceBangumi bangumi;
   final String? error;
-  const AggregatedSource({required this.source, required this.bangumi, this.error});
+  final SourceAccessRequired? access;
+  const AggregatedSource({required this.source, required this.bangumi, this.error, this.access});
 }

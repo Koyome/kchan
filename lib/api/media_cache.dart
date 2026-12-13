@@ -49,6 +49,7 @@ import 'package:crypto/crypto.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'ad_detect.dart';
+import 'giri_range_cache.dart';
 import 'hls_ad_signals.dart';
 import 'hls_transport_ads.dart';
 import 'ad_probe.dart';
@@ -139,6 +140,91 @@ class MediaCache {
 
   /// 播放列表就绪后是否自动高并发预取（测试里可关掉）
   static bool autoPrefetch = true;
+
+  final _progressive = <String, GiriRangeCache>{};
+  final _followRoots = <String>{};
+  final _followChildren = <String, String>{};
+  final _followVod = <String>{};
+  HttpClient? _segmentClient;
+  HttpClient? _warmClient;
+  String? _warmOwner;
+  int _anchor = -1;
+  int _nextWarm = 0;
+  int _activeWarm = 0;
+  int _windowBytes = 0;
+
+  void releasePlayback(MediaCacheHandle? handle) {
+    if (handle == null) return;
+    _progressive.remove(handle.playUrl)?.close();
+    final root = handle.playlistId;
+    if (root == null || !_followRoots.remove(root)) return;
+    if (_warmOwner == root || _followChildren[_warmOwner] == root) _stopWindow();
+    _followVod.removeWhere((id) => id == root || _followChildren[id] == root);
+    _followChildren.removeWhere((_, v) => v == root);
+    if (_followRoots.isEmpty) {
+      _segmentClient?.close();
+      _segmentClient = null;
+    }
+  }
+
+  void cancelReadAhead(String? root) {
+    if (root != null && (_warmOwner == root || _followChildren[_warmOwner] == root)) {
+      _stopWindow();
+    }
+  }
+
+  void _stopWindow() {
+    _warmClient?.close(force: true);
+    _warmClient = null;
+    _warmOwner = null;
+    _nextWarm = _activeWarm = _windowBytes = 0;
+    _anchor = -1;
+  }
+
+  // Advance on player requests, never on a timer or UI percentage. Only
+  // post-filter VOD segments participate, including a resolved master variant.
+  void _followDemand(_Target target) {
+    if (!autoPrefetch || !enabled || _clearing != null) return;
+    for (final owner in target.owners) {
+      if (!_followVod.contains(owner)) continue;
+      final segments = _playlistSegs[owner];
+      if (segments == null) continue;
+      final at = segments.indexWhere((s) => s.targetId == target.id);
+      if (at < 0) continue;
+      if (_warmOwner != owner || at < _anchor - 1 || at > _anchor + 5) {
+        _stopWindow();
+        _warmClient = HttpClient()
+          ..maxConnectionsPerHost = 2
+          ..connectionTimeout = const Duration(seconds: 7);
+        _warmOwner = owner;
+      }
+      if (at <= _anchor) return;
+      _anchor = at;
+      _nextWarm = max(at + 1, _nextWarm);
+      _windowBytes = 0;
+      _fillWindow(_warmClient!, segments);
+      return;
+    }
+  }
+
+  void _fillWindow(HttpClient client, List<_Seg> segments) {
+    if (!identical(client, _warmClient) || _clearing != null || !enabled || !autoPrefetch) return;
+    while (_activeWarm < 2 && _nextWarm < segments.length &&
+        _nextWarm <= _anchor + 4 && _windowBytes < 16 * 1024 * 1024 &&
+        segments[_nextWarm].startMs - segments[_anchor].endMs < 20000) {
+      final seg = segments[_nextWarm++];
+      final next = _targets[seg.targetId];
+      if (next == null || _have.contains(seg.fileName) || _inflight.contains(seg.fileName)) continue;
+      _activeWarm++;
+      unawaited(_downloadOne(client, next.url, next.headers, seg.fileName,
+          byteLimit: 8 * 1024 * 1024).then((n) {
+        if (!identical(client, _warmClient)) return;
+        _activeWarm--;
+        _windowBytes += n;
+        if (identical(segments, _playlistSegs[_warmOwner])) _fillWindow(client, segments);
+      }));
+    }
+  }
 
   /// 自动播放缓存超出上限时按最久未使用淘汰。
   static const int capBytes = 512 * 1024 * 1024;
@@ -515,6 +601,7 @@ class MediaCache {
     Map<String, String> headers, {
     bool isHls = false,
     bool isMp4 = false,
+    bool followPlayback = false,
     String? adLabel,
   }) async {
     if (!enabled) {
@@ -535,14 +622,13 @@ class MediaCache {
     }
     try {
       // ═══════════════════════════════════════════════════════════════
-      // mp4：**不接管播放**，改成「后台整片缓存 + 命中后播本地文件」
+      // MP4 优先复用完整文件。仅 Giri 的专用 CDN 开启按需分块，其余保持直连。
       //
       // 实测（7sefun）：mp4 的 moov 在文件末尾，播放器要发 3~4 个 Range
       // 请求（读头→跳尾读 moov→跳回首帧）。把这条路也套一层本地代理，
       // 每个请求都要重新跟一次 302，反而把首帧从 3.7s 拖到 14s。
       //
-      // 所以：播放直连（播放页自己跟 302；`seekable=1` 让 mpv 敢跳尾），
-      // 缓存改由后台整片下载完成 —— 第二次播放直接播本地文件，秒开且完全不回源。
+      // Giri 的分块客户端复用连接，发现重定向或不支持范围请求就退回直连。
       // ═══════════════════════════════════════════════════════════════
       if (!playlistish) {
         final key = _fileNameFor(url);
@@ -554,6 +640,13 @@ class MediaCache {
             directUrl: url,
             fileCacheKey: key,
           );
+        }
+        if (followPlayback && isMp4 && GiriRangeCache.supports(url)) {
+          final random = Random.secure();
+          final token = base64Url.encode(List.generate(18, (_) => random.nextInt(256)));
+          final local = 'http://127.0.0.1:$_port/giri/$token.mp4';
+          _progressive[local] = GiriRangeCache(Uri.parse(url), headers);
+          return MediaCacheHandle(playUrl: local, directUrl: url, proxied: true);
         }
         return MediaCacheHandle(
           playUrl: url,
@@ -569,8 +662,17 @@ class MediaCache {
       // 两次都失败才认为代理不可用 —— 因为「代理不可用 = 广告拦不住」。
       for (var attempt = 0; attempt < 2; attempt++) {
         final pid = _register(url, headers, playlist: true, adLabel: adLabel);
+        if (followPlayback) _followRoots.add(pid);
         final proxied = '$baseLocalUrl${_playlistPath(pid)}';
-        final ok = await _selfCheck(proxied);
+        var ok = false;
+        try {
+          ok = await _selfCheck(proxied);
+        } finally {
+          if (!ok && followPlayback) {
+            releasePlayback(MediaCacheHandle(
+                playUrl: proxied, directUrl: url, playlistId: pid));
+          }
+        }
         if (ok) {
           return MediaCacheHandle(
             playUrl: proxied,
@@ -734,6 +836,16 @@ class MediaCache {
         return;
       }
       final kind = segs[0];
+      if (kind == 'giri') {
+        final session = _progressive['http://127.0.0.1:$_port${req.uri.path}'];
+        if (session == null || !const {'GET','HEAD'}.contains(req.method)) {
+          res.statusCode = HttpStatus.gone;
+          await res.close();
+        } else {
+          await session.serve(req);
+        }
+        return;
+      }
       final id = segs[1];
       final t = _targets[id];
       if (t == null) {
@@ -1237,6 +1349,8 @@ class MediaCache {
       final id = _register(abs, owner.headers, playlist: isSub,
           adLabel: isSub ? owner.adLabel : null, allowMediaCuts: !isSub || allowChildCuts);
       _targets[id]?.owners.add(owner.id);
+      final root = _followRoots.contains(owner.id) ? owner.id : _followChildren[owner.id];
+      if (root != null && _targets[id]?.playlist == true) _followChildren[id] = root;
       if (isSub) {
         _childOf[owner.id] = id;
         traceChildren?.add(id);
@@ -1264,8 +1378,15 @@ class MediaCache {
     final discCount = mediaSegs.where((s) => s.disc).length;
     kLog('[广告] 播放列表体检：共 ${mediaSegs.length} 片 / DISCONTINUITY $discCount 处'
         '${droppedSec > 0 ? " / 剔除 ${droppedSec}s → 剩 ${kept.length} 片" : " / 未发现广告块"}');
-    // 播放列表已就绪 → 立刻开始高并发预取
-    _maybeStartPrefetch(owner.id, isVod: isVod);
+    if (_followRoots.contains(owner.id) || _followChildren.containsKey(owner.id)) {
+      if (isVod && kept.isNotEmpty && !text.contains('#EXT-X-BYTERANGE')) {
+        _followVod.add(owner.id);
+      } else {
+        _followVod.remove(owner.id);
+      }
+    } else {
+      _maybeStartPrefetch(owner.id, isVod: isVod);
+    }
     return (body: out.join('\n'), removal: adRemoval);
   }
 
@@ -1294,6 +1415,8 @@ class MediaCache {
       final id = _register(abs, owner.headers, playlist: playlist,
           adLabel: playlist ? owner.adLabel : null);
       _targets[id]?.owners.add(owner.id);
+      final root = _followRoots.contains(owner.id) ? owner.id : _followChildren[owner.id];
+      if (root != null && _targets[id]?.playlist == true) _followChildren[id] = root;
       final path = playlist
           ? _playlistPath(id)
           : _segmentPath(id, abs,
@@ -1343,24 +1466,40 @@ class MediaCache {
         .hasMatch(range);
     final hasRange = !openEnded;
 
-    if (!hasRange && _have.contains(name) && await f.exists()) {
-      try {
-        final len = await f.length();
-        final res = req.response;
-        res.headers.contentType =
-            _contentTypeFor(t.url);
-        res.headers.set('Access-Control-Allow-Origin', '*');
-        res.headers.set('Accept-Ranges', 'bytes');
-        res.contentLength = len;
-        await res.addStream(f.openRead());
-        await res.close();
-        // 命中磁盘也要更新 LRU（否则热门分片会被冷落淘汰）
+    final single = hasRange && !range.contains(',') ? _parseRange(range) : null;
+    if (!hasRange || single != null) {
+      if (req.method != 'HEAD') _followDemand(t);
+      if (_have.contains(name) && await f.exists()) {
         try {
-          await f.setLastModified(DateTime.now());
-        } catch (_) {}
-        return;
-      } catch (e) {
-        kLog('[缓存] 读分片失败（回源重试）: $e');
+          final len = await f.length();
+          final start = single?.start ?? 0;
+          final end = min(single?.end ?? len - 1, len - 1);
+          final res = req.response;
+          res.headers.contentType = _contentTypeFor(t.url);
+          res.headers.set('Access-Control-Allow-Origin', '*');
+          res.headers.set('Accept-Ranges', 'bytes');
+          if (start > end) {
+            res.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+            res.headers.set('Content-Range', 'bytes */$len');
+          } else {
+            if (single != null) {
+              res.statusCode = HttpStatus.partialContent;
+              res.headers.set('Content-Range', 'bytes $start-$end/$len');
+            }
+            res.contentLength = end - start + 1;
+            if (req.method != 'HEAD') await res.addStream(f.openRead(start, end + 1));
+          }
+          await res.close();
+          try { await f.setLastModified(DateTime.now()); } catch (_) {}
+          return;
+        } catch (_) {
+          // A concurrent eviction can remove the file between exists and open.
+          if (await f.exists()) {
+            try { await req.response.close(); } catch (_) {}
+            return;
+          }
+          _have.remove(name);
+        }
       }
     }
     await _proxySegment(req, t, f, hasRange: hasRange, range: hasRange ? range : null);
@@ -1377,7 +1516,7 @@ class MediaCache {
 
   static ({int start, int? end})? _parseRange(String? h) {
     if (h == null) return null;
-    final m = RegExp(r'bytes\s*=\s*(\d+)\s*-\s*(\d*)', caseSensitive: false)
+    final m = RegExp(r'^\s*bytes\s*=\s*(\d+)\s*-\s*(\d*)\s*$', caseSensitive: false)
         .firstMatch(h);
     if (m == null) return null;
     final s = int.tryParse(m.group(1) ?? '');
@@ -1618,8 +1757,11 @@ class MediaCache {
   Future<void> _proxySegment(
       HttpRequest req, _Target t, File f,
       {required bool hasRange, String? range}) async {
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 12);
+    final pooled = t.owners.any(_followVod.contains);
+    final client = pooled ? (_segmentClient ??= HttpClient()
+      ..idleTimeout = const Duration(seconds: 20)
+      ..connectionTimeout = const Duration(seconds: 10)) :
+        (HttpClient()..connectionTimeout = const Duration(seconds: 12));
     final name = _baseName(f.path);
     File? tmp;
     IOSink? sink;
@@ -1651,7 +1793,7 @@ class MediaCache {
       // 只有「完整 200 响应」才写盘；Range 请求不缓存（避免存半截文件）
       ownsCacheWrite = epoch == _segmentEpoch && _clearing == null &&
           resp.statusCode == 200 &&
-          !hasRange && cl != 0 && !_have.contains(name) && _inflight.add(name);
+          req.method != 'HEAD' && !hasRange && cl != 0 && !_have.contains(name) && _inflight.add(name);
       var cacheable = ownsCacheWrite;
       if (_segDiag < 5) {
         _segDiag++;
@@ -1707,7 +1849,7 @@ class MediaCache {
         if (tmp != null && await tmp.exists()) await tmp.delete();
       } catch (_) {}
       if (ownsCacheWrite) _endSegmentWrite(name);
-      client.close(force: true);
+      if (!pooled) client.close(force: true);
     }
   }
 
@@ -2193,7 +2335,7 @@ class MediaCache {
   }
 
   Future<int> _downloadOne(HttpClient client, String url,
-      Map<String, String> headers, String name) async {
+      Map<String, String> headers, String name, {int byteLimit = capBytes}) async {
     if (_clearing != null || _have.contains(name) || !_inflight.add(name)) return 0;
     final epoch = _segmentEpoch;
     File? tmp;
@@ -2203,18 +2345,26 @@ class MediaCache {
       final req = await client.getUrl(Uri.parse(url));
       headers.forEach((k, v) => req.headers.set(k, v));
       final resp = await req.close().timeout(const Duration(seconds: 20));
-      if (resp.statusCode != 200) return 0;
+      if (resp.statusCode != 200 || resp.contentLength > byteLimit ||
+          resp.headers.contentType?.mimeType == 'text/html') {
+        await resp.listen((_) {}).cancel();
+        return 0;
+      }
       final d = _dir;
       if (d == null || epoch != _segmentEpoch) return 0;
       tmp = File('${d.path}/tmp-$name-${DateTime.now().microsecondsSinceEpoch}');
       sink = tmp.openWrite();
-      await sink.addStream(resp.map((chunk) {
+      await sink.addStream(resp.timeout(const Duration(seconds: 15)).map((chunk) {
         wrote += chunk.length;
+        if (wrote > byteLimit) throw const FileSystemException('Segment too large');
         return chunk;
       }));
       await sink.close();
       sink = null;
-      if (epoch != _segmentEpoch || !await _commit(tmp, File('${d.path}/$name'))) return 0;
+      if (wrote == 0 || (resp.contentLength > 0 && wrote != resp.contentLength) ||
+          epoch != _segmentEpoch || !await _commit(tmp, File('${d.path}/$name'))) {
+        return 0;
+      }
       tmp = null;
       return wrote;
     } catch (_) {
@@ -2240,6 +2390,17 @@ class MediaCache {
     // Invalidate older downloads, then let local writers close without
     // making the settings screen wait for a slow upstream response.
     _segmentEpoch++;
+    _stopWindow();
+    _segmentClient?.close();
+    _segmentClient = null;
+    for (final session in _progressive.values) {
+      session.close();
+    }
+    _progressive.clear();
+    _followRoots.clear();
+    _followChildren.clear();
+    _followVod.clear();
+    _childOf.clear();
     if (_inflight.isNotEmpty) {
       final drained = _writesDrained = Completer<void>();
       await drained.future.timeout(const Duration(milliseconds: 500), onTimeout: () {});

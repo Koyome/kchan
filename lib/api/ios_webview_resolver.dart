@@ -127,7 +127,7 @@ class IosWebViewResolver implements WebViewResolver {
         }
       }
       if (error.code == 'source_login_required') {
-        throw const SourcePageException(milimiliSignInMessage);
+        throw SourcePageException(loginMessage(url));
       }
       if (error.code == 'source_http_error') {
         throw SourcePageException(error.message ?? '播放页返回错误',
@@ -278,7 +278,7 @@ class IosWebViewResolver implements WebViewResolver {
             'timeoutMs': timeout.inMilliseconds,
             'adUrlMarkers': playbackAdUrlMarkers,
             'adHosts': playbackAdHosts,
-            if (isMilimiliWatchPage(url)) 'signInProbe': milimiliSignInVisible,
+            if (loginSiteForEpisode(url) != null) 'signInProbe': loginProbe(url),
             'startScript': [
               if (sefun) sefunMediaScript,
               xfdmWebPlaybackScript,

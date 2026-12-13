@@ -373,23 +373,23 @@
     "referer": ""
   },
   {
-    "deprecated": true,
+    "deprecated": false,
     "api": "6",
     "type": "anime",
     "name": "ciyuancheng",
-    "version": "2.0",
+    "version": "2.1",
     "muliSources": true,
     "useWebview": true,
     "useNativePlayer": true,
     "usePost": false,
     "userAgent": "",
     "baseURL": "https://www.cycani.org/",
-    "searchURL": "https://www.cycani.org/search.html?wd=@keyword",
-    "searchList": "//div[@class='vod-detail style-detail cor4 search-list']",
-    "searchName": "//div/div[2]/a/h3",
-    "searchResult": "//div/div[2]/a",
-    "chapterRoads": "//ul[@class='anthology-list-play size']",
-    "chapterResult": "//li/a",
+    "searchURL": "https://www.cycani.org/category?q=@keyword",
+    "searchList": "//a[contains(@href,'/anime/')]",
+    "searchName": ".//div[contains(@class,'line-clamp-2')]",
+    "searchResult": ".",
+    "chapterRoads": "//body",
+    "chapterResult": ".//a[contains(@href,'/play/')]",
     "antiCrawlerConfig": {
       "enabled": true,
       "captchaType": 1,
@@ -399,7 +399,9 @@
     },
     "useLegacyParser": false,
     "adBlocker": false,
-    "referer": ""
+    "referer": "https://www.cycani.org/",
+    "searchMode": "xpath",
+    "chapterMode": "xpath"
   },
   {
     "deprecated": true,
@@ -1354,7 +1356,7 @@
     "api": "9",
     "type": "anime",
     "name": "mutefun",
-    "version": "1.4",
+    "version": "1.5",
     "muliSources": true,
     "useWebview": true,
     "useNativePlayer": true,
@@ -1362,29 +1364,23 @@
     "useLegacyParser": false,
     "adBlocker": false,
     "userAgent": "",
-    "baseURL": "https://www.2kdm.com/voddetail/",
-    "searchMode": "api",
+    "baseURL": "https://www.mutedm.com/",
+    "searchMode": "xpath",
     "chapterMode": "xpath",
-    "searchApiConfig": {
-      "request": {
-        "method": "GET",
-        "url": "https://www.2kdm.com/index.php/ajax/suggest",
-        "query": {
-          "mid": "1",
-          "wd": "@keyword"
-        }
-      },
-      "listPath": "$.list[*]",
-      "namePath": "$.name",
-      "sourcePath": "$.id"
-    },
-    "searchURL": "",
-    "searchList": "",
-    "searchName": "",
-    "searchResult": "",
-    "chapterRoads": "//div[contains(@class,'module-play-list-content')]",
-    "chapterResult": ".//a[contains(@class,'module-play-list-link')]",
-    "referer": ""
+    "searchURL": "https://www.mutedm.com/search?q=@keyword",
+    "searchList": "//a[contains(@href,'/video/')]",
+    "searchName": ".//span[contains(@class,'video-card-title')]",
+    "searchResult": ".",
+    "chapterRoads": "//div[contains(@class,'episode-list')]",
+    "chapterResult": ".//a[contains(@href,'/play/')]",
+    "referer": "https://www.mutedm.com/",
+    "deprecated": false,
+    "antiCrawlerConfig": {
+      "enabled": true,
+      "captchaType": 1,
+      "captchaDetectValue": "action=\"https://www.mutedm.com/captcha/verify\"",
+      "captchaDetectType": 1
+    }
   },
   {
     "deprecated": true,

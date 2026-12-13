@@ -35,6 +35,8 @@ import 'playback_source_order.dart';
 import 'ad_removal.dart';
 import 'xfdm_web_playback.dart';
 import 'giri_playback.dart';
+import 'source_access.dart' show trustedSite, milimiliSignInMessage;
+export 'source_access.dart' show milimiliSignInMessage;
 import 'sefun_playback.dart';
 
 /// JS 反爬闸门钩子（由 Flutter 侧 js_gate.dart 注入）。
@@ -241,13 +243,32 @@ class SourcePageException extends ResolveException {
   final int? statusCode;
 }
 
-const milimiliSignInMessage = 'MiliMili 要求登录后观看';
 
 bool isMilimiliWatchPage(String url) {
   final page = Uri.tryParse(url);
-  return const {'milimili.moe', 'www.milimili.moe'}.contains(page?.host) &&
+  return trustedSite('milimili', page) &&
       page?.path == '/watch';
 }
+
+String? loginSiteForEpisode(String url) {
+  if (isMilimiliWatchPage(url)) return 'milimili';
+  final uri = Uri.tryParse(url);
+  if (trustedSite('ciyuancheng', uri) &&
+      RegExp(r'^/anime/\d+/play/\d+/?$').hasMatch(uri!.path)) return 'ciyuancheng';
+  return null;
+}
+
+String loginMessage(String url) => loginSiteForEpisode(url) == 'ciyuancheng'
+    ? '次元城需要登录。请到「我的 → 设置 → 播放线路 → 线路大类」，点击 ciyuancheng 的网址登录，完成后重试。'
+    : milimiliSignInMessage;
+
+String loginProbe(String url) => loginSiteForEpisode(url) == 'ciyuancheng'
+    ? r'''(() => {
+      const text = document.body?.innerText || '';
+      return text.includes('登录后观看') &&
+          (text.includes('请先登录账户') || text.includes('播放地址需要验证登录状态'));
+    })()'''
+    : milimiliSignInVisible;
 
 const milimiliSignInVisible = r"""(() => {
   const gate = document.querySelector('.player-login-gate');
@@ -1578,7 +1599,9 @@ class PlayResolver {
     final apiChapterSpa =
         rule.usesApiChapter && !rule.chapterApiConfig.request.isEmpty;
     final lmm = rule.name.toLowerCase() == 'lmm' && isLmmEpisodePage(episodeUrl);
-    if (apiChapterSpa || lmm || isXfdmPlayPage(episodeUrl) ||
+    final catalogPlayer = const {'ciyuancheng', 'mutefun'}.contains(rule.name.toLowerCase()) &&
+        trustedSite(rule.name, Uri.tryParse(episodeUrl)) && Uri.parse(episodeUrl).path.contains('/play/');
+    if (apiChapterSpa || catalogPlayer || lmm || isXfdmPlayPage(episodeUrl) ||
         (giri && isGiriPlayerPage(episodeUrl)) ||
         (rule.name == '7sefun' && isSefunEpisode(episodeUrl))) {
       kLog('[Resolver] 直接加载当前集播放器');

@@ -24,6 +24,7 @@ import '../api/super_resolution.dart';
 import '../api/system_proxy.dart';
 import '../api/video_sources.dart';
 import '../store/local_store.dart';
+import '../widgets/playback_levels.dart';
 import '../theme.dart';
 import '../widgets/app_logo.dart';
 import '../widgets/loading.dart';
@@ -527,6 +528,11 @@ class _SettingsPageState extends State<SettingsPage> {
 
             if (section == null || section == _SettingsSection.playback) ...[
               if (!useMobilePresentation) K.sectionLabel('播放', cs.onSurface),
+              if (useMobilePresentation)
+                const ExpansionTile(
+                  title: Text('亮度与音量', style: TextStyle(fontSize: 14)),
+                  children: [PlaybackLevels()],
+                ),
               SwitchListTile(
                 title: Text(useMobilePresentation || Platform.isWindows ? '自动连播' : '播完自动标记已看',
                     style: const TextStyle(fontSize: 14)),
@@ -1550,15 +1556,22 @@ class _SettingsPageState extends State<SettingsPage> {
                   ],
                 ),
                 const SizedBox(height: 1),
-                Text(
-                  s.homepage,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                      fontFamily: K.monoFamily,
-                      fontFamilyFallback: K.monoFallback,
-                      fontSize: 9.5,
-                      color: cs.onSurfaceVariant),
+                InkWell(
+                  onTap: access == null ? null : () => openSourceAccess(context, s.name, s.homepage),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 5),
+                    child: Text(
+                      s.homepage,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                          fontFamily: K.monoFamily,
+                          fontFamilyFallback: K.monoFallback,
+                          fontSize: access == null ? 9.5 : 11,
+                          decoration: access == null ? null : TextDecoration.underline,
+                          color: access == null ? cs.onSurfaceVariant : cs.primary),
+                    ),
+                  ),
                 ),
               ],
             ),
