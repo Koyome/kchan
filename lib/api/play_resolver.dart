@@ -461,12 +461,17 @@ String? mediaTypeForUrl(String url, {String? type}) {
 bool isProgressiveMp4Type(String? type) =>
     const {'video/mp4', 'video/x-m4v', 'video/quicktime'}.contains(type);
 
-/// Media paths and signed query values can both contain an extra escape layer.
+/// Media paths and signed query values can both contain an extra escape layer
+/// or unescaped UTF-8 path segments (e.g. Cloudflare R2 rejects raw non-ASCII
+/// request lines with HTTP 400).
 String normalizeMediaUrl(String url) {
   if (!url.startsWith('http')) return url;
   final fixed = url.replaceAllMapped(RegExp(r'%25[0-9A-Fa-f]{2}'),
     (match) => '%${match[0]!.substring(3)}');
-  return Uri.tryParse(fixed) == null ? url : fixed;
+  final parsed = Uri.tryParse(fixed);
+  if (parsed == null) return url;
+  final needsAscii = fixed.codeUnits.any((c) => c > 0x7E || c <= 0x20);
+  return needsAscii ? parsed.toString() : fixed;
 }
 
 
@@ -543,6 +548,72 @@ class DirectHttpResolver {
     } finally {
       abort.complete();
     }
+  }
+
+  /// Extract direct media URL from MuteFun's inline `window.MXPRO_DPLAYER_CONFIG`.
+  static String? parseMuteFunDplayerUrl(String html, String pageUrl) {
+    final cfg = RegExp(
+      r'''MXPRO_DPLAYER_CONFIG\s*=\s*\{(.*?)\}''',
+      caseSensitive: false,
+      dotAll: true,
+    ).firstMatch(html);
+    if (cfg == null) return null;
+    final src = RegExp(
+      r'''["']?source["']?\s*:\s*"((?:\\.|[^"\\])+)"''',
+      caseSensitive: false,
+    ).firstMatch(cfg.group(1)!);
+    if (src == null) return null;
+    String decoded;
+    try {
+      decoded = jsonDecode('"${src.group(1)!}"') as String;
+    } catch (_) {
+      decoded = src.group(1)!.replaceAll(r'\/', '/');
+    }
+    decoded = decoded.trim();
+    if (decoded.isEmpty) return null;
+    final resolved = decoded.startsWith('//')
+        ? 'https:$decoded'
+        : (decoded.startsWith('http://') || decoded.startsWith('https://'))
+            ? decoded
+            : Uri.tryParse(pageUrl)?.resolve(decoded).toString() ?? '';
+    final normalized = normalizeMediaUrl(resolved);
+    final uri = Uri.tryParse(normalized);
+    if (uri == null ||
+        !const {'http', 'https'}.contains(uri.scheme) ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty) {
+      return null;
+    }
+    return normalized;
+  }
+
+  /// Fast HTTP resolve for MuteFun play pages before falling back to WebView.
+  Future<ResolvedStream?> tryResolveMuteFun(
+    String episodeUrl,
+    String referer, {
+    String cookie = '',
+  }) async {
+    final html = await _loadIosPlayerPage(
+      episodeUrl,
+      referer,
+      timeout: const Duration(seconds: 7),
+      cookie: cookie,
+    );
+    if (html.isEmpty) return null;
+    final url = parseMuteFunDplayerUrl(html, episodeUrl);
+    if (url == null || url.isEmpty) return null;
+    final type = mediaTypeForUrl(url) ?? 'video/mp4';
+    if (looksLikeAdUrl(url, type: type)) return null;
+    return ResolvedStream(
+      url: url,
+      type: type,
+      headers: {
+        if (referer.isNotEmpty) 'Referer': referer,
+        'User-Agent': _uaDesktop,
+      },
+      via: 'MuteFun 播放配置',
+      manualPageUrl: episodeUrl,
+    );
   }
 
   /// 从 HTML 里抓 `player_aaaa` / `player_xxx` 之类的播放器配置 JSON。
@@ -1601,6 +1672,21 @@ class PlayResolver {
     final lmm = rule.name.toLowerCase() == 'lmm' && isLmmEpisodePage(episodeUrl);
     final catalogPlayer = const {'ciyuancheng', 'mutefun'}.contains(rule.name.toLowerCase()) &&
         trustedSite(rule.name, Uri.tryParse(episodeUrl)) && Uri.parse(episodeUrl).path.contains('/play/');
+    if (rule.name.toLowerCase() == 'mutefun' && catalogPlayer && !refreshDownload) {
+      try {
+        final directMute = await _http.tryResolveMuteFun(
+          episodeUrl,
+          referer,
+          cookie: rule.cookie,
+        );
+        if (!_cancelled && directMute != null && !directMute.isEmpty) {
+          kLog('[Resolver] MuteFun 直取命中: ${Uri.tryParse(directMute.url)?.host}');
+          return directMute;
+        }
+      } catch (e) {
+        kLog('[Resolver] MuteFun 直取异常，回退 WebView: $e');
+      }
+    }
     if (apiChapterSpa || catalogPlayer || lmm || isXfdmPlayPage(episodeUrl) ||
         (giri && isGiriPlayerPage(episodeUrl)) ||
         (rule.name == '7sefun' && isSefunEpisode(episodeUrl))) {

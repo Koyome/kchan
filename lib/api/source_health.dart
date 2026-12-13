@@ -82,12 +82,9 @@ class SourceHealth {
     return s.lastOkMs > 0 ? s.lastOkMs : null;
   }
 
-  /// 【v2.2.2】用户指定的线路优先级（越小越前）。
-  ///
-  /// 需求：moonci 第一、DM84 最后；只有「线路在线」时才比较优先级
-  ///（连续失败 2 次的源仍然会被 sortScore 打到 1<<30，排在最后）。
+  /// 【v2.3.5】线路优先级（越小越前）：取消 moonci/xfdmnext 硬编码优先，
+  /// 按实际健康分与集数自然排序；DM84 保持靠后。
   static const Map<String, int> preferred = {
-    'moonci': 0,
     'akianime': 5,
     'MXdm': 10,
     'sorani': 20,
@@ -99,9 +96,8 @@ class SourceHealth {
 
   static int priorityRank(String name) => preferred[name] ?? 80;
 
-  /// 这两条启用时始终先探测，健康度仍决定其余线路的顺序。
+  /// AGE 启用时先探测，健康度决定其余线路顺序（不再单独置顶 xfdmnext）。
   static int probePriority(String name) => switch (name.toLowerCase()) {
-        'xfdmnext' => 0,
         'age' => 1,
         _ => 2,
       };

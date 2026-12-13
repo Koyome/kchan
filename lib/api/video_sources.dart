@@ -1204,7 +1204,7 @@ class SourceRegistry {
     // 【v2.2.2 · 用户要求】moonci 第一、DM84 最后；
     // anime7 / akianime 已实测可解析（搜索/详情 XPath 均命中），排在 DM84 之前。
     // xigua 撤掉（429 限流 + 23 秒解析 + 子列表分片问题）。
-    'moonci', 'akianime', 'MXdm', 'sorani', 'FQDM', 'ezdmw', 'gpjda', 'DM84',
+    'akianime', 'MXdm', 'sorani', 'FQDM', 'ezdmw', 'gpjda', 'DM84',
     'aafun', 'mgnacg',
   ];
 

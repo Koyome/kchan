@@ -109,6 +109,12 @@ abstract class VideoHandle implements Listenable {
 
   Future<void> dispose();
 
+  static String _asciiSafeUrl(String url) {
+    if (!url.startsWith('http')) return url;
+    if (!url.codeUnits.any((c) => c > 0x7E || c <= 0x20)) return url;
+    return Uri.tryParse(url)?.toString() ?? url;
+  }
+
   /// 创建并完成初始化（失败抛异常，调用方决定是否回落）
   static Future<VideoHandle> network(
     String url, {
@@ -119,8 +125,10 @@ abstract class VideoHandle implements Listenable {
     bool requireMediaKit = false,
     bool requireNative = false,
     bool startPaused = false,
+    bool preferCopyHwdec = false,
     String? firstVideoSegment,
   }) async {
+    url = _asciiSafeUrl(url);
     // 【诊断】`KCHAN_FORCE_FVP=1` 强制走 fvp 后端。
     // 用途：区分「渲染管线问题」与「某个后端的问题」——
     // 实测 Windows 上出现「控制条正常但视频区透明/全黑」，
@@ -166,7 +174,12 @@ abstract class VideoHandle implements Listenable {
     if (forceFvp) {
       kLog('[播放器] KCHAN_FORCE_FVP=1 → 强制使用 fvp 后端');
     } else if (mediaKitReady && !(Platform.isIOS && preferAvPlayer)) {
-      final handle = MediaKitHandle(url, headers, diskCachedHls: diskCachedHls);
+      final handle = MediaKitHandle(
+        url,
+        headers,
+        diskCachedHls: diskCachedHls,
+        preferCopyHwdec: preferCopyHwdec,
+      );
       try {
         await handle._init(firstVideoSegment: firstVideoSegment, startPaused: startPaused);
         kLog('[播放器] 使用 media-kit(libmpv) 后端');
@@ -203,9 +216,14 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
     }
   }
 
-  MediaKitHandle(this._url, this._headers, {bool diskCachedHls = false})
-      : _bufferBytes = playerBufferBytesFor(diskCachedHls: diskCachedHls);
+  MediaKitHandle(
+    this._url,
+    this._headers, {
+    bool diskCachedHls = false,
+    this.preferCopyHwdec = false,
+  }) : _bufferBytes = playerBufferBytesFor(diskCachedHls: diskCachedHls);
   final int _bufferBytes;
+  final bool preferCopyHwdec;
 
   final String _url;
   final Map<String, String> _headers;
@@ -431,7 +449,9 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
     // 2 倍速解码输出翻倍时拷贝带宽不够 → 掉帧、一卡一卡。
     // 若该机型零拷贝黑屏，重建时会自动回退到 copy（见 markZeroCopyFailed）。
     hwdec: _isAndroid
-        ? (MediaKitHandle.zeroCopyFailed ? 'mediacodec-copy' : 'mediacodec')
+        ? ((MediaKitHandle.zeroCopyFailed || preferCopyHwdec)
+            ? 'mediacodec-copy'
+            : 'mediacodec')
         : (Platform.isIOS ? 'videotoolbox-copy' : 'auto'),
         // 【v2.1.12】MTK 机型上零拷贝 mediacodec 常无法出纹理（黑屏），改用 copy 模式。
         // ═══════════════════════════════════════════════════════════════
@@ -483,8 +503,10 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
       _player.stream.position.listen((v) {
         final anchor = errorPosition;
         if (_hasError && anchor != null && _playing && !_buffering &&
-            v - anchor >= const Duration(milliseconds: 300) &&
-            v - anchor < const Duration(seconds: 3) && _width > 0 && _height > 0) {
+            _width > 0 && _height > 0 &&
+            ((anchor == Duration.zero && v > Duration.zero) ||
+             (v - anchor >= const Duration(milliseconds: 300) &&
+              v - anchor < const Duration(seconds: 3)))) {
           // mpv can keep decoding after a transient stream error.
           _hasError = false;
           _errorText = null;
@@ -709,6 +731,7 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
       // mpv 就能「跳到尾部读 moov → 跳回开头解首帧」。
       await set('stream-lavf-o',
           'reconnect=1,reconnect_on_network_error=1,reconnect_streamed=1,'
+          'reconnect_on_http_error=429,500,502,503,504,'
           'reconnect_delay_max=10,seekable=1');
       if (_isAndroid) {
         // 部分 CDN 的证书链 ffmpeg 不认，会直接 Failed to open；

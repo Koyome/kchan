@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:kchan/api/giri_range_cache.dart';
 import 'package:kchan/api/js_gate.dart';
 import 'package:kchan/api/kazumi_rules.dart';
 import 'package:kchan/api/play_resolver.dart';
@@ -722,5 +723,38 @@ void main() {
       episodeCount: (x) => x.eps,
     );
     expect(ordered.map((x) => x.name).toList(), ['moonci', 'mutefun', 'failedSrc']);
+  });
+
+  test('normalizeMediaUrl encodes raw UTF-8 paths without double-encoding %20', () {
+    const raw =
+        'https://r2.31dm.com/sda2/2022年番/骨王第四季/OVERLORD%20第四季第01集.mp4';
+    final normalized = normalizeMediaUrl(raw);
+    expect(normalized.codeUnits.every((c) => c <= 0x7E && c > 0x20), isTrue);
+    expect(normalized, contains('OVERLORD%20'));
+    expect(normalized, isNot(contains('%2520')));
+    expect(GiriRangeCache.supports(normalized), isTrue);
+    expect(
+      GiriRangeCache.supports('https://r2s.31dm.com/sda1/ep01.mp4'),
+      isTrue,
+    );
+  });
+
+  test('DirectHttpResolver parses MuteFun MXPRO_DPLAYER_CONFIG directly', () {
+    const html = r'''
+      <script>
+      window.MXPRO_DPLAYER_CONFIG = {
+        id: "1145",
+        source: "https:\/\/r2.31dm.com\/sda2\/2022\u5e74\u756a\/OVERLORD%20\u7b2c01\u96c6.mp4",
+        playerFrom: "m2"
+      };
+      </script>
+    ''';
+    final url = DirectHttpResolver.parseMuteFunDplayerUrl(
+      html,
+      'https://www.mutedm.com/video/1145/play/3/1',
+    );
+    expect(url, isNotNull);
+    expect(url!, startsWith('https://r2.31dm.com/sda2/2022%E5%B9%B4%E7%95%AA/OVERLORD%20'));
+    expect(url.codeUnits.every((c) => c <= 0x7E && c > 0x20), isTrue);
   });
 }

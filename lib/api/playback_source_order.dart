@@ -22,8 +22,6 @@ int _menuRank(String name, bool mp4) {
   final source = name.toLowerCase();
   return switch (source) {
     '7sefun' => 0,
-    'moonci' || 'moonic' => 1,
-    'xfdmnext' || 'xfnmnext' || 'xfmnext' => 2,
     'mxdm' => 4,
     _ when mp4 => 3,
     // Keep the shuffled order stable while probe results arrive.

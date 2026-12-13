@@ -2148,7 +2148,7 @@ class _PlayerPageState extends State<PlayerPage> {
         proxyUrl = Uri.file(proxyUrl).toString();
       } catch (_) {}
     }
-    final nativeMp4 = _isIos && info.isProgressiveMp4;
+    final nativeMp4 = _isIos && info.isProgressiveMp4 && _srMode == SuperResolutionMode.off;
     if (!widget.offline && !_isIos &&
         proxyUrl == info.url && Uri.tryParse(proxyUrl)?.scheme.startsWith('http') == true) {
       // 不走代理（如 .flv）：这时才需要自己跟随跳转
@@ -2182,6 +2182,7 @@ class _PlayerPageState extends State<PlayerPage> {
         preferAvPlayer: _iosAirPlay,
         requireNative: retryWithNative == true,
         requireMediaKit: retryWithNative == false,
+        preferCopyHwdec: _srMode != SuperResolutionMode.off,
         preferNativeMp4: nativeMp4,
         diskCachedHls: diskCachedHls,
         firstVideoSegment: firstVideoSegment,
@@ -2206,7 +2207,8 @@ class _PlayerPageState extends State<PlayerPage> {
                 await VideoHandle.network(openedUrl, headers: info.headers,
                     preferAvPlayer: _iosAirPlay,
                     requireNative: retryWithNative == true,
-                    requireMediaKit: retryWithNative == false);
+                    requireMediaKit: retryWithNative == false,
+                    preferCopyHwdec: _srMode != SuperResolutionMode.off);
             filteredFallback = true;
             _cacheHandle =
                 MediaCacheHandle(playUrl: openedUrl, directUrl: info.url);
@@ -2234,6 +2236,7 @@ class _PlayerPageState extends State<PlayerPage> {
           preferAvPlayer: _iosAirPlay,
           requireNative: retryWithNative == true,
           requireMediaKit: retryWithNative == false,
+          preferCopyHwdec: _srMode != SuperResolutionMode.off,
           preferNativeMp4: nativeMp4,
         );
       }
@@ -2557,7 +2560,8 @@ class _PlayerPageState extends State<PlayerPage> {
           kLog('[播放] 播放器错误: $msg');
           setState(() => _error = '播放错误：$msg');
           _playbackErrorTimer?.cancel();
-          _playbackErrorTimer = Timer(const Duration(milliseconds: 1200), () {
+          final graceMs = (controller.isBuffering || !controller.initialized) ? 2800 : 1400;
+          _playbackErrorTimer = Timer(Duration(milliseconds: graceMs), () {
             if (_isCurrent(generation) && identical(_controller, controller) &&
                 controller.hasError) {
               unawaited(_onPlaybackError(msg, controller, generation));
@@ -3873,6 +3877,7 @@ class _PlayerPageState extends State<PlayerPage> {
         headers: input.headers,
         diskCachedHls: input.diskCachedHls,
         requireMediaKit: true,
+        preferCopyHwdec: true,
         startPaused: true,
       );
       if (!current()) return;
@@ -3893,15 +3898,17 @@ class _PlayerPageState extends State<PlayerPage> {
           ? Duration(milliseconds: _resumingPositionMs)
           : previous.position;
       final seekRevision = _userSeekRevision;
-      if (position > Duration.zero && next.duration > Duration.zero) {
-        await next.seekTo(position < next.duration ? position : next.duration);
-      }
-      if (!current() || seekRevision != _userSeekRevision) return;
       final shouldPlay = _isMobile && !previous.isCompleted ? _playbackRequested : wasPlaying;
-      if (shouldPlay) await next.play();
-      if (!current() || seekRevision != _userSeekRevision ||
-          (_isMobile && !previous.isCompleted && _playbackRequested != shouldPlay)) {
-        return;
+      if (!_isAndroid) {
+        if (position > Duration.zero && next.duration > Duration.zero) {
+          await next.seekTo(position < next.duration ? position : next.duration);
+        }
+        if (!current() || seekRevision != _userSeekRevision) return;
+        if (shouldPlay) await next.play();
+        if (!current() || seekRevision != _userSeekRevision ||
+            (_isMobile && !previous.isCompleted && _playbackRequested != shouldPlay)) {
+          return;
+        }
       }
       if (next.hasError) throw StateError(next.errorText ?? 'mpv 播放失败');
 
@@ -3923,6 +3930,16 @@ class _PlayerPageState extends State<PlayerPage> {
       _syncDanmakuClock(next);
       _syncIosSystemPlayback(next);
       _startOutputWatchdog();
+      if (_isAndroid) {
+        if (position > Duration.zero) {
+          _resumeController = next;
+          _resumingPositionMs = position.inMilliseconds;
+          unawaited(_resumeTo(next, position.inMilliseconds).whenComplete(() {
+            if (identical(_resumeController, next)) _resumeController = null;
+          }));
+        }
+        if (shouldPlay) unawaited(_playMobile(next, generation));
+      }
       unawaited(_disposePlayer(previous));
       await Store.settings.setSuperResolutionMode(mode.storageValue);
       if (_isCurrent(generation) && identical(_controller, next)) {

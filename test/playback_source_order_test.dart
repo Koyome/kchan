@@ -1,8 +1,9 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kchan/api/playback_source_order.dart';
+import 'package:kchan/api/source_health.dart';
 
 void main() {
-  test('both menus pin the preferred sources and keep other ranks stable', () {
+  test('both menus pin 7sefun and MXdm without prioritizing moonci or xfdmnext', () {
     const sources = [
       'AGE',
       'MXdm',
@@ -13,13 +14,18 @@ void main() {
       'sorani',
     ];
     final order = orderPlaybackSources(sources, (name) => name);
-    expect(order.take(4), ['7sefun', 'moonci', 'xfdmnext', 'MXdm']);
-    expect(order.skip(4), unorderedEquals(['AGE', 'DM84', 'sorani']));
+    expect(order.take(2), ['7sefun', 'MXdm']);
+    expect(
+      order.skip(2),
+      unorderedEquals(['AGE', 'DM84', 'moonci', 'xfdmnext', 'sorani']),
+    );
     expect(orderPlaybackSources(sources.reversed, (name) => name), order);
     expect(
-      orderPlaybackSources(['mxdm', 'xfnmnext', 'moonci'], (name) => name),
-      ['moonci', 'xfnmnext', 'mxdm'],
+      orderPlaybackSources(['mxdm', 'xfnmnext', 'moonci'], (name) => name).first,
+      'mxdm',
     );
+    expect(SourceHealth.probePriority('xfdmnext'), 2);
+    expect(SourceHealth.priorityRank('moonci'), 80);
   });
 
   test('successful sources take the front slots and MP4 is ahead of MXdm', () {
@@ -38,10 +44,11 @@ void main() {
       ready: (source) => source.ready,
       mp4: (source) => source.mp4,
     );
-    expect(order.map((source) => source.name), [
-      'moonci',
-      'xfdmnext',
-      'someMp4',
+    expect(
+      order.take(3).map((source) => source.name),
+      ['moonci', 'someMp4', 'xfdmnext'],
+    );
+    expect(order.skip(3).map((source) => source.name), [
       'mxdm',
       'anotherHls',
       '7sefun',

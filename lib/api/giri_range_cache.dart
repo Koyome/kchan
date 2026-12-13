@@ -16,7 +16,7 @@ class GiriRangeCache {
         u.scheme == 'https' &&
         u.userInfo.isEmpty &&
         u.port == 443 &&
-        u.host.endsWith('.girigirilove.com') &&
+        (u.host.endsWith('.girigirilove.com') || u.host.endsWith('.31dm.com')) &&
         u.path.toLowerCase().endsWith('.mp4') &&
         !u.path.toLowerCase().endsWith('/init.mp4');
   }
