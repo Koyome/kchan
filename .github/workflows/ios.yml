@@ -1,0 +1,152 @@
+name: K閰?iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      verify_simulator:
+        description: Test iOS tab layout on an iPhone simulator
+        type: boolean
+        default: false
+      simulator_only:
+        description: Run simulator verification without rebuilding the IPA
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios:
+    if: ${{ !inputs.simulator_only }}
+    runs-on: macos-26-intel
+    timeout-minutes: 35
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.47.7'
+          cache: true
+      - name: Build for iPhone and iPad without a provisioning profile
+        env:
+          DANDAN_APPID: ${{ secrets.DANDAN_APPID }}
+          DANDAN_APPSECRET: ${{ secrets.DANDAN_APPSECRET }}
+        run: |
+          xcodebuild -version
+          pod --version
+          flutter pub get --enforce-lockfile
+          test -n "$DANDAN_APPID"
+          test -n "$DANDAN_APPSECRET"
+          flutter build ios --release --no-codesign --no-pub \
+            --dart-define="DANDAN_APPID=$DANDAN_APPID" \
+            --dart-define="DANDAN_APPSECRET=$DANDAN_APPSECRET"
+      - name: Package and verify IPA
+        run: |
+          app=Payload/Runner.app
+          mkdir -p Payload
+          ditto build/ios/iphoneos/Runner.app "$app"
+          find "$app/Frameworks" -maxdepth 1 -type d -name '*.framework' -print0 |
+            while IFS= read -r -d '' framework; do
+              codesign --force --sign - --preserve-metadata=identifier,entitlements "$framework"
+            done
+          widget="$app/PlugIns/PlaybackWidget.appex"
+          test -f "$widget/PlaybackWidget"
+          test -f "$widget/Assets.car"
+          xcrun lipo "$widget/PlaybackWidget" -verify_arch arm64
+          codesign --force --sign - "$widget"
+          xcrun lipo "$app/Runner" -verify_arch arm64
+          test ! -f "$app/embedded.mobileprovision"
+          version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")
+          build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist")
+          ipa="Kchan-iOS-v${version}-b${build}_no_sign.ipa"
+          zip -qry "$ipa" Payload
+          unzip -tq "$ipa"
+          shasum -a 256 "$ipa" | tee "$ipa.sha256"
+        shell: bash
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Kchan-iOS-unsigned
+          path: |
+            Kchan-iOS-*_no_sign.ipa
+            Kchan-iOS-*_no_sign.ipa.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  verify-ios-ui:
+    if: inputs.verify_simulator
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.47.7'
+          cache: true
+      - name: Verify the iOS tab bar and capture the app
+        shell: bash
+        run: |
+          set -euo pipefail
+          device=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          runtimes = json.load(sys.stdin)["devices"]
+          for runtime, devices in sorted(runtimes.items(), reverse=True):
+              if ".iOS-26-" not in runtime:
+                  continue
+              for item in devices:
+                  if item["isAvailable"] and item["name"].startswith("iPhone"):
+                      print(item["udid"])
+                      sys.exit(0)
+          sys.exit("An iPhone simulator running iOS 26 is required")
+          ')
+          xcrun simctl boot "$device"
+          flutter pub get --enforce-lockfile
+          flutter build ios --debug --simulator --config-only --no-pub \
+            --dart-define=KCHAN_ANN_URL=
+          (cd ios && pod install)
+          xcrun simctl bootstatus "$device" -b
+          xcodebuild test -workspace ios/Runner.xcworkspace -scheme Runner \
+            -destination "platform=iOS Simulator,id=$device" \
+            -derivedDataPath "$RUNNER_TEMP/kchan-ios-ui" \
+            -parallel-testing-enabled NO -only-testing:RunnerTests \
+            CODE_SIGNING_ALLOWED=NO
+          app="$RUNNER_TEMP/kchan-ios-ui/Build/Products/Debug-iphonesimulator/Runner.app"
+          if xcrun simctl get_app_container "$device" me.koyome.kchan >/dev/null 2>&1; then
+            xcrun simctl uninstall "$device" me.koyome.kchan
+          fi
+          xcrun simctl install "$device" "$app"
+          data=$(xcrun simctl get_app_container "$device" me.koyome.kchan data)
+          python3 - "$data" <<'PY'
+          import json, plistlib, sys, time
+          from pathlib import Path
+
+          prefs = Path(sys.argv[1]) / "Library/Preferences/me.koyome.kchan.plist"
+          prefs.parent.mkdir(parents=True, exist_ok=True)
+          now = int(time.time() * 1000)
+          with prefs.open("wb") as file:
+              plistlib.dump({
+                  "flutter.splash_seen_id": "tab-bar-preview",
+                  "flutter.splash_override": json.dumps({
+                      "id": "tab-bar-preview", "title": "Kchan", "body": "Simulator",
+                  }),
+                  "flutter.announcement_closed_at_ms": now,
+                  "flutter.update_prompt_at_ms": now,
+              }, file)
+          PY
+          xcrun simctl launch "$device" me.koyome.kchan
+          sleep 10
+          xcrun simctl io "$device" screenshot ios-tab-bar.png
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Kchan-iOS-tab-bar
+          path: ios-tab-bar.png
+          if-no-files-found: error
+          retention-days: 7
