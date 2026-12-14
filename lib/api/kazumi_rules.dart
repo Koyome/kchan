@@ -1385,6 +1385,9 @@ class RuleRegistry {
     'xfdmnext',
     '7sefun',
     'mutefun',
+    'giriGiriLove',
+    'milimili',
+    'LMM',
   ];
 
   /// 首屏「优先聚合」的源数量上限。

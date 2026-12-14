@@ -539,6 +539,24 @@ class SettingsStore extends ChangeNotifier {
       unawaited(_w(() => _sp.setBool('sources_v235_mutefun_seeded', true)));
       debugPrint('[设置] 已默认启用线路 mutefun');
     }
+    // 【v2.3.5】giriGiriLove / milimili / LMM 默认启用：对老用户只补开一次，
+    // 之后用户手动关闭不会被再次覆盖。
+    if (_sp.getBool('sources_v235_extra_seeded') != true) {
+      var changed = false;
+      for (final name in const ['giriGiriLove', 'milimili', 'LMM']) {
+        if (overrides[name] != true) {
+          overrides = {...overrides, name: true};
+          changed = true;
+        }
+      }
+      if (changed) {
+        sourceOverrides = overrides;
+        unawaited(_w(() => _sp.setString(
+            _kSourceOverrides, jsonEncode(overrides))));
+      }
+      unawaited(_w(() => _sp.setBool('sources_v235_extra_seeded', true)));
+      debugPrint('[设置] 已默认启用线路 giriGiriLove / milimili / LMM');
+    }
     for (final e in overrides.entries) {
       SourceRegistry.setEnabled(e.key, e.value);
     }

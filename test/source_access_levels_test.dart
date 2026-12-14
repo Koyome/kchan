@@ -613,17 +613,30 @@ void main() {
     'mutefun is enabled by default while ciyuancheng stays opt-in and migrates once',
     () async {
       expect(RuleRegistry.defaultEnabledNames.contains('mutefun'), isTrue);
+      expect(RuleRegistry.defaultEnabledNames.contains('giriGiriLove'), isTrue);
+      expect(RuleRegistry.defaultEnabledNames.contains('milimili'), isTrue);
+      expect(RuleRegistry.defaultEnabledNames.contains('LMM'), isTrue);
       expect(RuleRegistry.defaultEnabledNames.contains('ciyuancheng'), isFalse);
 
       SharedPreferences.setMockInitialValues({});
       final store = SettingsStore();
       await store.init();
       expect(store.sourceOverrides['mutefun'], isTrue);
+      expect(store.sourceOverrides['giriGiriLove'], isTrue);
+      expect(store.sourceOverrides['milimili'], isTrue);
+      expect(store.sourceOverrides['LMM'], isTrue);
 
-      await store.setSourceOverrides({...store.sourceOverrides, 'mutefun': false});
+      await store.setSourceOverrides({
+        ...store.sourceOverrides,
+        'mutefun': false,
+        'giriGiriLove': false,
+      });
       final reloaded = SettingsStore();
       await reloaded.init();
       expect(reloaded.sourceOverrides['mutefun'], isFalse);
+      expect(reloaded.sourceOverrides['giriGiriLove'], isFalse);
+      expect(reloaded.sourceOverrides['milimili'], isTrue);
+      expect(reloaded.sourceOverrides['LMM'], isTrue);
     },
   );
 
