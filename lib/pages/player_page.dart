@@ -291,6 +291,9 @@ class _PlayerPageState extends State<PlayerPage> {
   DateTime? _lastSeekAt;
   int _userSeekRevision = 0;
   int _footprintRevision = 0;
+  bool _timelineDragging = false;
+  final ValueNotifier<int?> _pendingSeekVisualMs = ValueNotifier(null);
+  DateTime? _pendingSeekVisualUntil;
 
   /// 包装一次 seek：记录时间，供看门狗豁免
   void _markSeek({bool user = false}) {
@@ -301,6 +304,137 @@ class _PlayerPageState extends State<PlayerPage> {
       _userSeekRevision++;
       MediaCache.instance.cancelReadAhead(_cacheHandle?.playlistId);
       _lastKnownPosMs = 0;
+    }
+  }
+
+  void _clearPendingUserSeek() {
+    _pendingSeekVisualUntil = null;
+    if (_pendingSeekVisualMs.value != null) _pendingSeekVisualMs.value = null;
+  }
+
+  Duration _clampUserSeek(VideoHandle c, Duration rawTarget) {
+    final durMs = c.duration.inMilliseconds;
+    if (durMs <= 0) {
+      return rawTarget < Duration.zero ? Duration.zero : rawTarget;
+    }
+    // 留出 500ms 片尾余量，避免拖到 ED 最末尾触发 libmpv/AVPlayer EOF 拒绝 seek 而弹回。
+    final maxMs = durMs > 3000 ? durMs - 500 : durMs;
+    return Duration(milliseconds: rawTarget.inMilliseconds.clamp(0, maxMs));
+  }
+
+  Duration _displayPositionForTimeline(VideoHandle c) {
+    final pos = c.position;
+    final pendingMs = _pendingSeekVisualMs.value;
+    final until = _pendingSeekVisualUntil;
+    if (pendingMs != null && until != null) {
+      if ((pos.inMilliseconds - pendingMs).abs() <= 3500 ||
+          DateTime.now().isAfter(until)) {
+        _pendingSeekVisualUntil = null;
+        // 避免在 build 阶段同步触发 notifyListeners，下一微任务清理即可。
+        scheduleMicrotask(() {
+          if (!_disposed && _pendingSeekVisualUntil == null &&
+              _pendingSeekVisualMs.value != null) {
+            _pendingSeekVisualMs.value = null;
+          }
+        });
+      } else {
+        return Duration(milliseconds: pendingMs);
+      }
+    }
+    return pos;
+  }
+
+  /// 统一用户 seek：安全夹紧 + 目标位锁定防弹回 + 落位校验（被底层丢弃时自动补发一次）。
+  void _performUserSeek(VideoHandle c, Duration rawTarget) {
+    final generation = _switchGen;
+    final target = _clampUserSeek(c, rawTarget);
+    final startPosMs = c.position.inMilliseconds;
+    final targetMs = target.inMilliseconds;
+    PlaybackProbe.log('SEEK', 'user seek → ${targetMs}ms (from ${startPosMs}ms)');
+    _markSeek(user: true);
+    if (_showUi && !_timelineDragging && !_seekDragging) _autoHideUi();
+    final revision = _userSeekRevision;
+    _pendingSeekVisualUntil = DateTime.now().add(const Duration(milliseconds: 2800));
+    _pendingSeekVisualMs.value = targetMs;
+    unawaited(_executeUserSeekWithVerify(
+      c,
+      target: target,
+      startPosMs: startPosMs,
+      generation: generation,
+      revision: revision,
+    ));
+  }
+
+  Future<void> _executeUserSeekWithVerify(
+    VideoHandle c, {
+    required Duration target,
+    required int startPosMs,
+    required int generation,
+    required int revision,
+  }) async {
+    final targetMs = target.inMilliseconds;
+    bool active() =>
+        _isCurrent(generation) &&
+        identical(_controller, c) &&
+        revision == _userSeekRevision &&
+        !c.hasError;
+    try {
+      await c.seekTo(target).timeout(const Duration(seconds: 4));
+    } catch (e) {
+      kLog('[播放] seek 异常（将校验是否需要补发）: $e');
+    }
+    if (!active()) return;
+    if (c.isCompleted &&
+        c.duration.inMilliseconds > 0 &&
+        targetMs >= c.duration.inMilliseconds - 2000) {
+      return;
+    }
+
+    final jumpMs = (targetMs - startPosMs).abs();
+    if (jumpMs < 3500) return;
+
+    final tol = (jumpMs * 0.35).round() > 6000 ? (jumpMs * 0.35).round() : 6000;
+    final landed = await waitForPlaybackSignal(
+      c,
+      () {
+        if (!active()) return true;
+        final posMs = c.position.inMilliseconds;
+        final distToTarget = (posMs - targetMs).abs();
+        final distFromStart = (posMs - startPosMs).abs();
+        if (distToTarget <= tol) return true;
+        if (distFromStart > 5000 && distToTarget < jumpMs * 0.7) return true;
+        return null;
+      },
+      timeout: const Duration(milliseconds: 1400),
+    );
+    if (landed || !active()) return;
+
+    if (c.isBuffering) {
+      final landedAfterBuf = await waitForPlaybackSignal(
+        c,
+        () {
+          if (!active()) return true;
+          final posMs = c.position.inMilliseconds;
+          if ((posMs - targetMs).abs() <= tol) return true;
+          if (!c.isBuffering) return false;
+          return null;
+        },
+        timeout: const Duration(milliseconds: 1800),
+      );
+      if (landedAfterBuf || !active()) return;
+    }
+
+    final nowPosMs = c.position.inMilliseconds;
+    if ((nowPosMs - targetMs).abs() > 6000 && (nowPosMs - startPosMs).abs() < 6000) {
+      kLog('[播放] 检测到 seek 未落位（仍在 ${(nowPosMs / 1000).toStringAsFixed(1)}s，'
+          '目标 ${(targetMs / 1000).toStringAsFixed(1)}s），补发一次 seek');
+      _pendingSeekVisualUntil = DateTime.now().add(const Duration(milliseconds: 2800));
+      _pendingSeekVisualMs.value = targetMs;
+      try {
+        await c.seekTo(target).timeout(const Duration(seconds: 4));
+      } catch (e) {
+        kLog('[播放] 补发 seek 异常: $e');
+      }
     }
   }
 
@@ -598,6 +732,9 @@ class _PlayerPageState extends State<PlayerPage> {
       if (controller != null) _syncIosSystemPlayback(controller);
     }, onError: (Object _) {});
     _lifecycle.state = WidgetsBinding.instance.lifecycleState;
+    if (SuperResolution.supported) {
+      unawaited(SuperResolution.ensureReady());
+    }
     if (_isMobile) {
       _volume = Store.settings.playerVolume ?? 1.0;
       _muted = _volume <= 0.001;
@@ -704,6 +841,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _rangeTimer?.cancel();
     if (_isIos) _resetSrDropSamples();
     if (_seekDragging) setState(() => _seekDragging = false);
+    _timelineDragging = false;
     _onLongPressEnd();
     if (_lifecycle.state != AppLifecycleState.paused) return;
     if (_keepScreenOn) {
@@ -1135,11 +1273,8 @@ class _PlayerPageState extends State<PlayerPage> {
     PlaybackProbe.log('SEEK', 'user relative ${delta.inMilliseconds}ms');
     final c = _controller;
     if (c == null || !c.initialized) return;
-    var target = c.position + delta;
-    if (target < Duration.zero) target = Duration.zero;
-    if (c.duration > Duration.zero && target > c.duration) target = c.duration;
-    _markSeek(user: true);
-    c.seekTo(target);
+    final target = _clampUserSeek(c, c.position + delta);
+    _performUserSeek(c, target);
     _showHint('${delta.isNegative ? "◀" : "▶"} ${_fmt(target)} / ${_fmt(c.duration)}');
   }
 
@@ -1856,6 +1991,8 @@ class _PlayerPageState extends State<PlayerPage> {
     MediaCache.instance.releasePlayback(_cacheHandle);
     _cacheHandle = null;
     _cachedRanges.value = const [];
+    _timelineDragging = false;
+    _clearPendingUserSeek();
     _currentPlayUrl = null;
     _rangeTick = 0;
     _lastKnownPosMs = 0;
@@ -2148,7 +2285,10 @@ class _PlayerPageState extends State<PlayerPage> {
         proxyUrl = Uri.file(proxyUrl).toString();
       } catch (_) {}
     }
-    final nativeMp4 = _isIos && info.isProgressiveMp4 && _srMode == SuperResolutionMode.off;
+    // Always prefer media-kit(libmpv) on iOS (except AirPlay) so progressive
+    // MP4 sources (MuteFun / GiriGiriLove / etc.) get libmpv's full demuxer
+    // seekable cache and instant seamless Anime4K toggling without reloading.
+    const nativeMp4 = false;
     if (!widget.offline && !_isIos &&
         proxyUrl == info.url && Uri.tryParse(proxyUrl)?.scheme.startsWith('http') == true) {
       // 不走代理（如 .flv）：这时才需要自己跟随跳转
@@ -3626,8 +3766,11 @@ class _PlayerPageState extends State<PlayerPage> {
 
   void _autoHideUi() {
     _uiTimer?.cancel();
+    if (_timelineDragging || _seekDragging) return;
     _uiTimer = Timer(const Duration(seconds: 3), () {
-      if (mounted) setState(() => _showUi = false);
+      if (mounted && !_timelineDragging && !_seekDragging) {
+        setState(() => _showUi = false);
+      }
     });
   }
 
@@ -3684,8 +3827,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final c = _controller;
     if (c == null || !c.initialized) return;
     if (_seekPreviewMs != _seekBaseMs) {
-      _markSeek(user: true);
-      c.seekTo(Duration(milliseconds: _seekPreviewMs));
+      _performUserSeek(c, Duration(milliseconds: _seekPreviewMs));
     }
     _autoHideUi();
   }
@@ -4485,6 +4627,7 @@ class _PlayerPageState extends State<PlayerPage> {
     if (_isMobile) Store.settings.removeListener(_onDanmakuPreferencesChanged);
     _danmakuClock.dispose();
     _iosBuffering.dispose();
+    _pendingSeekVisualMs.dispose();
     // 【v2.1.16】缓存区间轮询与通知器
     _rangeTimer?.cancel();
     _rangeTimer = null;
@@ -5823,13 +5966,13 @@ class _PlayerPageState extends State<PlayerPage> {
     final c = _controlsPlayer;
     final generation = _switchGen;
     return ListenableBuilder(
-      listenable: Listenable.merge([c, _cachedRanges]),
+      listenable: Listenable.merge([c, _cachedRanges, _pendingSeekVisualMs]),
       builder: (context, _) {
         final mediaDuration = c?.duration ?? Duration.zero;
         final hasMediaDuration = mediaDuration > Duration.zero;
         final position = _queuedSeekMs != null || !hasMediaDuration
             ? Duration(milliseconds: _switchPositionMs)
-            : c!.position;
+            : _displayPositionForTimeline(c!);
         return PlayerTimeline(
           key: ValueKey(generation),
           position: position,
@@ -5837,13 +5980,20 @@ class _PlayerPageState extends State<PlayerPage> {
               ? mediaDuration
               : Duration(milliseconds: _pendingDurationMs),
           ranges: hasMediaDuration ? _cachedRanges.value : const [],
+          onDragStart: () {
+            _timelineDragging = true;
+            _clearPendingUserSeek();
+            _uiTimer?.cancel();
+          },
+          onDragEnd: () {
+            _timelineDragging = false;
+            _autoHideUi();
+          },
           onSeek: c != null && !hasMediaDuration ? null : (target) {
             if (!_isCurrent(generation)) return;
             final current = _controlsPlayer;
             if (current != null && current.duration > Duration.zero) {
-              PlaybackProbe.log('SEEK', 'user seek → ${target.inMilliseconds}ms');
-              _markSeek(user: true);
-              current.seekTo(target);
+              _performUserSeek(current, target);
             } else {
               setState(() => _queuedSeekMs = target.inMilliseconds);
             }
@@ -5882,8 +6032,7 @@ class _PlayerPageState extends State<PlayerPage> {
             final transport = <Widget>[
               IconButton(
                 onPressed: c == null ? null : () {
-                  _markSeek(user: true);
-                  c.seekTo(c.position - const Duration(seconds: 10));
+                  _performUserSeek(c, c.position - const Duration(seconds: 10));
                 },
                 icon: _playerIcon('rewind-10-seconds-back', Icons.replay_10, 24),
                 tooltip: '快退 10 秒 (←)',
@@ -5899,8 +6048,7 @@ class _PlayerPageState extends State<PlayerPage> {
               ),
               IconButton(
                 onPressed: c == null ? null : () {
-                  _markSeek(user: true);
-                  c.seekTo(c.position + const Duration(seconds: 10));
+                  _performUserSeek(c, c.position + const Duration(seconds: 10));
                 },
                 icon: _playerIcon('rewind-10-seconds-forward', Icons.forward_10, 24),
                 tooltip: '快进 10 秒 (→)',

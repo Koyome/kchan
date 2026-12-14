@@ -111,8 +111,33 @@ class SuperResolution {
       Platform.isAndroid || Platform.isIOS || Platform.isWindows;
 
   static Directory? _dir;
+  static Directory? _shaderCacheDir;
   static bool _extracting = false;
   static Future<void>? _preparing;
+
+  /// Persistent directory for libmpv's compiled GPU shader cache so toggling
+  /// Anime4K modes reuses precompiled binaries instead of stalling playback.
+  static String? get shaderCachePath => _shaderCacheDir?.path;
+
+  /// Fast, idempotent lookup of the persistent GPU shader cache directory so
+  /// the very first playback session uses the same persistent cache as later
+  /// launches (iOS purges `Directory.systemTemp` across restarts).
+  static Future<String?> ensureShaderCachePath() async {
+    final existing = _shaderCacheDir;
+    if (existing != null) return existing.path;
+    try {
+      final base = await getApplicationSupportDirectory()
+          .timeout(const Duration(milliseconds: 400));
+      final cacheDir = Directory('${base.path}/mpv_shader_cache');
+      if (!await cacheDir.exists()) {
+        await cacheDir.create(recursive: true);
+      }
+      _shaderCacheDir = cacheDir;
+      return cacheDir.path;
+    } catch (_) {
+      return null;
+    }
+  }
 
   /// 把资产里的 glsl 拷到应用支持目录（幂等，只拷一次；已存在则跳过）
   static Future<void> ensureReady() {
@@ -124,6 +149,11 @@ class SuperResolution {
     _extracting = true;
     try {
       final base = await getApplicationSupportDirectory();
+      final cacheDir = Directory('${base.path}/mpv_shader_cache');
+      if (!await cacheDir.exists()) {
+        await cacheDir.create(recursive: true);
+      }
+      _shaderCacheDir = cacheDir;
       final dir = Directory('${base.path}/anime_shaders');
       if (!await dir.exists()) {
         await dir.create(recursive: true);
@@ -194,31 +224,17 @@ class SuperResolution {
     try {
       if (mode == SuperResolutionMode.off) {
         await platform.setProperty('glsl-shaders', '');
-        // 关掉超分时把解码方式还原成零拷贝（省电、少一次拷贝）
-        if (Platform.isAndroid) {
-          try {
-            await platform.setProperty('hwdec', 'mediacodec');
-          } catch (_) {}
-        }
+        // Android & iOS both initialize on copy-mode hwdec so toggling SR
+        // never tears down MediaCodec/VideoToolbox or waits for a keyframe.
         kLog('[超分] 已关闭');
         return true;
       }
       await ensureReady();
       final dir = _dir;
       if (dir == null) return false;
-      // 【v2.2.0 · 画质渲染完整性】零拷贝 mediacodec 出的是不透明硬件纹理，
-      // GLSL 用户着色器**处理不到**（mpv 会跳过或只对部分帧生效）。
-      // 想要 Anime4K 真正生效，必须让解码帧回到系统内存：mediacodec-copy。
-      // 代价是多一次拷贝（实测 1080p 每帧 ~8MB 带宽，中端机可接受）。
-      // Windows renders through libmpv/ANGLE; retain its decoder's GPU interop.
-      // iOS 已在初始化时选用 VideoToolbox copy，切档时沿用当前解码器。
-      if (Platform.isAndroid) {
-        try {
-          await platform.setProperty('hwdec', 'mediacodec-copy');
-        } catch (e) {
-          kLog('[超分] 切换 hwdec=copy 失败（继续尝试着色器）: $e');
-        }
-      }
+      // 【v2.3.5】Android 与 iOS 均在播放器初始化时即采用 copy 模式硬解
+      // （mediacodec-copy / videotoolbox-copy），切换超分档位只改
+      // `glsl-shaders`，绝不运行时重切 hwdec（避免重建解码器黑屏/卡顿）。
       final sep = Platform.isWindows ? ';' : ':';
       final shaders = Anime4KShaders.of(mode, ios: Platform.isIOS);
       final paths = shaders

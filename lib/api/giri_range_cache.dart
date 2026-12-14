@@ -7,7 +7,7 @@ import 'dart:typed_data';
 /// end and recent seek targets share a pool of persistent connections.
 /// A subscriber can read the first bytes while the block is still arriving.
 class GiriRangeCache {
-  GiriRangeCache(this.uri, this.headers, {this.blockSize = 384 * 1024})
+  GiriRangeCache(this.uri, this.headers, {this.blockSize = 1536 * 1024})
     : assert(blockSize > 0 && blockSize <= 2 * 1024 * 1024);
 
   static bool supports(String url) {
@@ -28,7 +28,7 @@ class GiriRangeCache {
     ..connectionTimeout = const Duration(seconds: 6)
     ..idleTimeout = const Duration(seconds: 25)
     ..autoUncompress = false
-    ..maxConnectionsPerHost = 4;
+    ..maxConnectionsPerHost = 6;
   final _blocks = <int, _Block>{};
   final _opening = <int, Future<_Block>>{};
   int? _total;
@@ -63,7 +63,7 @@ class GiriRangeCache {
   void _warm(int start, int limit, int count) {
     for (var i = 0; i < count && !_closed && !_direct; i++) {
       final at = start + i * blockSize;
-      if (at >= limit || _opening.length >= 3) return;
+      if (at >= limit || _opening.length >= 5) return;
       unawaited(_block(at).then<void>((_) {}, onError: (_) {}));
     }
   }
@@ -171,8 +171,8 @@ class GiriRangeCache {
     _total = total;
     final block = _Block(offset, end + 1);
     _blocks[offset] = block;
-    // At most 16 MiB retained per active episode, no permanent storage.
-    final maxBlocks = min(48, (16 * 1024 * 1024) ~/ blockSize);
+    // At most 32 MiB retained per active episode, no permanent storage.
+    final maxBlocks = min(48, (32 * 1024 * 1024) ~/ blockSize);
     while (_blocks.length > maxBlocks) {
       _blocks.remove(_blocks.keys.first);
     }
@@ -272,15 +272,17 @@ class GiriRangeCache {
           if (first || offset == until || next ~/ 131072 != index ~/ 131072) {
             await out.flush();
           }
-          // Overlap the next two small reads with decoding. A short probe
-          // never starts unrelated sequential reads.
+          // Overlap the next four reads with decoding so high-latency CDNs
+          // keep the player buffer saturated. A short probe never starts
+          // unrelated sequential reads.
           if (!warmed &&
               !disconnected &&
               !_closed &&
               block.end <= last &&
-              (block.start != 0 || next >= block.bytes.length ~/ 2)) {
+              (block.start != 0 ||
+                  next >= min(block.bytes.length ~/ 2, 192 * 1024))) {
             warmed = true;
-            _warm(block.end, last + 1, 2);
+            _warm(block.end, last + 1, 4);
           }
         }
       }

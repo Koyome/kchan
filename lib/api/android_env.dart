@@ -102,19 +102,22 @@ int playerBufferBytesFor({bool diskCachedHls = false}) {
   if (env != null && env >= 4 && env <= 2048) return env * 1024 * 1024;
   // The local HLS proxy already keeps the longer seek window on disk.
   if (Platform.isWindows && diskCachedHls) return 64 * 1024 * 1024;
+  // iOS: keep demuxer forward cache at 96MB (+32MB back = 128MB total) for
+  // fast seeking across ~1 minute of 1080p video without risking Jetsam OOM.
+  if (Platform.isIOS) return 96 * 1024 * 1024;
   // 【v2.1.12 · 对齐 Kazumi】前向给到 192MB。
   // 这是 demuxer 缓存上限（落盘），不是预分配内存；HLS 1080p 下
   // 64MB 只够几秒，网络一抖就重新缓冲 —— 现在够缓冲 1~2 分钟。
   return 192 * 1024 * 1024;
 }
 
-/// 桌面后向缓存只需保留短距离回退容量；Android 保持旧值。
+/// 移动端保留足够的后向缓存，回退十几秒零等待；桌面保持轻量。
 int get playerBackBufferBytes => Platform.isAndroid
-    // 【v2.1.11】后向缓存给 24MB：够回退十几秒，又不至于翻倍吃内存
+    // 【v2.1.11】后向缓存给 64MB 上限：够回退数十秒，又不至于翻倍吃内存
     ? (playerBufferBytes ~/ 3 < 64 * 1024 * 1024
         ? playerBufferBytes ~/ 3
         : 64 * 1024 * 1024)
-    : 8 * 1024 * 1024;
+    : (Platform.isIOS ? 32 * 1024 * 1024 : 8 * 1024 * 1024);
 
 /// 供日志用的一段环境摘要
 String describeAndroidEnv({int? bufferBytes}) {

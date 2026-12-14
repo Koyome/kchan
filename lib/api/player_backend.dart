@@ -33,6 +33,7 @@ import 'package:media_kit_video/src/video_controller/android_video_controller/an
 import 'package:video_player/video_player.dart';
 
 import 'android_env.dart';
+import 'buffering_stabilizer.dart';
 import 'diag_log.dart' show kLog;
 import 'super_resolution.dart';
 
@@ -242,13 +243,33 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
   bool _hasError = false;
   String? _errorText;
   bool _playing = false;
-  bool _buffering = false;
+  bool _rawBuffering = false;
   bool _completed = false;
+  bool _notifying = false;
+  late final BufferingStabilizer _bufferingStabilizer = BufferingStabilizer(
+    onChanged: () {
+      if (!_disposed && !_notifying) notifyListeners();
+    },
+  );
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
   double _rate = 1.0;
   int _width = 0;
   int _height = 0;
+
+  void _syncBuffering() {
+    _notifying = true;
+    try {
+      _bufferingStabilizer.update(
+        rawBuffering: _rawBuffering,
+        playing: _playing,
+        completed: _completed,
+        position: _position,
+      );
+    } finally {
+      _notifying = false;
+    }
+  }
 
   @override
   bool get initialized => _initialized;
@@ -261,7 +282,7 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
   @override
   bool get isPlaying => _playing;
   @override
-  bool get isBuffering => _buffering;
+  bool get isBuffering => _bufferingStabilizer.isBuffering;
   @override
   bool get isCompleted => _completed;
   @override
@@ -445,15 +466,12 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
         // ═══════════════════════════════════════════════════════════════
         vo: _isAndroid ? androidVideoRenderer : null,
         enableHardwareAcceleration: true,
-        // 【v2.1.12 · 修倍速卡顿】改零拷贝：copy 模式每帧要拷回内存，
-    // 2 倍速解码输出翻倍时拷贝带宽不够 → 掉帧、一卡一卡。
-    // 若该机型零拷贝黑屏，重建时会自动回退到 copy（见 markZeroCopyFailed）。
-    hwdec: _isAndroid
-        ? ((MediaKitHandle.zeroCopyFailed || preferCopyHwdec)
+        // 【v2.3.5 · 无缝超分】Android 与 iOS 统一初始化为 copy 模式硬解
+        // （mediacodec-copy / videotoolbox-copy）：既避免 MTK 等机型零拷贝黑屏，
+        // 也让开关/切换 Anime4K 超分时无需重建 MediaCodec 解码器、不再卡顿黑屏。
+        hwdec: _isAndroid
             ? 'mediacodec-copy'
-            : 'mediacodec')
-        : (Platform.isIOS ? 'videotoolbox-copy' : 'auto'),
-        // 【v2.1.12】MTK 机型上零拷贝 mediacodec 常无法出纹理（黑屏），改用 copy 模式。
+            : (Platform.isIOS ? 'videotoolbox-copy' : 'auto'),
         // ═══════════════════════════════════════════════════════════════
         // 【v2.1.12 · 修「只有声音、画面出不来」（对齐 Kazumi 源码）】
         //
@@ -478,11 +496,10 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
 
     if (_isAndroid) {
       await _bindAndroidSurfaceWithoutSeeking(firstVideoSegment);
-      // Set seek/cache options before the demuxer reads its first segment.
-      await _applyMpvTuning();
-    } else {
-      unawaited(_applyMpvTuning());
     }
+    // Set seek/cache/shader-cache options before the demuxer opens the stream
+    // on every platform (iOS previously left this unawaited, racing open()).
+    await _applyMpvTuning();
     // 【v2.1.16 诊断】起播后打一行媒体信息：
     //   seekable=no 基本就是「mp4 的 moov 在末尾 / 源站不支持 Range」，
     //   表现为画面几十秒出不来（音频先到）。
@@ -494,15 +511,19 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
         _playing = v;
         // 【v2.1.11】已经在播放 = 流可用（音频起来就说明解复用/解码通了）
         if (v && !_initialized) _initialized = true;
+        _syncBuffering();
         notifyListeners();
       }),
       _player.stream.completed.listen((v) {
         _completed = v;
+        _syncBuffering();
         notifyListeners();
       }),
       _player.stream.position.listen((v) {
+        _position = v;
+        _syncBuffering();
         final anchor = errorPosition;
-        if (_hasError && anchor != null && _playing && !_buffering &&
+        if (_hasError && anchor != null && _playing && !isBuffering &&
             _width > 0 && _height > 0 &&
             ((anchor == Duration.zero && v > Duration.zero) ||
              (v - anchor >= const Duration(milliseconds: 300) &&
@@ -512,7 +533,6 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
           _errorText = null;
           errorPosition = null;
         }
-        _position = v;
         // 【v2.1.11】位置动起来 = 流已经真的在解了。
         // 有些直播/HLS 流永远给不出 duration，用位置兜住「已就绪」。
         if (!_initialized && v > Duration.zero) _initialized = true;
@@ -524,7 +544,8 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
         notifyListeners();
       }),
       _player.stream.buffering.listen((v) {
-        _buffering = v;
+        _rawBuffering = v;
+        _syncBuffering();
         notifyListeners();
       }),
       _player.stream.rate.listen((v) {
@@ -597,7 +618,7 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
       // On iOS and desktop the backend can initialize without an Android surface.
       await openFuture;
       final deadline = DateTime.now().add(
-        Duration(seconds: Platform.isWindows ? 8 : 3),
+        Duration(seconds: (Platform.isWindows || Platform.isIOS) ? 8 : 3),
       );
       while (!_initialized && DateTime.now().isBefore(deadline)) {
         await Future<void>.delayed(const Duration(milliseconds: 100));
@@ -679,9 +700,20 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
         try {
           await set('demuxer-cache-dir', Directory.systemTemp.path);
         } catch (_) {}
-        // 与 Kazumi 一致：预读 1 秒，起播更快
-        await set('demuxer-readahead-secs', '1');
       }
+
+      // Persist compiled GLSL binaries (Anime4K) so toggling super-resolution
+      // reuses cached GPU shaders instead of recompiling and stalling playback.
+      try {
+        final shaderCache = await SuperResolution.ensureShaderCachePath() ??
+            '${Directory.systemTemp.path}/kchan_mpv_shader_cache';
+        final cacheDir = Directory(shaderCache);
+        if (!await cacheDir.exists()) {
+          await cacheDir.create(recursive: true);
+        }
+        await set('gpu-shader-cache', 'yes');
+        await set('gpu-shader-cache-dir', cacheDir.path);
+      } catch (_) {}
 
       // ═══════════════════════════════════════════════════════════════
       // 【v2.1.12 · 对齐 Kazumi 的缓存与断线重连】
@@ -697,14 +729,9 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
       await set('cache', 'yes');
       await set('demuxer-max-bytes', size);
       await set('demuxer-max-back-bytes', playerBackBufferBytes.toString());
-      // 【v2.1.12 · 关键】20 秒预读会让起播等十几秒（mpv 先填缓冲）。
-      // Kazumi 用 1 秒：先出画面，后续靠字节缓存顶住。
-      // 1 秒太紧：seek 之后要重新填很久 → 快进卡。3 秒是起播/流畅的平衡点
-      // 【v2.1.16 · 修「快进/倍速更卡」】3 → 6 秒：
-      //   · 2 倍速时数据消耗速率翻倍，3 秒的预读余量只够 1.5 秒真实播放；
-      //   · 6 秒配合 192MB 的字节上限，seek 后能更快回到「有余量」的状态。
-      // 起播并不会因此变慢：`cache-pause-initial=no` 不等待填满。
-      await set('demuxer-readahead-secs', '10');
+      // 起播不等待填满（cache-pause-initial=no），同时在后台积极预读至字节上限。
+      await set('demuxer-readahead-secs', '20');
+      await set('cache-secs', '180');
       await set('cache-pause-initial', 'no');
       // 【v2.1.16】缓冲恢复的等待从 2s 降到 1s：拖动/倍速抖动后更快出声，
       // 避免「缓冲中 → 音频停 → 再恢复」造成的音画错位感。
@@ -733,26 +760,24 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
           'reconnect=1,reconnect_on_network_error=1,reconnect_streamed=1,'
           'reconnect_on_http_error=429,500,502,503,504,'
           'reconnect_delay_max=10,seekable=1');
-      if (_isAndroid) {
+      if (_isAndroid || Platform.isIOS) {
         // 部分 CDN 的证书链 ffmpeg 不认，会直接 Failed to open；
         // Kazumi 在移动端同样是宽松校验（只为拉流，不做敏感传输）。
         await set('tls-verify', 'no');
-        // 【v2.1.12】关闭磁盘缓存：部分 Android 机型写入慢，
-        // 反而拖慢起播与 seek（用户体感「点一下就加载」）。
-        // 192MB 内存缓存已经够用，磁盘缓存只保留目录配置不用。
+        // 关闭磁盘缓存：移动端闪存写入反而拖慢起播与 seek，内存缓存已足够。
         await set('cache-on-disk', 'no');
+        // 渲染跟不上时丢视频帧，优先保证播放连续（避免音画一起卡）
+        await set('framedrop', 'vo');
       }
       // 【v2.1.12 · 修 2 倍速卡顿】
       // scaletempo2 音质好但 CPU 重；2 倍速下音频重采样会和视频解码抢 CPU，
       // 表现就是「一卡一卡」。手机端换轻量的 scaletempo。
-      await set('af', _isAndroid ? 'scaletempo' : 'scaletempo2=max-speed=8');
+      await set('af', (_isAndroid || Platform.isIOS) ? 'scaletempo' : 'scaletempo2=max-speed=8');
       // 【v2.1.16】倍速不变调（部分机型默认关）——开着才能保证 2x 声音不尖
       await set('audio-pitch-correction', 'yes');
       await set('vd-lavc-threads', '0');
       await set('demuxer-thread', 'yes');
       if (_isAndroid) {
-        // 渲染跟不上时丢视频帧，优先保证播放连续（避免音画一起卡）
-        await set('framedrop', 'vo');
         await set('vd-lavc-dr', 'no'); // 直读与零拷贝解码冲突会掉帧
         // 显式指定 Android GPU 上下文，避免部分 MTK 机型走软合成
         await set('gpu-context', 'android');
@@ -766,7 +791,8 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
       }
       kLog('[播放器] mpv 调优已应用：前向=${_bufferBytes ~/ (1024 * 1024)}MB '
           '后向=${playerBackBufferBytes ~/ (1024 * 1024)}MB'
-          '${_isAndroid ? " ao=audiotrack" : ""} af=scaletempo2');
+          '${_isAndroid ? " ao=audiotrack" : ""} '
+          'af=${(_isAndroid || Platform.isIOS) ? "scaletempo" : "scaletempo2"}');
     } catch (e) {
       kLog('[播放器] mpv 调优跳过（不影响播放）: $e');
     }
@@ -784,11 +810,18 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
   }
 
   @override
-  Future<void> play() => _player.play();
+  Future<void> play() {
+    _bufferingStabilizer.notePlay();
+    return _player.play();
+  }
   @override
-  Future<void> pause() => _player.pause();
+  Future<void> pause() {
+    _bufferingStabilizer.notePause();
+    return _player.pause();
+  }
   @override
   Future<void> seekTo(Duration d) {
+    _bufferingStabilizer.noteSeek(d);
     final output = _androidOutput;
     if (output == null) return _player.seek(d);
     return output.lock.synchronized(() async {
@@ -919,6 +952,7 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    _bufferingStabilizer.dispose();
     // ═══════════════════════════════════════════════════════════════════
     // 【v1.9.9 · 修「换线路后两条线路同时出声/同时播」】
     //
@@ -959,11 +993,34 @@ class FvpHandle extends ChangeNotifier implements VideoHandle {
 
   /// 幂等释放标记（见 dispose 注释）
   bool _disposed = false;
+  bool _notifying = false;
 
   final String _url;
   final Map<String, String> _headers;
 
   late final VideoPlayerController _c;
+  late final BufferingStabilizer _bufferingStabilizer = BufferingStabilizer(
+    onChanged: () {
+      if (!_disposed && !_notifying) notifyListeners();
+    },
+  );
+
+  void _onNativeChanged() {
+    if (_disposed) return;
+    _notifying = true;
+    try {
+      final v = _c.value;
+      _bufferingStabilizer.update(
+        rawBuffering: v.isBuffering,
+        playing: v.isPlaying,
+        completed: v.isCompleted,
+        position: v.position,
+      );
+    } finally {
+      _notifying = false;
+    }
+    notifyListeners();
+  }
 
   @override
   bool get initialized => _c.value.isInitialized;
@@ -976,7 +1033,7 @@ class FvpHandle extends ChangeNotifier implements VideoHandle {
   @override
   bool get isPlaying => _c.value.isPlaying;
   @override
-  bool get isBuffering => _c.value.isBuffering;
+  bool get isBuffering => _bufferingStabilizer.isBuffering;
   @override
   bool get isCompleted => _c.value.isCompleted;
   @override
@@ -1004,7 +1061,7 @@ class FvpHandle extends ChangeNotifier implements VideoHandle {
     _c = (Platform.isIOS || Platform.isWindows) && uri.scheme == 'file'
         ? VideoPlayerController.file(File.fromUri(uri), videoPlayerOptions: options)
         : VideoPlayerController.networkUrl(uri, httpHeaders: _headers, videoPlayerOptions: options);
-    _c.addListener(notifyListeners);
+    _c.addListener(_onNativeChanged);
     await _c.initialize();
     if (_disposed) return;
     // 【v2.1.12 · 真机实测】fvp 有可能在初始化后就开始出声，
@@ -1027,11 +1084,20 @@ class FvpHandle extends ChangeNotifier implements VideoHandle {
   Widget videoWidget({required BoxFit fit}) => VideoPlayer(_c);
 
   @override
-  Future<void> play() => _c.play();
+  Future<void> play() {
+    _bufferingStabilizer.notePlay();
+    return _c.play();
+  }
   @override
-  Future<void> pause() => _c.pause();
+  Future<void> pause() {
+    _bufferingStabilizer.notePause();
+    return _c.pause();
+  }
   @override
-  Future<void> seekTo(Duration d) => _c.seekTo(d);
+  Future<void> seekTo(Duration d) {
+    _bufferingStabilizer.noteSeek(d);
+    return _c.seekTo(d);
+  }
   @override
   Future<void> setSpeed(double v) => _c.setPlaybackSpeed(v);
   @override
@@ -1077,6 +1143,7 @@ class FvpHandle extends ChangeNotifier implements VideoHandle {
     // 重复释放 video_player 控制器会抛异常并可能残留一个还在播的实例。
     if (_disposed) return;
     _disposed = true;
+    _bufferingStabilizer.dispose();
     try {
       // 先暂停并静音，确保音频立刻停（同 media-kit 那条路径的原因）
       await _c.pause();
@@ -1084,7 +1151,7 @@ class FvpHandle extends ChangeNotifier implements VideoHandle {
     try {
       await _c.setVolume(0);
     } catch (_) {}
-    _c.removeListener(notifyListeners);
+    _c.removeListener(_onNativeChanged);
     try {
       await _c.dispose();
     } catch (_) {}

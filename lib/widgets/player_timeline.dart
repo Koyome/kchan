@@ -9,12 +9,16 @@ class PlayerTimeline extends StatelessWidget {
     required this.duration,
     this.ranges = const [],
     this.onSeek,
+    this.onDragStart,
+    this.onDragEnd,
   });
 
   final Duration position;
   final Duration duration;
   final List<({int startMs, int endMs})> ranges;
   final ValueChanged<Duration>? onSeek;
+  final VoidCallback? onDragStart;
+  final VoidCallback? onDragEnd;
 
   @override
   Widget build(BuildContext context) {
@@ -56,6 +60,8 @@ class PlayerTimeline extends StatelessWidget {
               ranges: hasDuration ? ranges : const [],
               accent: K.accent,
               onSeek: seek,
+              onDragStart: onDragStart,
+              onDragEnd: onDragEnd,
             ),
           ),
           const SizedBox(width: 8),
@@ -80,6 +86,8 @@ class _CachedProgressBar extends StatefulWidget {
     required this.ranges,
     required this.accent,
     required this.onSeek,
+    this.onDragStart,
+    this.onDragEnd,
   });
 
   final Duration position;
@@ -87,6 +95,8 @@ class _CachedProgressBar extends StatefulWidget {
   final List<({int startMs, int endMs})> ranges;
   final Color accent;
   final ValueChanged<Duration>? onSeek;
+  final VoidCallback? onDragStart;
+  final VoidCallback? onDragEnd;
 
   @override
   State<_CachedProgressBar> createState() => _CachedProgressBarState();
@@ -96,25 +106,84 @@ class _CachedProgressBarState extends State<_CachedProgressBar> {
   /// 拖动中的预览位置（毫秒）；null = 没有在拖
   double? _dragMs;
   bool _dragging = false;
+  bool _dragMoved = false;
+
+  /// 松手/点按后的目标位置锁定：在播放器完成网络 seek 前避免滑块闪回旧位置。
+  double? _pendingSeekMs;
+  DateTime? _pendingSeekUntil;
 
   double get _durMs =>
       widget.duration.inMilliseconds.toDouble().clamp(1.0, double.infinity);
 
-  double get _posMs =>
-      (_dragMs ?? widget.position.inMilliseconds.toDouble()).clamp(0.0, _durMs);
+  double get _posMs {
+    final active = _dragMs ?? _activePendingMs();
+    return (active ?? widget.position.inMilliseconds.toDouble()).clamp(0.0, _durMs);
+  }
+
+  double? _activePendingMs() {
+    final target = _pendingSeekMs;
+    final until = _pendingSeekUntil;
+    if (target == null || until == null) return null;
+    if (DateTime.now().isAfter(until) || widget.duration <= Duration.zero) {
+      return null;
+    }
+    return target;
+  }
+
+  @override
+  void didUpdateWidget(covariant _CachedProgressBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final target = _pendingSeekMs;
+    final until = _pendingSeekUntil;
+    if (target != null && until != null) {
+      final posMs = widget.position.inMilliseconds.toDouble();
+      if ((posMs - target).abs() <= 3500 ||
+          DateTime.now().isAfter(until) ||
+          widget.duration <= Duration.zero) {
+        _pendingSeekMs = null;
+        _pendingSeekUntil = null;
+      }
+    }
+  }
 
   double _positionAt(double x, double width) =>
       (x / width).clamp(0.0, 1.0) * _durMs;
 
+  void _commitTarget(double positionMs) {
+    setState(() {
+      _pendingSeekMs = positionMs;
+      _pendingSeekUntil = DateTime.now().add(const Duration(milliseconds: 2800));
+    });
+    widget.onSeek?.call(Duration(milliseconds: positionMs.round()));
+  }
+
   void _finishDrag({required bool commit}) {
     final position = _dragMs;
+    final wasDragging = _dragging;
     setState(() {
       _dragMs = null;
       _dragging = false;
+      _dragMoved = false;
+      if (commit && position != null) {
+        _pendingSeekMs = position;
+        _pendingSeekUntil = DateTime.now().add(const Duration(milliseconds: 2800));
+      }
     });
     if (commit && position != null) {
       widget.onSeek?.call(Duration(milliseconds: position.round()));
     }
+    if (wasDragging) {
+      widget.onDragEnd?.call();
+    }
+  }
+
+  @override
+  void dispose() {
+    if (_dragging) {
+      _dragging = false;
+      widget.onDragEnd?.call();
+    }
+    super.dispose();
   }
 
   @override
@@ -128,40 +197,38 @@ class _CachedProgressBarState extends State<_CachedProgressBar> {
           behavior: HitTestBehavior.opaque,
           onTapUp: interactive
               ? (details) {
-                  seek(
-                    Duration(
-                      milliseconds: _positionAt(
-                        details.localPosition.dx,
-                        width,
-                      ).round(),
-                    ),
-                  );
+                  final target = _positionAt(details.localPosition.dx, width);
+                  _commitTarget(target);
                 }
               : null,
           onHorizontalDragStart: interactive
               ? (details) {
+                  widget.onDragStart?.call();
                   setState(() {
                     _dragging = true;
+                    _dragMoved = false;
+                    _pendingSeekMs = null;
+                    _pendingSeekUntil = null;
                     _dragMs = _positionAt(details.localPosition.dx, width);
                   });
                 }
               : null,
           onHorizontalDragUpdate: interactive
               ? (details) {
-                  setState(
-                    () =>
-                        _dragMs = _positionAt(details.localPosition.dx, width),
-                  );
+                  setState(() {
+                    _dragMoved = true;
+                    _dragMs = _positionAt(details.localPosition.dx, width);
+                  });
                 }
               : null,
           onHorizontalDragEnd: interactive
               ? (_) => _finishDrag(commit: true)
               : null,
           onHorizontalDragCancel: interactive
-              ? () => _finishDrag(commit: false)
+              ? () => _finishDrag(commit: _dragMoved)
               : null,
           child: SizedBox(
-            height: 34,
+            height: 40,
             width: width,
             child: CustomPaint(
               painter: _ProgressPainter(
