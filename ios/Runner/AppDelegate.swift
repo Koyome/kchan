@@ -336,17 +336,32 @@ private final class GlassTabs: NSObject, FlutterPlatformView {
   }
 }
 
+/// 基于 iOS 26 公开 `UIGlassEffect` API 构建的原生液态玻璃底部导航栏。
+///
+/// 整块导航栏只有一个真实液态玻璃胶囊（不再包裹黑盒 `UITabBar`），因此：
+/// - 胶囊坐标与圆角 100% 精确可控，无任何错位或重影；
+/// - 窗花冰封层直接嵌在 `UIVisualEffectView.contentView` 内，随胶囊圆角天然裁切；
+/// - 粉雪堆叠层像素级贴合胶囊顶弧与左右圆角肩部；
+/// - 支持点击切换与左右滑动跟手切换 Tab（配系统轻触觉反馈）。
 @available(iOS 26.0, *)
-final class GlassTabBarView: UIView, UITabBarDelegate {
-  private static let entries = [
+final class GlassTabBarView: UIView {
+  private static let entries: [(title: String, icon: String, selectedIcon: String)] = [
     ("推荐", "star", "star.fill"),
     ("放送", "calendar", "calendar"),
     ("搜索", "magnifyingglass", "magnifyingglass"),
     ("我的", "person.crop.circle", "person.crop.circle.fill"),
   ]
-  private let tabBar = UITabBar()
+
+  private let glassView: UIVisualEffectView
+  private let selectionPill = UIView()
   private let frostView = GlassTabFrostView()
   private let snowView = GlassTabSnowView()
+  private let stackView = UIStackView()
+  private var itemButtons: [GlassTabItemButton] = []
+
+  private let feedback = UISelectionFeedbackGenerator()
+  private var selectedIndex: Int = 0
+  private var dragHoverIndex: Int?
   private var lastReportedPill: CGRect = .zero
   private var lastReportedSize: CGSize = .zero
   private var snowEnabled = false
@@ -356,95 +371,84 @@ final class GlassTabBarView: UIView, UITabBarDelegate {
   var onPillLayout: ((CGRect, CGSize) -> Void)?
 
   override init(frame: CGRect) {
+    let effect = UIGlassEffect(style: .regular)
+    effect.isInteractive = true
+    glassView = UIVisualEffectView(effect: effect)
     super.init(frame: frame)
+
     isOpaque = false
     backgroundColor = .clear
     clipsToBounds = false
 
-    let items = Self.entries.enumerated().map { index, entry in
-      let item = UITabBarItem(title: entry.0, image: UIImage(systemName: entry.1),
-                             selectedImage: UIImage(systemName: entry.2))
-      item.tag = index
-      item.accessibilityIdentifier = "kchan-tab-\(index)"
-      return item
-    }
-    tabBar.setItems(items, animated: false)
-    tabBar.itemPositioning = .fill
-    tabBar.delegate = self
-    tabBar.translatesAutoresizingMaskIntoConstraints = false
-    addSubview(tabBar)
+    glassView.isOpaque = false
+    glassView.layer.cornerCurve = .continuous
+    glassView.clipsToBounds = true
+    addSubview(glassView)
 
+    // 1. 窗花冰封层：直接嵌在真实液态玻璃 contentView 内部，严丝合缝且不遮挡文字图标
     frostView.isUserInteractionEnabled = false
     frostView.isHidden = true
-    addSubview(frostView)
+    frostView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    glassView.contentView.addSubview(frostView)
 
+    // 2. 选中胶囊高亮指示器（位于图标之下、窗花之上）
+    selectionPill.isUserInteractionEnabled = false
+    selectionPill.layer.cornerCurve = .continuous
+    glassView.contentView.addSubview(selectionPill)
+
+    // 3. 四个原生 Tab 按钮
+    stackView.axis = .horizontal
+    stackView.distribution = .fillEqually
+    stackView.alignment = .fill
+    stackView.spacing = 0
+    glassView.contentView.addSubview(stackView)
+
+    for (index, entry) in Self.entries.enumerated() {
+      let btn = GlassTabItemButton(
+        title: entry.title,
+        symbol: entry.icon,
+        selectedSymbol: entry.selectedIcon
+      )
+      btn.tag = index
+      btn.accessibilityIdentifier = "kchan-tab-\(index)"
+      btn.addTarget(self, action: #selector(handleTap(_:)), for: .touchUpInside)
+      itemButtons.append(btn)
+      stackView.addArrangedSubview(btn)
+    }
+
+    // 支持在液态玻璃胶囊上左右滑动切换 Tab
+    let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+    pan.cancelsTouchesInView = false
+    glassView.addGestureRecognizer(pan)
+
+    // 4. 粉雪层：直接堆叠在真实液态玻璃胶囊顶缘并贴合左右圆角肩部
     snowView.isUserInteractionEnabled = false
     snowView.isHidden = true
     addSubview(snowView)
 
-    // UIKit keeps its own height. The surrounding slot leaves room for the lifted lens.
-    NSLayoutConstraint.activate([
-      tabBar.leadingAnchor.constraint(equalTo: leadingAnchor),
-      tabBar.trailingAnchor.constraint(equalTo: trailingAnchor),
-      tabBar.centerYAnchor.constraint(equalTo: centerYAnchor),
-    ])
+    updateVisualStyles()
     select(index: 0)
   }
 
   required init?(coder: NSCoder) { return nil }
 
-  override func didMoveToWindow() {
-    super.didMoveToWindow()
-    guard window != nil else { return }
-    // iOS 26 Liquid Glass subviews finish laying out on the next runloop turn.
-    DispatchQueue.main.async { [weak self] in
-      self?.syncFrostAndSnowLayout()
-    }
-  }
-
   override func layoutSubviews() {
     super.layoutSubviews()
-    tabBar.layoutIfNeeded()
-    syncFrostAndSnowLayout()
-  }
-
-  func select(index: Int) {
-    guard let items = tabBar.items, items.indices.contains(index),
-          tabBar.selectedItem !== items[index] else { return }
-    tabBar.selectedItem = items[index]
-  }
-
-  func setSnowEnabled(_ enabled: Bool, dark: Bool) {
-    let changed = (snowEnabled != enabled) || (isDarkTheme != dark)
-    snowEnabled = enabled
-    isDarkTheme = dark
-    frostView.isHidden = !enabled
-    snowView.isHidden = !enabled
-    if changed {
-      frostView.setDark(dark)
-      snowView.setDark(dark)
-      syncFrostAndSnowLayout()
-    }
-  }
-
-  func updateSnowDrift(_ heights: [CGFloat]) {
-    snowView.updateHeights(heights)
-  }
-
-  private func syncFrostAndSnowLayout() {
     guard bounds.width > 10, bounds.height > 10 else { return }
-    let pill = resolvedGlassPillRect()
-    guard pill.width > 20, pill.height > 20 else { return }
 
-    // 1. 贴合原生液态玻璃胶囊轮廓的静态窗花冰霜层
-    frostView.frame = pill
-    frostView.layer.cornerRadius = pill.height * 0.5
-    frostView.layer.cornerCurve = .continuous
-    frostView.clipsToBounds = true
+    let pill = computedGlassPillRect()
+    glassView.frame = pill
+    glassView.layer.cornerRadius = pill.height * 0.5
+    frostView.frame = glassView.contentView.bounds
 
-    // 2. 直接堆叠在液态玻璃胶囊顶缘并沿圆角弧面收落的粉雪层
-    let headRoom = min(max(12, pill.minY), 22)
-    let shoulderDrop = min(14, pill.height * 0.32)
+    let contentInset: CGFloat = 4
+    let inner = glassView.contentView.bounds.insetBy(dx: contentInset, dy: contentInset)
+    stackView.frame = inner
+    positionSelectionPill(for: dragHoverIndex ?? selectedIndex, animated: false)
+
+    // 粉雪层锚定在同一块真实胶囊的精确顶边，零偏移
+    let headRoom = min(max(14, pill.minY), 24)
+    let shoulderDrop = min(14, pill.height * 0.30)
     let snowFrame = CGRect(
       x: pill.minX,
       y: max(0, pill.minY - headRoom),
@@ -456,7 +460,6 @@ final class GlassTabBarView: UIView, UITabBarDelegate {
       pillTopLocalY: pill.minY - snowFrame.minY,
       capsuleRadius: pill.height * 0.5
     )
-    bringSubviewToFront(frostView)
     bringSubviewToFront(snowView)
 
     let moved = abs(pill.minX - lastReportedPill.minX) > 0.5
@@ -472,66 +475,207 @@ final class GlassTabBarView: UIView, UITabBarDelegate {
     }
   }
 
-  /// 探测 iOS 26 原生 UITabBar 液态玻璃胶囊的实际屏幕区域。
-  private func resolvedGlassPillRect() -> CGRect {
-    var bestPlatter: CGRect?
-    var itemUnion: CGRect = .null
-    var itemCount = 0
-
-    func scan(_ view: UIView, depth: Int) {
-      if depth > 3 { return }
-      for sub in view.subviews {
-        if sub.isHidden || sub.alpha <= 0.01 { continue }
-        let rect = sub.convert(sub.bounds, to: self)
-        if rect.width <= 0 || rect.height <= 0 { continue }
-
-        // 优先命中带大圆角的液态玻璃胶囊容器本身
-        if rect.width >= bounds.width * 0.52,
-           rect.width <= bounds.width - 6,
-           rect.height >= 42,
-           rect.height <= 78,
-           sub.layer.cornerRadius >= 16 {
-          if let existing = bestPlatter {
-            if rect.width > existing.width { bestPlatter = rect }
-          } else {
-            bestPlatter = rect
-          }
-        }
-
-        // 同时收集底部 4 个 tab 按钮的包围盒作为稳健回退
-        if rect.width >= 34,
-           rect.width <= bounds.width * 0.36,
-           rect.height >= 36,
-           rect.height <= 70 {
-          itemUnion = itemUnion.union(rect)
-          itemCount += 1
-        }
-        scan(sub, depth: depth + 1)
-      }
-    }
-
-    scan(tabBar, depth: 0)
-
-    if let platter = bestPlatter {
-      return platter
-    }
-    if itemCount >= 2, !itemUnion.isNull, itemUnion.width >= bounds.width * 0.45 {
-      let expanded = itemUnion.insetBy(dx: -12, dy: -4)
-      let clampedX = max(12, expanded.minX)
-      let clampedMaxX = min(bounds.width - 12, expanded.maxX)
-      let clampedY = max(tabBar.frame.minY, expanded.minY)
-      let clampedH = min(max(48, expanded.height), max(48, tabBar.frame.height))
-      return CGRect(x: clampedX, y: clampedY, width: max(0, clampedMaxX - clampedX), height: clampedH)
-    }
-
-    let fallbackH = min(max(tabBar.frame.height, 56), 64)
-    let fallbackY = tabBar.frame.midY - fallbackH * 0.5
-    let insetX: CGFloat = min(20, bounds.width * 0.06)
-    return CGRect(x: insetX, y: fallbackY, width: max(0, bounds.width - insetX * 2), height: fallbackH)
+  private func computedGlassPillRect() -> CGRect {
+    let marginX = min(20, max(12, bounds.width * 0.048))
+    let maxPillW: CGFloat = 420
+    let pillW = min(max(0, bounds.width - marginX * 2), maxPillW)
+    let pillX = (bounds.width - pillW) * 0.5
+    let pillH: CGFloat = 62
+    // 略偏下留足上方 26~27pt 空间给自然积雪丘，同时底部留足圆角阴影余量
+    let pillY = max(16, (bounds.height - pillH) * 0.5 + 4)
+    return CGRect(x: pillX, y: pillY, width: pillW, height: pillH)
   }
 
-  func tabBar(_ tabBar: UITabBar, didSelect item: UITabBarItem) {
-    onSelect?(item.tag)
+  func select(index: Int) {
+    guard itemButtons.indices.contains(index) else { return }
+    let changed = selectedIndex != index
+    selectedIndex = index
+    for (i, btn) in itemButtons.enumerated() {
+      btn.setActive(i == index, dark: isDarkTheme)
+    }
+    if bounds.width > 10 {
+      positionSelectionPill(for: index, animated: changed && window != nil)
+    }
+  }
+
+  func setSnowEnabled(_ enabled: Bool, dark: Bool) {
+    let changed = (snowEnabled != enabled) || (isDarkTheme != dark)
+    snowEnabled = enabled
+    isDarkTheme = dark
+    frostView.isHidden = !enabled
+    snowView.isHidden = !enabled
+    if changed {
+      updateVisualStyles()
+      frostView.setDark(dark)
+      snowView.setDark(dark)
+      for (i, btn) in itemButtons.enumerated() {
+        btn.setActive(i == selectedIndex, dark: dark)
+      }
+    }
+  }
+
+  func updateSnowDrift(_ heights: [CGFloat]) {
+    snowView.updateHeights(heights)
+  }
+
+  private func updateVisualStyles() {
+    selectionPill.backgroundColor = isDarkTheme
+      ? UIColor.white.withAlphaComponent(0.14)
+      : UIColor.black.withAlphaComponent(0.075)
+    selectionPill.layer.borderWidth = 0.5
+    selectionPill.layer.borderColor = (isDarkTheme
+      ? UIColor.white.withAlphaComponent(0.16)
+      : UIColor.white.withAlphaComponent(0.65)).cgColor
+  }
+
+  private func positionSelectionPill(for index: Int, animated: Bool) {
+    let inner = stackView.frame
+    guard inner.width > 4, inner.height > 4, !itemButtons.isEmpty else { return }
+    let count = CGFloat(itemButtons.count)
+    let slotW = inner.width / count
+    let target = CGRect(
+      x: inner.minX + slotW * CGFloat(index),
+      y: inner.minY,
+      width: slotW,
+      height: inner.height
+    )
+    let apply = {
+      self.selectionPill.frame = target
+      self.selectionPill.layer.cornerRadius = target.height * 0.5
+    }
+    if animated {
+      UIView.animate(
+        withDuration: 0.30,
+        delay: 0,
+        usingSpringWithDamping: 0.78,
+        initialSpringVelocity: 0.4,
+        options: [.allowUserInteraction, .beginFromCurrentState],
+        animations: apply
+      )
+    } else {
+      apply()
+    }
+  }
+
+  @objc private func handleTap(_ sender: GlassTabItemButton) {
+    let target = sender.tag
+    guard itemButtons.indices.contains(target) else { return }
+    if target != selectedIndex {
+      feedback.selectionChanged()
+      select(index: target)
+      onSelect?(target)
+    }
+  }
+
+  @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
+    let inner = stackView.frame
+    guard inner.width > 4, !itemButtons.isEmpty else { return }
+    let locX = gesture.location(in: glassView.contentView).x
+    let raw = Int(floor(((locX - inner.minX) / inner.width) * CGFloat(itemButtons.count)))
+    let clamped = max(0, min(itemButtons.count - 1, raw))
+
+    switch gesture.state {
+    case .began:
+      feedback.prepare()
+      dragHoverIndex = clamped
+      positionSelectionPill(for: clamped, animated: true)
+    case .changed:
+      if dragHoverIndex != clamped {
+        dragHoverIndex = clamped
+        feedback.selectionChanged()
+        positionSelectionPill(for: clamped, animated: true)
+      }
+    case .ended:
+      dragHoverIndex = nil
+      if clamped != selectedIndex {
+        select(index: clamped)
+        onSelect?(clamped)
+      } else {
+        positionSelectionPill(for: selectedIndex, animated: true)
+      }
+    default:
+      dragHoverIndex = nil
+      positionSelectionPill(for: selectedIndex, animated: true)
+    }
+  }
+}
+
+@available(iOS 26.0, *)
+private final class GlassTabItemButton: UIControl {
+  private let symbol: String
+  private let selectedSymbol: String
+  private let iconView = UIImageView()
+  private let titleLabel = UILabel()
+  private var active = false
+
+  init(title: String, symbol: String, selectedSymbol: String) {
+    self.symbol = symbol
+    self.selectedSymbol = selectedSymbol
+    super.init(frame: .zero)
+
+    isOpaque = false
+    backgroundColor = .clear
+    isAccessibilityElement = true
+    accessibilityLabel = title
+    accessibilityTraits = .button
+
+    iconView.contentMode = .scaleAspectFit
+    iconView.isUserInteractionEnabled = false
+
+    titleLabel.text = title
+    titleLabel.textAlignment = .center
+    titleLabel.font = UIFontMetrics(forTextStyle: .caption2)
+      .scaledFont(for: .systemFont(ofSize: 10.5, weight: .medium), maximumPointSize: 13)
+    titleLabel.adjustsFontForContentSizeCategory = true
+    titleLabel.lineBreakMode = .byTruncatingTail
+    titleLabel.isUserInteractionEnabled = false
+
+    addSubview(iconView)
+    addSubview(titleLabel)
+  }
+
+  required init?(coder: NSCoder) { return nil }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    let w = bounds.width
+    let h = bounds.height
+    let iconSize: CGFloat = 21
+    let labelH = min(15, ceil(titleLabel.intrinsicContentSize.height))
+    let gap: CGFloat = 2.5
+    let totalH = iconSize + gap + labelH
+    let topY = max(4, (h - totalH) * 0.5)
+    iconView.frame = CGRect(x: (w - iconSize) * 0.5, y: topY, width: iconSize, height: iconSize)
+    titleLabel.frame = CGRect(x: 2, y: topY + iconSize + gap, width: max(0, w - 4), height: labelH)
+  }
+
+  func setActive(_ isActive: Bool, dark: Bool) {
+    active = isActive
+    let name = isActive ? selectedSymbol : symbol
+    let weight: UIImage.SymbolWeight = isActive ? .semibold : .regular
+    let config = UIImage.SymbolConfiguration(pointSize: 18, weight: weight)
+    iconView.image = UIImage(systemName: name, withConfiguration: config)?
+      .withRenderingMode(.alwaysTemplate)
+    let color: UIColor = isActive
+      ? (dark ? UIColor(red: 0.96, green: 0.98, blue: 1.0, alpha: 1.0) : UIColor(red: 0.08, green: 0.11, blue: 0.15, alpha: 1.0))
+      : (dark ? UIColor.white.withAlphaComponent(0.62) : UIColor.black.withAlphaComponent(0.56))
+    iconView.tintColor = color
+    titleLabel.textColor = color
+    titleLabel.font = UIFontMetrics(forTextStyle: .caption2)
+      .scaledFont(for: .systemFont(ofSize: 10.5, weight: isActive ? .semibold : .medium), maximumPointSize: 13)
+    if isActive {
+      accessibilityTraits.insert(.selected)
+    } else {
+      accessibilityTraits.remove(.selected)
+    }
+  }
+
+  override var isHighlighted: Bool {
+    didSet {
+      UIView.animate(withDuration: 0.12) {
+        self.transform = self.isHighlighted ? CGAffineTransform(scaleX: 0.94, y: 0.94) : .identity
+      }
+    }
   }
 }
 
@@ -777,7 +921,16 @@ private final class GlassTabSnowView: UIView {
       let topY = max(0.5, baseY - max(0, h))
       if topY < minTopY { minTopY = topY }
       topPts.append(CGPoint(x: x, y: topY))
-      botPts.append(CGPoint(x: x, y: baseY + 1.0))
+      // 雪堆向下自然微压进液态玻璃顶缘约 3.5pt（两端收薄），像真正搭在玻璃上而非悬空
+      var drape: CGFloat = 3.5
+      if i < taperCols {
+        let t = CGFloat(i) / CGFloat(taperCols)
+        drape *= t * t * (3 - 2 * t)
+      } else if i > n - 1 - taperCols {
+        let t = CGFloat(n - 1 - i) / CGFloat(taperCols)
+        drape *= t * t * (3 - 2 * t)
+      }
+      botPts.append(CGPoint(x: x, y: min(rect.height - 2.5, baseY + drape)))
     }
 
     let path = UIBezierPath()
@@ -796,25 +949,43 @@ private final class GlassTabSnowView: UIView {
     }
     path.close()
 
+    // 淡蓝灰接触阴影：让白雪在浅/深液态玻璃上都呈现真实的贴合立体感
+    ctx.saveGState()
+    let shadowColor = UIColor(
+      red: 0.44,
+      green: 0.58,
+      blue: 0.75,
+      alpha: isDark ? 0.36 : 0.30
+    ).cgColor
+    ctx.setShadow(offset: CGSize(width: 0, height: 1.5), blur: 3.0, color: shadowColor)
+    ctx.setFillColor(
+      (isDark
+        ? UIColor(red: 0.85, green: 0.91, blue: 0.97, alpha: 0.90)
+        : UIColor(red: 0.95, green: 0.98, blue: 1.0, alpha: 0.94)).cgColor
+    )
+    ctx.addPath(path.cgPath)
+    ctx.fillPath()
+    ctx.restoreGState()
+
     ctx.saveGState()
     path.addClip()
     let cs = CGColorSpaceCreateDeviceRGB()
     let colors: [CGColor] = isDark
       ? [
-          UIColor(red: 0.92, green: 0.95, blue: 0.99, alpha: 0.96).cgColor,
-          UIColor(red: 0.86, green: 0.91, blue: 0.96, alpha: 0.94).cgColor,
-          UIColor(red: 0.76, green: 0.84, blue: 0.92, alpha: 0.91).cgColor,
+          UIColor(red: 0.93, green: 0.96, blue: 1.0, alpha: 0.97).cgColor,
+          UIColor(red: 0.86, green: 0.91, blue: 0.97, alpha: 0.95).cgColor,
+          UIColor(red: 0.76, green: 0.85, blue: 0.93, alpha: 0.92).cgColor,
         ]
       : [
           UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.98).cgColor,
-          UIColor(red: 0.92, green: 0.95, blue: 0.99, alpha: 0.95).cgColor,
-          UIColor(red: 0.82, green: 0.89, blue: 0.96, alpha: 0.92).cgColor,
+          UIColor(red: 0.92, green: 0.96, blue: 0.99, alpha: 0.96).cgColor,
+          UIColor(red: 0.82, green: 0.89, blue: 0.96, alpha: 0.93).cgColor,
         ]
     if let grad = CGGradient(colorsSpace: cs, colors: colors as CFArray, locations: [0, 0.58, 1]) {
       ctx.drawLinearGradient(
         grad,
         start: CGPoint(x: 0, y: minTopY),
-        end: CGPoint(x: 0, y: pillTopLocalY + 4),
+        end: CGPoint(x: 0, y: pillTopLocalY + 4.5),
         options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
       )
     }

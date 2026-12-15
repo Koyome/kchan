@@ -690,7 +690,7 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
               builder: (_, _) {
                 final pill = _glassPillMetrics;
                 final glassGroundBottom = reserveGlassTabs
-                    ? (tabBottom + (_IosGlassTabs.height - (pill?.topInView ?? 23.0)))
+                    ? (tabBottom + (_IosGlassTabs.height - (pill?.topInView ?? 27.0)))
                     : 0.0;
                 final glassLeft = reserveGlassTabs ? (safe.left + (pill?.left ?? 22.0)) : 0.0;
                 final glassRight = reserveGlassTabs ? (safe.right + (pill?.right ?? 22.0)) : 0.0;
