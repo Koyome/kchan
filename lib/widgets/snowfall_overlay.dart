@@ -63,7 +63,8 @@ class SnowfallSimulation {
   double _width = 0;
   double _height = 0;
   double _groundY = 0;
-  double _horizontalInset = 0;
+  double _leftInset = 0;
+  double _rightInset = 0;
   bool _initialized = false;
 
   double _elapsed = 0;
@@ -75,7 +76,9 @@ class SnowfallSimulation {
   double get width => _width;
   double get height => _height;
   double get groundY => _groundY;
-  double get horizontalInset => _horizontalInset;
+  double get horizontalInset => _leftInset;
+  double get leftInset => _leftInset;
+  double get rightInset => _rightInset;
   bool get isSettling => _settling;
   int get resetCycles => _resetCycles;
   double get elapsed => _elapsed;
@@ -135,7 +138,7 @@ class SnowfallSimulation {
           math.cos(u * math.pi * f2 + p2) * 0.38;
       final grain = math.sin(u * math.pi * f3 + p3) * 0.26 +
           math.cos(u * math.pi * f4 + p4) * 0.16;
-      final edgeTaper = _horizontalInset > 0
+      final edgeTaper = (_leftInset > 0 || _rightInset > 0)
           ? math.sin(u * math.pi).clamp(0.28, 1.0)
           : 1.0;
       _residualTarget[i] =
@@ -148,16 +151,19 @@ class SnowfallSimulation {
     required double height,
     required double groundY,
     double horizontalInset = 0,
+    double? rightInset,
   }) {
     if (width <= 0 || height <= 0) return;
     final clampedGround = groundY.clamp(24.0, height);
-    final clampedInset = horizontalInset.clamp(0.0, width * 0.25);
+    final clampedLeft = horizontalInset.clamp(0.0, width * 0.30);
+    final clampedRight = (rightInset ?? horizontalInset).clamp(0.0, width * 0.30);
 
     if (!_initialized) {
       _width = width;
       _height = height;
       _groundY = clampedGround;
-      _horizontalInset = clampedInset;
+      _leftInset = clampedLeft;
+      _rightInset = clampedRight;
       _initialized = true;
       _generateResidualContour();
       for (var i = 0; i < columns; i++) {
@@ -180,8 +186,9 @@ class SnowfallSimulation {
     _width = width;
     _height = height;
     _groundY = clampedGround;
-    if ((_horizontalInset - clampedInset).abs() > 0.5) {
-      _horizontalInset = clampedInset;
+    if ((_leftInset - clampedLeft).abs() > 0.5 || (_rightInset - clampedRight).abs() > 0.5) {
+      _leftInset = clampedLeft;
+      _rightInset = clampedRight;
       _generateResidualContour();
     }
   }
@@ -218,9 +225,9 @@ class SnowfallSimulation {
   }
 
   double heightAtX(double px) {
-    final spanW = _width - _horizontalInset * 2;
+    final spanW = _width - _leftInset - _rightInset;
     if (spanW <= 1) return 0;
-    final u = (px - _horizontalInset) / spanW;
+    final u = (px - _leftInset) / spanW;
     if (u < 0 || u > 1) return 0;
     final pos = u * (columns - 1);
     final idx = pos.floor().clamp(0, columns - 2);
@@ -229,9 +236,9 @@ class SnowfallSimulation {
   }
 
   void _deposit(double px, double radius) {
-    final spanW = _width - _horizontalInset * 2;
+    final spanW = _width - _leftInset - _rightInset;
     if (spanW <= 1) return;
-    final u = (px - _horizontalInset) / spanW;
+    final u = (px - _leftInset) / spanW;
     if (u < 0 || u > 1) return;
     final center = (u * (columns - 1)).round().clamp(0, columns - 1);
 
@@ -272,12 +279,22 @@ class SnowfallSimulation {
       _x[i] = nx;
 
       final ny = _y[i] + _vy[i] * dt;
-      final surfaceY = _groundY - heightAtX(nx);
-      if (ny >= surfaceY) {
-        _deposit(nx, _radius[i]);
-        _spawnFlake(i, randomY: false);
+      final overSpan = nx >= _leftInset && nx <= (_width - _rightInset);
+      if (overSpan) {
+        final surfaceY = _groundY - heightAtX(nx);
+        if (ny >= surfaceY) {
+          _deposit(nx, _radius[i]);
+          _spawnFlake(i, randomY: false);
+        } else {
+          _y[i] = ny;
+        }
       } else {
-        _y[i] = ny;
+        // 浮空胶囊导航栏两侧空隙里的雪花自然飘落至屏幕底部，不在半空截断
+        if (ny >= _height + 2) {
+          _spawnFlake(i, randomY: false);
+        } else {
+          _y[i] = ny;
+        }
       }
     }
 
@@ -338,6 +355,9 @@ class SnowfallOverlay extends StatefulWidget {
     this.active = true,
     this.groundInsetBottom = 0,
     this.horizontalInset = 0,
+    this.rightInset,
+    this.drawSnowdrift = true,
+    this.onDriftChanged,
     this.lowPower = false,
     this.simulation,
   });
@@ -346,6 +366,14 @@ class SnowfallOverlay extends StatefulWidget {
   final bool active;
   final double groundInsetBottom;
   final double horizontalInset;
+  final double? rightInset;
+
+  /// 当原生 iOS 液态玻璃导航栏自行在顶层绘制积雪丘时，置为 false 避免底层重复绘制。
+  final bool drawSnowdrift;
+
+  /// 节流回调（约 300ms/次）：把当前积雪高度数组同步给原生导航栏顶层渲染。
+  final ValueChanged<Float32List>? onDriftChanged;
+
   final bool lowPower;
   final SnowfallSimulation? simulation;
 
@@ -363,6 +391,8 @@ class _SnowfallOverlayState extends State<SnowfallOverlay>
 
   Duration _lastTick = Duration.zero;
   int _lastPaintMs = -1000;
+  int _lastDriftEmitMs = -1000;
+  Float32List? _driftBuffer;
   bool _appResumed = true;
   bool _reduceMotion = false;
 
@@ -435,6 +465,26 @@ class _SnowfallOverlayState extends State<SnowfallOverlay>
 
     _sim.step(dt);
     _repaint.pulse();
+    _maybeEmitDrift(ms);
+  }
+
+  void _maybeEmitDrift(int elapsedMs, {bool force = false}) {
+    final cb = widget.onDriftChanged;
+    if (cb == null) return;
+    final interval = _sim.isSettling ? 160 : 360;
+    if (!force && _lastDriftEmitMs >= 0 && elapsedMs - _lastDriftEmitMs < interval) {
+      return;
+    }
+    _lastDriftEmitMs = elapsedMs;
+    final n = _sim.columns;
+    final buf = (_driftBuffer != null && _driftBuffer!.length == n)
+        ? _driftBuffer!
+        : (_driftBuffer = Float32List(n));
+    final h = _sim.heights;
+    for (var i = 0; i < n; i++) {
+      buf[i] = h[i];
+    }
+    cb(buf);
   }
 
   @override
@@ -463,7 +513,15 @@ class _SnowfallOverlayState extends State<SnowfallOverlay>
               height: h,
               groundY: groundY,
               horizontalInset: widget.horizontalInset,
+              rightInset: widget.rightInset,
             );
+            if (widget.onDriftChanged != null && _lastDriftEmitMs < 0) {
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (mounted && widget.enabled) {
+                  _maybeEmitDrift(0, force: true);
+                }
+              });
+            }
             return CustomPaint(
               size: Size(w, h),
               painter: _SnowfallPainter(
@@ -471,6 +529,7 @@ class _SnowfallOverlayState extends State<SnowfallOverlay>
                 repaint: _repaint,
                 dark: dark,
                 staticOnly: _reduceMotion,
+                drawSnowdrift: widget.drawSnowdrift,
               ),
             );
           },
@@ -490,11 +549,13 @@ class _SnowfallPainter extends CustomPainter {
     required Listenable repaint,
     required this.dark,
     required this.staticOnly,
+    required this.drawSnowdrift,
   }) : super(repaint: repaint);
 
   final SnowfallSimulation sim;
   final bool dark;
   final bool staticOnly;
+  final bool drawSnowdrift;
 
   final Paint _flakePaint = Paint()..style = PaintingStyle.fill;
   final Paint _driftFillPaint = Paint()..style = PaintingStyle.fill;
@@ -525,7 +586,7 @@ class _SnowfallPainter extends CustomPainter {
 
       for (var i = 0; i < count; i++) {
         final y = ys[i];
-        if (y < -4 || y > sim.groundY + 2) continue;
+        if (y < -4 || y > size.height + 2) continue;
         final x = xs[i];
         final r = rs[i];
         final a = alphas[i];
@@ -543,15 +604,17 @@ class _SnowfallPainter extends CustomPainter {
     }
 
     // 2. 高细度自然粉雪雪丘（哑光粉雪质感，无塑料高光描边）
-    _paintSnowdrift(canvas, size);
+    if (drawSnowdrift) {
+      _paintSnowdrift(canvas, size);
+    }
   }
 
   void _paintSnowdrift(Canvas canvas, Size size) {
     final n = sim.columns;
     if (n < 4) return;
     final heights = sim.heights;
-    final left = sim.horizontalInset;
-    final spanW = size.width - left * 2;
+    final left = sim.leftInset;
+    final spanW = size.width - left - sim.rightInset;
     if (spanW <= 4) return;
     final baseY = sim.groundY;
     final dx = spanW / (n - 1);
@@ -627,7 +690,9 @@ class _SnowfallPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _SnowfallPainter oldDelegate) =>
-      oldDelegate.dark != dark || oldDelegate.staticOnly != staticOnly;
+      oldDelegate.dark != dark ||
+      oldDelegate.staticOnly != staticOnly ||
+      oldDelegate.drawSnowdrift != drawSnowdrift;
 }
 
 /// 底部导航栏「窗花冰霜」冰封包裹层（纯静态 RepaintBoundary 矢量纹理，0 额外帧刷新耗电）。

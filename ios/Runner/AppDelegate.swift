@@ -278,11 +278,29 @@ private final class GlassTabs: NSObject, FlutterPlatformView {
     tabs.onSelect = { [weak self] index in
       self?.channel.invokeMethod("select", arguments: index)
     }
+    tabs.onPillLayout = { [weak self] pillRect, viewSize in
+      self?.channel.invokeMethod("layout", arguments: [
+        "left": Double(pillRect.minX),
+        "top": Double(pillRect.minY),
+        "width": Double(pillRect.width),
+        "height": Double(pillRect.height),
+        "viewWidth": Double(viewSize.width),
+        "viewHeight": Double(viewSize.height),
+      ])
+    }
     update(args)
     channel.setMethodCallHandler { [weak self] call, result in
-      guard call.method == "update" else { result(FlutterMethodNotImplemented); return }
-      self?.update(call.arguments)
-      result(nil)
+      guard let self else { result(nil); return }
+      switch call.method {
+      case "update":
+        self.update(call.arguments)
+        result(nil)
+      case "snowDrift":
+        self.applySnowDrift(call.arguments)
+        result(nil)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
     }
   }
 
@@ -292,8 +310,29 @@ private final class GlassTabs: NSObject, FlutterPlatformView {
 
   private func update(_ args: Any?) {
     guard let args = args as? [String: Any], let index = args["index"] as? Int else { return }
-    tabs.overrideUserInterfaceStyle = args["dark"] as? Bool == true ? .dark : .light
+    let isDark = args["dark"] as? Bool == true
+    let snowEnabled = args["snow"] as? Bool ?? false
+    tabs.overrideUserInterfaceStyle = isDark ? .dark : .light
     tabs.select(index: index)
+    tabs.setSnowEnabled(snowEnabled, dark: isDark)
+  }
+
+  private func applySnowDrift(_ args: Any?) {
+    if let typed = args as? FlutterStandardTypedData, typed.type == .float32 {
+      let count = typed.data.count / MemoryLayout<Float>.size
+      guard count >= 4 else { return }
+      var heights = [CGFloat]()
+      heights.reserveCapacity(count)
+      typed.data.withUnsafeBytes { raw in
+        let ptr = raw.bindMemory(to: Float.self)
+        for i in 0..<count {
+          heights.append(CGFloat(ptr[i]))
+        }
+      }
+      tabs.updateSnowDrift(heights)
+    } else if let list = args as? [NSNumber], list.count >= 4 {
+      tabs.updateSnowDrift(list.map { CGFloat($0.doubleValue) })
+    }
   }
 }
 
@@ -306,12 +345,21 @@ final class GlassTabBarView: UIView, UITabBarDelegate {
     ("我的", "person.crop.circle", "person.crop.circle.fill"),
   ]
   private let tabBar = UITabBar()
+  private let frostView = GlassTabFrostView()
+  private let snowView = GlassTabSnowView()
+  private var lastReportedPill: CGRect = .zero
+  private var lastReportedSize: CGSize = .zero
+  private var snowEnabled = false
+  private var isDarkTheme = false
+
   var onSelect: ((Int) -> Void)?
+  var onPillLayout: ((CGRect, CGSize) -> Void)?
 
   override init(frame: CGRect) {
     super.init(frame: frame)
     isOpaque = false
     backgroundColor = .clear
+    clipsToBounds = false
 
     let items = Self.entries.enumerated().map { index, entry in
       let item = UITabBarItem(title: entry.0, image: UIImage(systemName: entry.1),
@@ -325,6 +373,15 @@ final class GlassTabBarView: UIView, UITabBarDelegate {
     tabBar.delegate = self
     tabBar.translatesAutoresizingMaskIntoConstraints = false
     addSubview(tabBar)
+
+    frostView.isUserInteractionEnabled = false
+    frostView.isHidden = true
+    addSubview(frostView)
+
+    snowView.isUserInteractionEnabled = false
+    snowView.isHidden = true
+    addSubview(snowView)
+
     // UIKit keeps its own height. The surrounding slot leaves room for the lifted lens.
     NSLayoutConstraint.activate([
       tabBar.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -336,14 +393,448 @@ final class GlassTabBarView: UIView, UITabBarDelegate {
 
   required init?(coder: NSCoder) { return nil }
 
+  override func didMoveToWindow() {
+    super.didMoveToWindow()
+    guard window != nil else { return }
+    // iOS 26 Liquid Glass subviews finish laying out on the next runloop turn.
+    DispatchQueue.main.async { [weak self] in
+      self?.syncFrostAndSnowLayout()
+    }
+  }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    tabBar.layoutIfNeeded()
+    syncFrostAndSnowLayout()
+  }
+
   func select(index: Int) {
     guard let items = tabBar.items, items.indices.contains(index),
           tabBar.selectedItem !== items[index] else { return }
     tabBar.selectedItem = items[index]
   }
 
+  func setSnowEnabled(_ enabled: Bool, dark: Bool) {
+    let changed = (snowEnabled != enabled) || (isDarkTheme != dark)
+    snowEnabled = enabled
+    isDarkTheme = dark
+    frostView.isHidden = !enabled
+    snowView.isHidden = !enabled
+    if changed {
+      frostView.setDark(dark)
+      snowView.setDark(dark)
+      syncFrostAndSnowLayout()
+    }
+  }
+
+  func updateSnowDrift(_ heights: [CGFloat]) {
+    snowView.updateHeights(heights)
+  }
+
+  private func syncFrostAndSnowLayout() {
+    guard bounds.width > 10, bounds.height > 10 else { return }
+    let pill = resolvedGlassPillRect()
+    guard pill.width > 20, pill.height > 20 else { return }
+
+    // 1. 贴合原生液态玻璃胶囊轮廓的静态窗花冰霜层
+    frostView.frame = pill
+    frostView.layer.cornerRadius = pill.height * 0.5
+    frostView.layer.cornerCurve = .continuous
+    frostView.clipsToBounds = true
+
+    // 2. 直接堆叠在液态玻璃胶囊顶缘并沿圆角弧面收落的粉雪层
+    let headRoom = min(max(12, pill.minY), 22)
+    let shoulderDrop = min(14, pill.height * 0.32)
+    let snowFrame = CGRect(
+      x: pill.minX,
+      y: max(0, pill.minY - headRoom),
+      width: pill.width,
+      height: headRoom + shoulderDrop
+    )
+    snowView.frame = snowFrame
+    snowView.configureGeometry(
+      pillTopLocalY: pill.minY - snowFrame.minY,
+      capsuleRadius: pill.height * 0.5
+    )
+    bringSubviewToFront(frostView)
+    bringSubviewToFront(snowView)
+
+    let moved = abs(pill.minX - lastReportedPill.minX) > 0.5
+      || abs(pill.minY - lastReportedPill.minY) > 0.5
+      || abs(pill.width - lastReportedPill.width) > 0.5
+      || abs(pill.height - lastReportedPill.height) > 0.5
+      || abs(bounds.width - lastReportedSize.width) > 0.5
+      || abs(bounds.height - lastReportedSize.height) > 0.5
+    if moved {
+      lastReportedPill = pill
+      lastReportedSize = bounds.size
+      onPillLayout?(pill, bounds.size)
+    }
+  }
+
+  /// 探测 iOS 26 原生 UITabBar 液态玻璃胶囊的实际屏幕区域。
+  private func resolvedGlassPillRect() -> CGRect {
+    var bestPlatter: CGRect?
+    var itemUnion: CGRect = .null
+    var itemCount = 0
+
+    func scan(_ view: UIView, depth: Int) {
+      if depth > 3 { return }
+      for sub in view.subviews {
+        if sub.isHidden || sub.alpha <= 0.01 { continue }
+        let rect = sub.convert(sub.bounds, to: self)
+        if rect.width <= 0 || rect.height <= 0 { continue }
+
+        // 优先命中带大圆角的液态玻璃胶囊容器本身
+        if rect.width >= bounds.width * 0.52,
+           rect.width <= bounds.width - 6,
+           rect.height >= 42,
+           rect.height <= 78,
+           sub.layer.cornerRadius >= 16 {
+          if let existing = bestPlatter {
+            if rect.width > existing.width { bestPlatter = rect }
+          } else {
+            bestPlatter = rect
+          }
+        }
+
+        // 同时收集底部 4 个 tab 按钮的包围盒作为稳健回退
+        if rect.width >= 34,
+           rect.width <= bounds.width * 0.36,
+           rect.height >= 36,
+           rect.height <= 70 {
+          itemUnion = itemUnion.union(rect)
+          itemCount += 1
+        }
+        scan(sub, depth: depth + 1)
+      }
+    }
+
+    scan(tabBar, depth: 0)
+
+    if let platter = bestPlatter {
+      return platter
+    }
+    if itemCount >= 2, !itemUnion.isNull, itemUnion.width >= bounds.width * 0.45 {
+      let expanded = itemUnion.insetBy(dx: -12, dy: -4)
+      let clampedX = max(12, expanded.minX)
+      let clampedMaxX = min(bounds.width - 12, expanded.maxX)
+      let clampedY = max(tabBar.frame.minY, expanded.minY)
+      let clampedH = min(max(48, expanded.height), max(48, tabBar.frame.height))
+      return CGRect(x: clampedX, y: clampedY, width: max(0, clampedMaxX - clampedX), height: clampedH)
+    }
+
+    let fallbackH = min(max(tabBar.frame.height, 56), 64)
+    let fallbackY = tabBar.frame.midY - fallbackH * 0.5
+    let insetX: CGFloat = min(20, bounds.width * 0.06)
+    return CGRect(x: insetX, y: fallbackY, width: max(0, bounds.width - insetX * 2), height: fallbackH)
+  }
+
   func tabBar(_ tabBar: UITabBar, didSelect item: UITabBarItem) {
     onSelect?(item.tag)
+  }
+}
+
+/// 原生液态玻璃胶囊上的静态窗花冰封层（只在尺寸或深浅色变化时重绘一次，零耗电）。
+@available(iOS 26.0, *)
+private final class GlassTabFrostView: UIView {
+  private var isDark = false
+
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    isOpaque = false
+    backgroundColor = .clear
+    contentMode = .redraw
+  }
+
+  required init?(coder: NSCoder) { return nil }
+
+  func setDark(_ dark: Bool) {
+    guard isDark != dark else { return }
+    isDark = dark
+    setNeedsDisplay()
+  }
+
+  override func draw(_ rect: CGRect) {
+    guard let ctx = UIGraphicsGetCurrentContext(), rect.width > 10, rect.height > 10 else { return }
+    let w = rect.width
+    let h = rect.height
+    let cs = CGColorSpaceCreateDeviceRGB()
+
+    // 1. 左右圆角边渗入的冰霜薄雾（中间四个图标保持完全通透）
+    let rightColors: [CGColor] = isDark
+      ? [
+          UIColor(red: 0.80, green: 0.89, blue: 0.99, alpha: 0.24).cgColor,
+          UIColor(red: 0.61, green: 0.76, blue: 0.91, alpha: 0.11).cgColor,
+          UIColor.clear.cgColor,
+        ]
+      : [
+          UIColor(red: 0.71, green: 0.83, blue: 0.94, alpha: 0.36).cgColor,
+          UIColor(red: 0.82, green: 0.90, blue: 0.97, alpha: 0.16).cgColor,
+          UIColor.clear.cgColor,
+        ]
+    if let grad = CGGradient(colorsSpace: cs, colors: rightColors as CFArray, locations: [0, 0.48, 1]) {
+      let c = CGPoint(x: w * 0.96, y: h * 0.38)
+      ctx.drawRadialGradient(grad, startCenter: c, startRadius: 0, endCenter: c, endRadius: w * 0.26, options: [])
+    }
+
+    let leftColors: [CGColor] = isDark
+      ? [
+          UIColor(red: 0.77, green: 0.88, blue: 0.98, alpha: 0.20).cgColor,
+          UIColor(red: 0.56, green: 0.72, blue: 0.88, alpha: 0.08).cgColor,
+          UIColor.clear.cgColor,
+        ]
+      : [
+          UIColor(red: 0.71, green: 0.84, blue: 0.95, alpha: 0.32).cgColor,
+          UIColor(red: 0.82, green: 0.91, blue: 0.97, alpha: 0.14).cgColor,
+          UIColor.clear.cgColor,
+        ]
+    if let grad = CGGradient(colorsSpace: cs, colors: leftColors as CFArray, locations: [0, 0.5, 1]) {
+      let c = CGPoint(x: w * 0.04, y: h * 0.62)
+      ctx.drawRadialGradient(grad, startCenter: c, startRadius: 0, endCenter: c, endRadius: w * 0.22, options: [])
+    }
+
+    // 顶边极轻冷霜薄带
+    let topH = min(16, h * 0.30)
+    let topColors: [CGColor] = isDark
+      ? [UIColor(red: 0.83, green: 0.91, blue: 0.99, alpha: 0.18).cgColor, UIColor.clear.cgColor]
+      : [UIColor(red: 0.73, green: 0.84, blue: 0.94, alpha: 0.30).cgColor, UIColor.clear.cgColor]
+    if let grad = CGGradient(colorsSpace: cs, colors: topColors as CFArray, locations: [0, 1]) {
+      ctx.drawLinearGradient(grad, start: .zero, end: CGPoint(x: 0, y: topH), options: [])
+    }
+
+    // 2. 确定性 60° 树枝状冰晶霜针（紧贴胶囊左右圆角边缘）
+    var seed: UInt64 = 20260119
+    func nextRand() -> CGFloat {
+      seed = seed &* 6364136223846793005 &+ 1442695040888963407
+      return CGFloat((seed >> 33) & 0x7fffffff) / CGFloat(0x7fffffff)
+    }
+
+    let needleColor = isDark
+      ? UIColor(red: 0.92, green: 0.96, blue: 1.0, alpha: 1.0)
+      : UIColor(red: 0.49, green: 0.65, blue: 0.81, alpha: 1.0)
+    ctx.setLineCap(.round)
+
+    func drawBranch(_ origin: CGPoint, angle: CGFloat, length: CGFloat, depth: Int, alpha: CGFloat, width: CGFloat) {
+      if length < 2.2 || alpha < 0.025 { return }
+      let end = CGPoint(x: origin.x + cos(angle) * length, y: origin.y + sin(angle) * length)
+      ctx.setLineWidth(width)
+      ctx.setStrokeColor(needleColor.withAlphaComponent(alpha).cgColor)
+      ctx.beginPath()
+      ctx.move(to: origin)
+      ctx.addLine(to: end)
+      ctx.strokePath()
+
+      if depth >= 2 { return }
+      let subCount = depth == 0 ? 3 : 2
+      for s in 1...subCount {
+        let t = CGFloat(s) / (CGFloat(subCount) + 0.55)
+        let pivot = CGPoint(x: origin.x + (end.x - origin.x) * t, y: origin.y + (end.y - origin.y) * t)
+        let subLen = length * (0.46 - t * 0.14) * (0.8 + nextRand() * 0.35)
+        let spread: CGFloat = 0.58
+        for sign: CGFloat in [-1, 1] {
+          if nextRand() < 0.22 { continue }
+          drawBranch(
+            pivot,
+            angle: angle + sign * (spread + (nextRand() - 0.5) * 0.16),
+            length: subLen,
+            depth: depth + 1,
+            alpha: alpha * 0.72,
+            width: width * 0.72
+          )
+        }
+      }
+    }
+
+    let rightSeeds: [(CGFloat, CGFloat, CGFloat, CGFloat, CGFloat)] = [
+      (w - 2, h * 0.16, 2.48, min(32, h * 0.52), isDark ? 0.28 : 0.38),
+      (w - 14, 1, 2.02, min(24, h * 0.40), isDark ? 0.22 : 0.30),
+      (w - 30, 1, 1.72, min(18, h * 0.30), isDark ? 0.17 : 0.24),
+      (w - 1, h * 0.48, 2.84, min(28, h * 0.46), isDark ? 0.22 : 0.30),
+      (w - 3, h * 0.80, 3.24, min(22, h * 0.36), isDark ? 0.18 : 0.25),
+    ]
+    for item in rightSeeds {
+      drawBranch(CGPoint(x: item.0, y: item.1), angle: item.2, length: item.3, depth: 0, alpha: item.4, width: 0.50)
+    }
+
+    let leftSeeds: [(CGFloat, CGFloat, CGFloat, CGFloat, CGFloat)] = [
+      (2, h * 0.82, -0.58, min(28, h * 0.46), isDark ? 0.23 : 0.32),
+      (16, h - 1, -1.04, min(20, h * 0.32), isDark ? 0.17 : 0.24),
+      (1, h * 0.46, -0.18, min(20, h * 0.34), isDark ? 0.15 : 0.22),
+      (3, h * 0.18, 0.62, min(22, h * 0.36), isDark ? 0.18 : 0.26),
+    ]
+    for item in leftSeeds {
+      drawBranch(CGPoint(x: item.0, y: item.1), angle: item.2, length: item.3, depth: 0, alpha: item.4, width: 0.46)
+    }
+
+    // 3. 角落密集、向内淡出的微细冻霜颗粒
+    let dustColor = isDark
+      ? UIColor(red: 0.92, green: 0.96, blue: 1.0, alpha: 1.0)
+      : UIColor(red: 0.49, green: 0.65, blue: 0.79, alpha: 1.0)
+    for i in 0..<280 {
+      let isRight = i < 175
+      let t = nextRand()
+      let dist = t * t * (isRight ? w * 0.28 : w * 0.22)
+      let px = isRight ? (w - dist) : dist
+      let py = nextRand() * h
+      let edgeFade = max(0, 1 - t)
+      let alpha = (0.06 + nextRand() * (isDark ? 0.38 : 0.38)) * edgeFade
+      if alpha < 0.025 { continue }
+      let r = 0.34 + nextRand() * 0.52
+      ctx.setFillColor(dustColor.withAlphaComponent(alpha).cgColor)
+      ctx.fillEllipse(in: CGRect(x: px - r, y: py - r, width: r * 2, height: r * 2))
+    }
+  }
+}
+
+/// 直接堆叠在 iOS 26 原生液态玻璃胶囊顶缘的哑光粉雪层（贴合左右圆角弧面）。
+@available(iOS 26.0, *)
+private final class GlassTabSnowView: UIView {
+  private var heights: [CGFloat] = []
+  private var pillTopLocalY: CGFloat = 18
+  private var capsuleRadius: CGFloat = 30
+  private var isDark = false
+
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    isOpaque = false
+    backgroundColor = .clear
+    contentMode = .redraw
+  }
+
+  required init?(coder: NSCoder) { return nil }
+
+  func setDark(_ dark: Bool) {
+    guard isDark != dark else { return }
+    isDark = dark
+    setNeedsDisplay()
+  }
+
+  func configureGeometry(pillTopLocalY: CGFloat, capsuleRadius: CGFloat) {
+    let changed = abs(self.pillTopLocalY - pillTopLocalY) > 0.3
+      || abs(self.capsuleRadius - capsuleRadius) > 0.3
+    self.pillTopLocalY = pillTopLocalY
+    self.capsuleRadius = capsuleRadius
+    if changed { setNeedsDisplay() }
+  }
+
+  func updateHeights(_ next: [CGFloat]) {
+    heights = next
+    setNeedsDisplay()
+  }
+
+  override func draw(_ rect: CGRect) {
+    guard let ctx = UIGraphicsGetCurrentContext(),
+          rect.width > 12,
+          rect.height > 6,
+          heights.count >= 4 else { return }
+
+    let n = heights.count
+    let w = rect.width
+    let r = min(capsuleRadius, w * 0.25)
+    // 两侧圆角最陡处（约 0.24*R）之外不再堆雪，雪沿着圆角肩部自然贴合收落
+    let startX = r * 0.24
+    let endX = w - startX
+    let spanW = endX - startX
+    guard spanW > 8 else { return }
+
+    let dx = spanW / CGFloat(n - 1)
+    let maxAllowedH = max(5, pillTopLocalY - 0.5)
+
+    // 计算胶囊圆角顶部弧线的真实 y 坐标（让积雪贴着圆弧肩部自然下挂）
+    func pillSurfaceY(at x: CGFloat) -> CGFloat {
+      if x < r {
+        let off = r - x
+        let drop = r - sqrt(max(0, r * r - off * off))
+        return pillTopLocalY + min(drop, rect.height - pillTopLocalY - 1)
+      }
+      if x > w - r {
+        let off = x - (w - r)
+        let drop = r - sqrt(max(0, r * r - off * off))
+        return pillTopLocalY + min(drop, rect.height - pillTopLocalY - 1)
+      }
+      return pillTopLocalY
+    }
+
+    var topPts = [CGPoint]()
+    var botPts = [CGPoint]()
+    topPts.reserveCapacity(n)
+    botPts.reserveCapacity(n)
+
+    let taperCols = max(4, n / 12)
+    var minTopY = pillTopLocalY
+    for i in 0..<n {
+      let x = startX + CGFloat(i) * dx
+      let baseY = pillSurfaceY(at: x)
+      var h = min(heights[i], maxAllowedH)
+      if i < taperCols {
+        let t = CGFloat(i) / CGFloat(taperCols)
+        h *= t * t * (3 - 2 * t)
+      } else if i > n - 1 - taperCols {
+        let t = CGFloat(n - 1 - i) / CGFloat(taperCols)
+        h *= t * t * (3 - 2 * t)
+      }
+      let topY = max(0.5, baseY - max(0, h))
+      if topY < minTopY { minTopY = topY }
+      topPts.append(CGPoint(x: x, y: topY))
+      botPts.append(CGPoint(x: x, y: baseY + 1.0))
+    }
+
+    let path = UIBezierPath()
+    path.move(to: botPts[0])
+    path.addLine(to: topPts[0])
+    for i in 0..<(n - 1) {
+      let p0 = topPts[i]
+      let p1 = topPts[i + 1]
+      let mid = CGPoint(x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5)
+      path.addQuadCurve(to: mid, controlPoint: p0)
+    }
+    path.addLine(to: topPts[n - 1])
+    path.addLine(to: botPts[n - 1])
+    for i in stride(from: n - 2, through: 0, by: -1) {
+      path.addLine(to: botPts[i])
+    }
+    path.close()
+
+    ctx.saveGState()
+    path.addClip()
+    let cs = CGColorSpaceCreateDeviceRGB()
+    let colors: [CGColor] = isDark
+      ? [
+          UIColor(red: 0.92, green: 0.95, blue: 0.99, alpha: 0.96).cgColor,
+          UIColor(red: 0.86, green: 0.91, blue: 0.96, alpha: 0.94).cgColor,
+          UIColor(red: 0.76, green: 0.84, blue: 0.92, alpha: 0.91).cgColor,
+        ]
+      : [
+          UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.98).cgColor,
+          UIColor(red: 0.92, green: 0.95, blue: 0.99, alpha: 0.95).cgColor,
+          UIColor(red: 0.82, green: 0.89, blue: 0.96, alpha: 0.92).cgColor,
+        ]
+    if let grad = CGGradient(colorsSpace: cs, colors: colors as CFArray, locations: [0, 0.58, 1]) {
+      ctx.drawLinearGradient(
+        grad,
+        start: CGPoint(x: 0, y: minTopY),
+        end: CGPoint(x: 0, y: pillTopLocalY + 4),
+        options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+      )
+    }
+    ctx.restoreGState()
+
+    if !isDark {
+      let rim = UIBezierPath()
+      rim.move(to: topPts[0])
+      for i in 0..<(n - 1) {
+        let p0 = topPts[i]
+        let p1 = topPts[i + 1]
+        let mid = CGPoint(x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5)
+        rim.addQuadCurve(to: mid, controlPoint: p0)
+      }
+      rim.addLine(to: topPts[n - 1])
+      ctx.setStrokeColor(UIColor(red: 0.60, green: 0.72, blue: 0.84, alpha: 0.48).cgColor)
+      ctx.setLineWidth(0.65)
+      ctx.addPath(rim.cgPath)
+      ctx.strokePath()
+    }
   }
 }
 

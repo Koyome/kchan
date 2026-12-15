@@ -539,6 +539,8 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
   int _index = 0;
   int _searchReturnIndex = 0;
   bool _useGlassTabs = false;
+  final _glassTabsCtl = _IosGlassTabsController();
+  ({double left, double right, double topInView})? _glassPillMetrics;
   final _searchFocus = FocusNode(debugLabel: 'Windows search');
   late final AnimationController _tabAnimation = AnimationController(
     vsync: this,
@@ -685,13 +687,24 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
           Positioned.fill(
             child: ListenableBuilder(
               listenable: Store.settings,
-              builder: (_, _) => SnowfallOverlay(
-                enabled: Store.settings.snowfallEnabled,
-                active: isCurrentRoute && keyboardHidden,
-                groundInsetBottom: reserveGlassTabs ? (tabBottom + 84) : 0,
-                horizontalInset: reserveGlassTabs ? 18 : 0,
-                lowPower: lowPowerSnow,
-              ),
+              builder: (_, _) {
+                final pill = _glassPillMetrics;
+                final glassGroundBottom = reserveGlassTabs
+                    ? (tabBottom + (_IosGlassTabs.height - (pill?.topInView ?? 23.0)))
+                    : 0.0;
+                final glassLeft = reserveGlassTabs ? (safe.left + (pill?.left ?? 22.0)) : 0.0;
+                final glassRight = reserveGlassTabs ? (safe.right + (pill?.right ?? 22.0)) : 0.0;
+                return SnowfallOverlay(
+                  enabled: Store.settings.snowfallEnabled,
+                  active: isCurrentRoute && keyboardHidden,
+                  groundInsetBottom: glassGroundBottom,
+                  horizontalInset: glassLeft,
+                  rightInset: glassRight,
+                  drawSnowdrift: !showGlassTabs,
+                  onDriftChanged: showGlassTabs ? _glassTabsCtl.pushDrift : null,
+                  lowPower: lowPowerSnow,
+                );
+              },
             ),
           ),
           if (showGlassTabs)
@@ -700,9 +713,24 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
               right: safe.right,
               bottom: tabBottom,
               height: _IosGlassTabs.height,
-              child: _IosGlassTabs(
-                index: index,
-                onSelect: (index) => _selectMobileTab(index, fromNative: true),
+              child: ListenableBuilder(
+                listenable: Store.settings,
+                builder: (_, _) => _IosGlassTabs(
+                  index: index,
+                  snowEnabled: Store.settings.snowfallEnabled,
+                  controller: _glassTabsCtl,
+                  onSelect: (index) => _selectMobileTab(index, fromNative: true),
+                  onPillLayout: (metrics) {
+                    final prev = _glassPillMetrics;
+                    if (prev != null &&
+                        (prev.left - metrics.left).abs() < 0.5 &&
+                        (prev.right - metrics.right).abs() < 0.5 &&
+                        (prev.topInView - metrics.topInView).abs() < 0.5) {
+                      return;
+                    }
+                    if (mounted) setState(() => _glassPillMetrics = metrics);
+                  },
+                ),
               ),
             ),
         ],
@@ -819,6 +847,24 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
   }
 }
 
+class _IosGlassTabsController {
+  void Function(Float32List heights)? _sink;
+  Float32List? _pending;
+
+  void attach(void Function(Float32List heights)? sink) {
+    _sink = sink;
+    final p = _pending;
+    if (sink != null && p != null) {
+      sink(p);
+    }
+  }
+
+  void pushDrift(Float32List heights) {
+    _pending = heights;
+    _sink?.call(heights);
+  }
+}
+
 class _IosGlassTabs extends StatefulWidget {
   static const viewType = 'me.koyome.kchan/ios_tabs';
   static const channel = MethodChannel(viewType);
@@ -827,11 +873,17 @@ class _IosGlassTabs extends StatefulWidget {
 
   const _IosGlassTabs({
     required this.index,
+    required this.snowEnabled,
+    required this.controller,
     required this.onSelect,
+    this.onPillLayout,
   });
 
   final int index;
+  final bool snowEnabled;
+  final _IosGlassTabsController controller;
   final ValueChanged<int> onSelect;
+  final ValueChanged<({double left, double right, double topInView})>? onPillLayout;
 
   @override
   State<_IosGlassTabs> createState() => _IosGlassTabsState();
@@ -843,6 +895,7 @@ class _IosGlassTabsState extends State<_IosGlassTabs> {
   Map<String, Object> get _appearance => {
     'index': widget.index,
     'dark': Theme.of(context).brightness == Brightness.dark,
+    'snow': widget.snowEnabled,
   };
 
   Future<void> _update() async {
@@ -857,6 +910,12 @@ class _IosGlassTabsState extends State<_IosGlassTabs> {
     }
   }
 
+  void _sendDrift(Float32List heights) {
+    final channel = _channel;
+    if (channel == null || !widget.snowEnabled) return;
+    unawaited(channel.invokeMethod<void>('snowDrift', heights).catchError((Object _) {}));
+  }
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
@@ -866,13 +925,18 @@ class _IosGlassTabsState extends State<_IosGlassTabs> {
   @override
   void didUpdateWidget(covariant _IosGlassTabs oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.index != oldWidget.index) {
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.attach(null);
+      widget.controller.attach(_sendDrift);
+    }
+    if (widget.index != oldWidget.index || widget.snowEnabled != oldWidget.snowEnabled) {
       unawaited(_update());
     }
   }
 
   @override
   void dispose() {
+    widget.controller.attach(null);
     _channel?.setMethodCallHandler(null);
     super.dispose();
   }
@@ -888,11 +952,25 @@ class _IosGlassTabsState extends State<_IosGlassTabs> {
       onPlatformViewCreated: (id) {
         if (!mounted) return;
         _channel = MethodChannel('${_IosGlassTabs.viewType}/$id')..setMethodCallHandler((call) async {
-          final index = call.arguments;
-          if (mounted && call.method == 'select' && index is int && index >= 0 && index < 4) {
-            widget.onSelect(index);
+          if (!mounted) return;
+          if (call.method == 'select') {
+            final index = call.arguments;
+            if (index is int && index >= 0 && index < 4) {
+              widget.onSelect(index);
+            }
+          } else if (call.method == 'layout' && call.arguments is Map) {
+            final m = call.arguments as Map;
+            final left = (m['left'] as num?)?.toDouble();
+            final top = (m['top'] as num?)?.toDouble();
+            final width = (m['width'] as num?)?.toDouble();
+            final viewW = (m['viewWidth'] as num?)?.toDouble();
+            if (left != null && top != null && width != null && viewW != null && viewW > 0) {
+              final right = (viewW - left - width).clamp(0.0, viewW);
+              widget.onPillLayout?.call((left: left, right: right, topInView: top));
+            }
           }
         });
+        widget.controller.attach(_sendDrift);
         unawaited(_update());
       },
   );
