@@ -356,6 +356,9 @@ class _PlayerPageState extends State<PlayerPage> {
     final revision = _userSeekRevision;
     _pendingSeekVisualUntil = DateTime.now().add(const Duration(milliseconds: 2800));
     _pendingSeekVisualMs.value = targetMs;
+    if (c.initialized && !identical(_resumeController, c)) {
+      _saveProgress(overridePositionMs: targetMs, force: true);
+    }
     unawaited(_executeUserSeekWithVerify(
       c,
       target: target,
@@ -407,7 +410,10 @@ class _PlayerPageState extends State<PlayerPage> {
       },
       timeout: const Duration(milliseconds: 1400),
     );
-    if (landed || !active()) return;
+    if (landed || !active()) {
+      if (active()) _saveProgress();
+      return;
+    }
 
     if (c.isBuffering) {
       final landedAfterBuf = await waitForPlaybackSignal(
@@ -1177,6 +1183,9 @@ class _PlayerPageState extends State<PlayerPage> {
         await c.play();
       } else {
         await c.pause();
+        _saveProgress(force: true);
+        unawaited(Store.progress.flush());
+        unawaited(Store.history.flush());
       }
     } catch (error) {
       kLog('[播放] 播放控制失败：$error');
@@ -2634,6 +2643,24 @@ class _PlayerPageState extends State<PlayerPage> {
       // 记录位置，供「断流重试」续播
       final lm = controller.position.inMilliseconds;
       if (lm > 0 && !controller.hasError) _lastKnownPosMs = lm;
+      final durMs = controller.duration.inMilliseconds;
+      if (durMs > 0 && durMs != _pendingDurationMs && !controller.hasError) {
+        _pendingDurationMs = durMs;
+        if (!identical(_resumeController, controller)) {
+          final existingPos =
+              Store.history.entryOf(widget.subject.id, _epSort)?.positionMs ?? 0;
+          final safePos = lm > 0
+              ? lm
+              : (_lastKnownPosMs > 0 ? _lastKnownPosMs : existingPos);
+          Store.history.touchPosition(
+            widget.subject.id,
+            _epSort,
+            safePos,
+            durMs,
+            touchTime: false,
+          );
+        }
+      }
       if (traceRun != null &&
           !firstPositionLogged &&
           lm > 0 &&
@@ -3564,26 +3591,47 @@ class _PlayerPageState extends State<PlayerPage> {
 
   ({double episode, int id, int position, int duration})? _lastMobileSavedProgress;
 
-  void _saveProgress() {
+  void _saveProgress({
+    int? overridePositionMs,
+    int? overrideDurationMs,
+    bool force = false,
+  }) {
     if (_isMobile) unawaited(Store.watchFootprint.flush());
     final c = _controller;
     if (c == null || !c.initialized || identical(_resumeController, c) ||
         (_isMobile && _stage != _Stage.playing)) {
       return;
     }
-    final pos = c.position.inMilliseconds;
-    if (_isMobile && pos == 0 && (c.hasError || _lastKnownPosMs > 0)) return;
-    final dur = c.duration.inMilliseconds;
-    if (_isMobile) {
+    var pos = overridePositionMs;
+    if (pos == null) {
+      final pendingMs = _pendingSeekVisualMs.value;
+      final pendingUntil = _pendingSeekVisualUntil;
+      if (pendingMs != null &&
+          pendingUntil != null &&
+          DateTime.now().isBefore(pendingUntil)) {
+        pos = pendingMs;
+      } else {
+        pos = c.position.inMilliseconds;
+        // 播放器报错、EOF 或刚销毁时可能吐出 0，优先回退最近一次健康播放位置。
+        if (pos <= 0 && _lastKnownPosMs > 0) {
+          pos = _lastKnownPosMs;
+        }
+      }
+    }
+    if (_isMobile && pos <= 0 && (c.hasError || _lastKnownPosMs > 0)) return;
+    final reportedDur = c.duration.inMilliseconds;
+    final dur = overrideDurationMs ?? (reportedDur > 0 ? reportedDur : _pendingDurationMs);
+    if (dur > 0 && pos > dur) pos = dur;
+    if (_isMobile && !force) {
       final progress = (episode: _epSort, id: _epId, position: pos, duration: dur);
       if (progress == _lastMobileSavedProgress) return;
       _lastMobileSavedProgress = progress;
+    } else if (_isMobile) {
+      _lastMobileSavedProgress = (episode: _epSort, id: _epId, position: pos, duration: dur);
     }
     // 【v2.1.17】必须写「当前正在播的这一集」，不能写打开页面时那一集
     Store.progress.updatePosition(widget.subject, _epSort, _epId, pos);
-    if (!widget.offline) {
-      Store.history.touchPosition(widget.subject.id, _epSort, pos, dur);
-    }
+    Store.history.touchPosition(widget.subject.id, _epSort, pos, dur);
     if (dur > 0 && pos / dur > .8 &&
         (!_isMobile || !Store.progress.isWatched(widget.subject.id, _epSort))) {
       Store.progress.markWatched(widget.subject, _epSort, epId: _epId);
@@ -3744,7 +3792,13 @@ class _PlayerPageState extends State<PlayerPage> {
       return;
     }
     _completedHandled = true;
-    _saveProgress();
+    final endDur = c.duration.inMilliseconds > 0
+        ? c.duration.inMilliseconds
+        : _pendingDurationMs;
+    final endPos = endDur > 0 ? endDur : position.inMilliseconds;
+    _saveProgress(overridePositionMs: endPos, overrideDurationMs: endDur, force: true);
+    unawaited(Store.progress.flush());
+    unawaited(Store.history.flush());
     Store.progress.markWatched(widget.subject, _epSort, epId: _epId);
     if (!mounted) return;
     if (!Store.settings.autoNext || !_canSkipForSystem) _iosSystemPlayback?.finish();

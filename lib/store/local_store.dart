@@ -94,7 +94,7 @@ class HistoryEntry {
   final String pageUrl; // 源站播放页（重新解析用）
   int positionMs;
   int durationMs;
-  final int watchedAt;
+  int watchedAt;
 
   HistoryEntry({
     required this.subject,
@@ -189,6 +189,7 @@ class SettingsStore extends ChangeNotifier {
   ///   'default' = 强制原主题（纸墨朱红）
   ///   <themeId> = 指定某个远程主题（如 'test-teal-20261104'）
   static const _kThemeChoice = 'theme_choice';
+  static const _kSnowfallEnabled = 'snowfall_enabled';
 
   /// 广告过滤开关（默认开）
   static const _kAdFilter = 'ad_filter';
@@ -252,6 +253,8 @@ class SettingsStore extends ChangeNotifier {
   /// 用户如果想换回原主题，可在「设置 → 外观 → 界面主题」里切到「原主题」，
   /// 选择会持久化，之后推送的新主题也不会覆盖他的选择。
   String themeChoice = Platform.isAndroid ? 'default' : 'auto';
+  /// 页面飘雪与导航栏积雪/冰封开关（可在「设置 → 外观」关闭）
+  bool snowfallEnabled = true;
 
   /// 广告过滤：从播放列表里物理剔除广告分片（默认开）
   bool adFilterEnabled = true;
@@ -345,6 +348,7 @@ class SettingsStore extends ChangeNotifier {
       themeMode = _sp.getInt(_kThemeMode) ?? 0;
     themeChoice = _sp.getString(_kThemeChoice) ??
         (Platform.isAndroid ? 'default' : 'auto');
+    snowfallEnabled = _sp.getBool(_kSnowfallEnabled) ?? true;
     adFilterEnabled = _sp.getBool(_kAdFilter) ?? true;
       autoNext = _sp.getBool(_kAutoNext) ?? true;
       playbackSpeed = _sp.getDouble(_kPlaybackSpeed) ?? 1.0;
@@ -592,6 +596,14 @@ class SettingsStore extends ChangeNotifier {
       return true;
     }
     return false;
+  }
+
+  /// 页面飘雪与导航栏冰封开关
+  Future<void> setSnowfallEnabled(bool v) async {
+    if (snowfallEnabled == v) return;
+    snowfallEnabled = v;
+    await _w(() => _sp.setBool(_kSnowfallEnabled, v));
+    notifyListeners();
   }
 
   /// 【v2.1.0】规则库自动更新开关
@@ -1203,10 +1215,67 @@ class HistoryStore extends _JsonFileStore {
   @override
   dynamic dump() => items.map((e) => e.toJson()).toList();
 
+  HistoryEntry? get latestEntry {
+    if (items.isEmpty) return null;
+    HistoryEntry latest = items.first;
+    for (var i = 1; i < items.length; i++) {
+      final e = items[i];
+      if (e.watchedAt > latest.watchedAt) latest = e;
+    }
+    return latest;
+  }
+
+  HistoryEntry? entryOf(int subjectId, double epSort) {
+    final idx = items.indexWhere((e) => e.subject.id == subjectId && e.epSort == epSort);
+    return idx >= 0 ? items[idx] : null;
+  }
+
+  static Subject _mergeSubject(Subject next, Subject prev) {
+    final mergedName = next.name.isNotEmpty ? next.name : prev.name;
+    final mergedNameCn = next.nameCn.isNotEmpty ? next.nameCn : prev.nameCn;
+    final mergedImages = next.images.cover.isNotEmpty ? next.images : prev.images;
+    if (mergedName == next.name &&
+        mergedNameCn == next.nameCn &&
+        identical(mergedImages, next.images)) {
+      return next;
+    }
+    return Subject(
+      id: next.id,
+      name: mergedName,
+      nameCn: mergedNameCn,
+      images: mergedImages,
+      airDate: next.airDate.isNotEmpty ? next.airDate : prev.airDate,
+      airWeekday: next.airWeekday != 0 ? next.airWeekday : prev.airWeekday,
+      score: next.score != 0 ? next.score : prev.score,
+      rank: next.rank != 0 ? next.rank : prev.rank,
+      total: next.total != 0 ? next.total : prev.total,
+      eps: next.eps != 0 ? next.eps : prev.eps,
+      totalEpisodes: next.totalEpisodes != 0 ? next.totalEpisodes : prev.totalEpisodes,
+      tags: next.tags.isNotEmpty ? next.tags : prev.tags,
+    );
+  }
+
   void push(HistoryEntry entry) {
-    // 同番同集去重，移到最前
-    items.removeWhere((e) => e.subject.id == entry.subject.id && e.epSort == entry.epSort);
-    items.insert(0, entry);
+    // 同番同集去重，移到最前；保留已有的时长/封面/剧集元信息，避免重开瞬间被 0 覆盖。
+    final idx = items.indexWhere((e) => e.subject.id == entry.subject.id && e.epSort == entry.epSort);
+    final existing = idx >= 0 ? items.removeAt(idx) : null;
+    final merged = existing == null
+        ? entry
+        : HistoryEntry(
+            subject: _mergeSubject(entry.subject, existing.subject),
+            epId: entry.epId > 0 ? entry.epId : existing.epId,
+            epSort: entry.epSort,
+            epName: entry.epName.isNotEmpty ? entry.epName : existing.epName,
+            playUrl: entry.playUrl.isNotEmpty ? entry.playUrl : existing.playUrl,
+            sourceName: entry.sourceName.isNotEmpty ? entry.sourceName : existing.sourceName,
+            pageUrl: entry.pageUrl.isNotEmpty ? entry.pageUrl : existing.pageUrl,
+            positionMs: entry.positionMs,
+            durationMs: entry.durationMs > 0 ? entry.durationMs : existing.durationMs,
+            watchedAt: entry.watchedAt >= existing.watchedAt
+                ? entry.watchedAt
+                : DateTime.now().millisecondsSinceEpoch,
+          );
+    items.insert(0, merged);
     if (items.length > maxItems) items.removeRange(maxItems, items.length);
     scheduleSave();
     notifyListeners();
@@ -1249,14 +1318,32 @@ class HistoryStore extends _JsonFileStore {
     notifyListeners();
   }
 
-  void touchPosition(int subjectId, double epSort, int positionMs, int durationMs) {
+  void touchPosition(
+    int subjectId,
+    double epSort,
+    int positionMs,
+    int durationMs, {
+    bool touchTime = true,
+  }) {
     final idx = items.indexWhere((e) => e.subject.id == subjectId && e.epSort == epSort);
     if (idx < 0) return;
     final entry = items[idx];
     final duration = durationMs > 0 ? durationMs : entry.durationMs;
-    if (entry.positionMs == positionMs && entry.durationMs == duration) return;
-    entry.positionMs = positionMs;
+    final clampedPos = positionMs < 0
+        ? 0
+        : (duration > 0 && positionMs > duration ? duration : positionMs);
+    final changed = entry.positionMs != clampedPos || entry.durationMs != duration;
+    if (!changed && !touchTime) return;
+    entry.positionMs = clampedPos;
     entry.durationMs = duration;
+    if (touchTime && changed) {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      if (now > entry.watchedAt) entry.watchedAt = now;
+      if (idx != 0) {
+        items.removeAt(idx);
+        items.insert(0, entry);
+      }
+    }
     scheduleSave();
     notifyListeners();
   }
@@ -1275,7 +1362,20 @@ class HistoryStore extends _JsonFileStore {
       (e) => e.subject.id == entry.subject.id && e.epSort == entry.epSort,
     );
     if (idx >= 0) {
-      items[idx] = entry;
+      final existing = items[idx];
+      if (entry.watchedAt < existing.watchedAt) return;
+      items[idx] = HistoryEntry(
+        subject: _mergeSubject(entry.subject, existing.subject),
+        epId: entry.epId > 0 ? entry.epId : existing.epId,
+        epSort: entry.epSort,
+        epName: entry.epName.isNotEmpty ? entry.epName : existing.epName,
+        playUrl: entry.playUrl.isNotEmpty ? entry.playUrl : existing.playUrl,
+        sourceName: entry.sourceName.isNotEmpty ? entry.sourceName : existing.sourceName,
+        pageUrl: entry.pageUrl.isNotEmpty ? entry.pageUrl : existing.pageUrl,
+        positionMs: entry.positionMs,
+        durationMs: entry.durationMs > 0 ? entry.durationMs : existing.durationMs,
+        watchedAt: entry.watchedAt,
+      );
     } else {
       items.add(entry);
     }

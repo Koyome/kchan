@@ -43,6 +43,7 @@ import 'pages/history_page.dart';
 import 'pages/me_page.dart';
 import 'pages/settings_page.dart';
 import 'widgets/offline_download_host.dart';
+import 'widgets/snowfall_overlay.dart';
 import 'widgets/solar_icon.dart';
 import 'widgets/ios_glass_icon_button.dart';
 
@@ -647,11 +648,14 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
           ];
     final destinations = mobile ? _androidDestinations : _destinations;
     final index = _index < pages.length ? _index : 0;
-    final reserveGlassTabs = _useGlassTabs && MediaQuery.viewInsetsOf(context).bottom == 0;
-    final showGlassTabs = reserveGlassTabs && (ModalRoute.isCurrentOf(context) ?? true);
+    final isCurrentRoute = ModalRoute.isCurrentOf(context) ?? true;
+    final keyboardHidden = MediaQuery.viewInsetsOf(context).bottom == 0;
+    final reserveGlassTabs = _useGlassTabs && keyboardHidden;
+    final showGlassTabs = reserveGlassTabs && isCurrentRoute;
     final safe = MediaQuery.viewPaddingOf(context);
     final tabBottom =
         (safe.bottom - _IosGlassTabs.effectPadding).clamp(0.0, safe.bottom).toDouble();
+    final lowPowerSnow = K.isLowEndOf(context);
     return Scaffold(
       body: Stack(
         children: [
@@ -677,6 +681,19 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
           ),
           // 0 尺寸但必须真实挂载：平台 view 只有进树才活着
           _mountedGate(),
+          // 细小飘雪与底部导航栏自然积雪层（进入播放器/详情页/弹键盘/切后台自动停帧省电）
+          Positioned.fill(
+            child: ListenableBuilder(
+              listenable: Store.settings,
+              builder: (_, _) => SnowfallOverlay(
+                enabled: Store.settings.snowfallEnabled,
+                active: isCurrentRoute && keyboardHidden,
+                groundInsetBottom: reserveGlassTabs ? (tabBottom + 84) : 0,
+                horizontalInset: reserveGlassTabs ? 18 : 0,
+                lowPower: lowPowerSnow,
+              ),
+            ),
+          ),
           if (showGlassTabs)
             Positioned(
               left: safe.left,
@@ -690,30 +707,34 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
             ),
         ],
       ),
-      bottomNavigationBar: _useGlassTabs ? null : Container(
-        decoration: BoxDecoration(
-          border: Border(top: BorderSide(color: Theme.of(context).colorScheme.outlineVariant, width: .8)),
-        ),
-        child: NavigationBar(
-          selectedIndex: index,
-          onDestinationSelected: mobile
-              ? _selectMobileTab
-              : (i) => setState(() => _index = i),
-          destinations: [
-            for (var i = 0; i < destinations.length; i++)
-              NavigationDestination(
-                icon: mobile
-                    ? SolarIcon(_solarTabs[i], fallback: destinations[i].$1)
-                    : Icon(destinations[i].$1, size: 21),
-                selectedIcon: mobile
-                    ? SolarIcon('selected-${_solarTabs[i]}', fallback: destinations[i].$2,
-                        color: Theme.of(context).colorScheme.primary)
-                    : Icon(destinations[i].$2, size: 21, color: K.accent),
-                label: destinations[i].$3,
+      bottomNavigationBar: _useGlassTabs
+          ? null
+          : ListenableBuilder(
+              listenable: Store.settings,
+              builder: (_, _) => FrostedNavBarShell(
+                enabled: Store.settings.snowfallEnabled,
+                child: NavigationBar(
+                  selectedIndex: index,
+                  onDestinationSelected: mobile
+                      ? _selectMobileTab
+                      : (i) => setState(() => _index = i),
+                  destinations: [
+                    for (var i = 0; i < destinations.length; i++)
+                      NavigationDestination(
+                        icon: mobile
+                            ? SolarIcon(_solarTabs[i], fallback: destinations[i].$1)
+                            : Icon(destinations[i].$1, size: 21),
+                        selectedIcon: mobile
+                            ? SolarIcon('selected-${_solarTabs[i]}',
+                                fallback: destinations[i].$2,
+                                color: Theme.of(context).colorScheme.primary)
+                            : Icon(destinations[i].$2, size: 21, color: K.accent),
+                        label: destinations[i].$3,
+                      ),
+                  ],
+                ),
               ),
-          ],
-        ),
-      ),
+            ),
     );
   }
 

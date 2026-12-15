@@ -657,6 +657,17 @@ class _SettingsPageState extends State<SettingsPage> {
                   },
                 ),
               ),
+              SwitchListTile(
+                secondary: Icon(Icons.ac_unit_rounded, size: 20, color: K.accent),
+                title: const Text('飘雪与导航栏冰封', style: TextStyle(fontSize: 14)),
+                subtitle: const Text(
+                  '细雪飘落并在底部导航栏自然堆积，播放视频与后台时自动暂停省电',
+                  style: TextStyle(fontSize: 11.5),
+                ),
+                value: Store.settings.snowfallEnabled,
+                activeThumbColor: K.accent,
+                onChanged: Store.settings.setSnowfallEnabled,
+              ),
             ],
 
             if (section == null || section == _SettingsSection.data) ...[
