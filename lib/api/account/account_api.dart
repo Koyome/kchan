@@ -39,9 +39,15 @@ class AccountUser {
   final int avatarVer;
   final int createdAt;
 
-  /// 服务端下发的身份标识：'owner' = 站长认证，'' = 普通用户。
+  /// 服务端下发的身份标识：'owner' = 站长认证；其余由站长远程授予；'' = 普通用户。
   /// **只能由服务端决定**，客户端不参与判断（否则改个名字就能冒充）。
   final String badge;
+
+  /// 服务端下发的认证显示文案（如「站长」「内测元老」「贡献者」或站长自定义称号）。
+  final String badgeLabel;
+
+  /// 主页头像框 ID（'' | 'aperture' | 'vermilion_seal' | 'frost_crystal'），跨设备同步。
+  final String avatarFrame;
 
   const AccountUser({
     required this.id,
@@ -50,18 +56,51 @@ class AccountUser {
     this.avatarVer = 0,
     this.createdAt = 0,
     this.badge = '',
+    this.badgeLabel = '',
+    this.avatarFrame = '',
   });
 
   /// 站长认证（只有站长本人的邮箱会拿到）
   bool get isOwner => badge == 'owner';
 
-  AccountUser copyWith({String? name, int? avatarVer, String? badge}) => AccountUser(
+  /// 是否拥有任何由服务端下发的身份认证（站长或站长远程授予）
+  bool get hasBadge => badge.trim().isNotEmpty;
+
+  /// 实际展示的认证称号
+  String get effectiveBadgeLabel {
+    if (isOwner) return '站长';
+    final l = badgeLabel.trim();
+    if (l.isNotEmpty) return l;
+    switch (badge.trim().toLowerCase()) {
+      case 'pioneer':
+        return '内测元老';
+      case 'contributor':
+        return '贡献者';
+      case 'partner':
+        return '赞助伙伴';
+      case 'verified':
+        return '认证用户';
+      default:
+        return '';
+    }
+  }
+
+  AccountUser copyWith({
+    String? name,
+    int? avatarVer,
+    String? badge,
+    String? badgeLabel,
+    String? avatarFrame,
+  }) =>
+      AccountUser(
         id: id,
         email: email,
         name: name ?? this.name,
         avatarVer: avatarVer ?? this.avatarVer,
         createdAt: createdAt,
         badge: badge ?? this.badge,
+        badgeLabel: badgeLabel ?? this.badgeLabel,
+        avatarFrame: avatarFrame ?? this.avatarFrame,
       );
 
   Map<String, dynamic> toJson() => {
@@ -71,6 +110,8 @@ class AccountUser {
         'avatarVer': avatarVer,
         'createdAt': createdAt,
         'badge': badge,
+        'badgeLabel': badgeLabel,
+        'avatarFrame': avatarFrame,
       };
 
   factory AccountUser.fromJson(Map<String, dynamic> j) => AccountUser(
@@ -80,6 +121,8 @@ class AccountUser {
         avatarVer: (j['avatarVer'] as num?)?.toInt() ?? 0,
         createdAt: (j['createdAt'] as num?)?.toInt() ?? 0,
         badge: j['badge']?.toString() ?? '',
+        badgeLabel: j['badgeLabel']?.toString() ?? '',
+        avatarFrame: j['avatarFrame']?.toString() ?? '',
       );
 }
 
@@ -313,6 +356,11 @@ class AccountApi {
 
   Future<AccountUser> updateName(String token, String name) async {
     final j = await _json('PATCH', '/me', token: token, body: {'name': name});
+    return AccountUser.fromJson((j['user'] as Map?)?.cast<String, dynamic>() ?? const {});
+  }
+
+  Future<AccountUser> updateAvatarFrame(String token, String avatarFrame) async {
+    final j = await _json('PATCH', '/me', token: token, body: {'avatarFrame': avatarFrame});
     return AccountUser.fromJson((j['user'] as Map?)?.cast<String, dynamic>() ?? const {});
   }
 

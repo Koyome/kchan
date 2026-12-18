@@ -1,21 +1,30 @@
-/// 账号头像（本地文件优先 → 网络 → 首字母兜底）
+/// 账号头像（本地文件优先 → 网络 → 首字母兜底，自动套用主页头像框）
 library;
 
 import 'package:flutter/material.dart';
 
 import '../api/account/account_service.dart';
 import '../theme.dart';
+import 'avatar_frame.dart';
 
 class AccountAvatar extends StatelessWidget {
   final double size;
   final String? nameFallback;
   final bool showBorder;
 
+  /// 是否套用当前选中的主页头像框（默认开启）
+  final bool enableFrame;
+
+  /// 强制预览指定头像框 ID（供头像框选择器实时预览用）
+  final String? frameOverride;
+
   const AccountAvatar({
     super.key,
     this.size = 56,
     this.nameFallback,
     this.showBorder = true,
+    this.enableFrame = true,
+    this.frameOverride,
   });
 
   @override
@@ -27,6 +36,9 @@ class AccountAvatar extends StatelessWidget {
         final file = acc.avatarFile;
         final url = acc.avatarUrl();
         final letter = _letter(acc.user?.name ?? nameFallback ?? '');
+        final activeFrame = enableFrame
+            ? (frameOverride ?? acc.effectiveAvatarFrame)
+            : '';
 
         Widget fallback() => Container(
               width: size,
@@ -51,6 +63,7 @@ class AccountAvatar extends StatelessWidget {
             width: size,
             height: size,
             fit: BoxFit.cover,
+            filterQuality: FilterQuality.medium,
             errorBuilder: (_, __, ___) => fallback(),
           );
         } else if (url.isNotEmpty) {
@@ -59,6 +72,7 @@ class AccountAvatar extends StatelessWidget {
             width: size,
             height: size,
             fit: BoxFit.cover,
+            filterQuality: FilterQuality.medium,
             errorBuilder: (_, __, ___) => fallback(),
             loadingBuilder: (c, child, p) => p == null ? child : fallback(),
           );
@@ -66,17 +80,10 @@ class AccountAvatar extends StatelessWidget {
           img = fallback();
         }
 
-        return Container(
-          width: size,
-          height: size,
-          decoration: BoxDecoration(
-            color: K.paperAlt,
-            shape: BoxShape.circle,
-            border: showBorder
-                ? Border.all(color: Theme.of(context).colorScheme.outlineVariant, width: 1)
-                : null,
-          ),
-          clipBehavior: Clip.antiAlias,
+        return AvatarFrameView(
+          size: size,
+          frameId: activeFrame,
+          showDefaultBorder: showBorder,
           child: img,
         );
       },

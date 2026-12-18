@@ -7,6 +7,7 @@ import 'dart:io' show Platform, Process, ProcessException;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../api/account/account_service.dart';
 import '../api/bangumi_api.dart';
 import '../api/self_check.dart';
 import '../api/update_service.dart';
@@ -27,6 +28,7 @@ import '../store/local_store.dart';
 import '../widgets/playback_levels.dart';
 import '../theme.dart';
 import '../widgets/app_logo.dart';
+import '../widgets/avatar_frame.dart';
 import '../widgets/loading.dart';
 import '../widgets/solar_icon.dart';
 
@@ -667,6 +669,24 @@ class _SettingsPageState extends State<SettingsPage> {
                 value: Store.settings.snowfallEnabled,
                 activeThumbColor: K.accent,
                 onChanged: Store.settings.setSnowfallEnabled,
+              ),
+              AnimatedBuilder(
+                animation: Account.instance,
+                builder: (context, _) {
+                  final spec = avatarFrameById(Account.instance.effectiveAvatarFrame);
+                  return ListTile(
+                    leading: Icon(Icons.filter_tilt_shift_rounded,
+                        size: 20, color: K.accent),
+                    title: const Text('主页头像框', style: TextStyle(fontSize: 14)),
+                    subtitle: Text(
+                      '当前：${spec.name} · 适用于「我的」主页与资料页',
+                      style: const TextStyle(fontSize: 11.5),
+                    ),
+                    trailing: Icon(Icons.chevron_right_rounded,
+                        color: cs.onSurfaceVariant),
+                    onTap: () => showAvatarFramePicker(context),
+                  );
+                },
               ),
             ],
 

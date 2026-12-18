@@ -1,6 +1,8 @@
 /// 账号资料：头像 / 昵称 / 密码 / 登录设备 / 退出 / 注销
 library;
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import '../../widgets/loading.dart';
 
@@ -9,6 +11,7 @@ import '../../api/account/account_service.dart';
 import '../../api/account/avatar_picker.dart';
 import '../../theme.dart';
 import '../../widgets/account_avatar.dart';
+import '../../widgets/avatar_frame.dart';
 import '../../widgets/owner_badge.dart';
 
 class AccountProfilePage extends StatefulWidget {
@@ -27,6 +30,7 @@ class _AccountProfilePageState extends State<AccountProfilePage> {
   void initState() {
     super.initState();
     _loadSessions();
+    unawaited(Account.instance.refreshIfStale(minInterval: const Duration(seconds: 5)));
   }
 
   Future<void> _loadSessions() async {
@@ -296,9 +300,13 @@ class _AccountProfilePageState extends State<AccountProfilePage> {
                                     fontSize: 18, fontWeight: FontWeight.w700),
                               ),
                             ),
-                            if (acc.user?.isOwner ?? false) ...[
+                            if (acc.user?.hasBadge ?? false) ...[
                               const SizedBox(width: 7),
-                              const OwnerBadge(compact: false),
+                              UserBadge(
+                                badge: acc.user!.badge,
+                                label: acc.user!.effectiveBadgeLabel,
+                                compact: false,
+                              ),
                             ],
                           ],
                         ),
@@ -333,13 +341,27 @@ class _AccountProfilePageState extends State<AccountProfilePage> {
               const SizedBox(height: 20),
 
               _group('资料', [
-                if (acc.user?.isOwner ?? false)
-                  _row(
-                    icon: Icons.verified_outlined,
-                    title: '身份认证',
-                    value: '站长（专属）',
-                    valueColor: K.accent,
-                  ),
+                if (acc.user?.hasBadge ?? false)
+                  Builder(builder: (ctx) {
+                    final isDark = Theme.of(ctx).brightness == Brightness.dark;
+                    final st = UserBadgeStyle.resolve(
+                      acc.user!.badge,
+                      label: acc.user!.effectiveBadgeLabel,
+                      dark: isDark,
+                    );
+                    return _row(
+                      icon: Icons.verified_outlined,
+                      title: '身份认证',
+                      value: st.roleHint,
+                      valueColor: st.bg,
+                    );
+                  }),
+                _row(
+                  icon: Icons.filter_tilt_shift_rounded,
+                  title: '主页头像框',
+                  value: avatarFrameById(acc.effectiveAvatarFrame).name,
+                  onTap: () => showAvatarFramePicker(context),
+                ),
                 _row(
                   icon: Icons.badge_outlined,
                   title: '昵称',

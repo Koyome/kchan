@@ -24,16 +24,24 @@ class Account extends ChangeNotifier {
   static const _kToken = 'acc_token';
   static const _kExpires = 'acc_expires';
   static const _kUser = 'acc_user';
+  static const _kAvatarFrame = 'acc_avatar_frame';
 
   String? token;
   AccountUser? user;
   int expiresAt = 0;
+  String _localAvatarFrame = '';
+  DateTime _lastRefreshAt = DateTime.fromMillisecondsSinceEpoch(0);
+  int _frameOpSeq = 0;
 
   bool _checkedOnce = false;
   bool get checkedOnce => _checkedOnce;
 
   bool get loggedIn => token != null && token!.isNotEmpty;
   bool get hasProfile => user != null;
+
+  /// 当前生效的主页头像框 ID（已登录优先用云端同步值，未登录用本机配置）
+  String get effectiveAvatarFrame =>
+      loggedIn && user != null ? user!.avatarFrame : _localAvatarFrame;
 
   /// 还剩几天到期（用于设置页显示，不参与逻辑判断）
   int get daysLeft {
@@ -53,6 +61,7 @@ class Account extends ChangeNotifier {
       _sp = await SharedPreferences.getInstance();
       token = _sp!.getString(_kToken);
       expiresAt = _sp!.getInt(_kExpires) ?? 0;
+      _localAvatarFrame = _sp!.getString(_kAvatarFrame) ?? '';
       final raw = _sp!.getString(_kUser);
       if (raw != null && raw.isNotEmpty) {
         try {
@@ -94,9 +103,11 @@ class Account extends ChangeNotifier {
       final r = await AccountApi.instance.me(token!);
       user = r.user;
       expiresAt = r.expiresAt;
+      _localAvatarFrame = r.user.avatarFrame;
+      _lastRefreshAt = DateTime.now();
       await _persist();
+      await _sp?.setString(_kAvatarFrame, _localAvatarFrame);
       _prepareAvatarFile();
-      if (!silent) notifyListeners();
       notifyListeners();
       return true;
     } on AccountException catch (e) {
@@ -109,6 +120,15 @@ class Account extends ChangeNotifier {
       if (!silent) rethrow;
       return false;
     }
+  }
+
+  /// 节流静默拉取 /me，使站长远程开通/撤销身份认证后无需重新登录即可生效。
+  Future<bool> refreshIfStale({
+    Duration minInterval = const Duration(seconds: 15),
+  }) async {
+    if (!loggedIn) return false;
+    if (DateTime.now().difference(_lastRefreshAt) < minInterval) return true;
+    return refresh(silent: true);
   }
 
   /// 同步前调用：快到期就续一次。返回 token 是否可用。
@@ -128,7 +148,21 @@ class Account extends ChangeNotifier {
     token = r.token;
     expiresAt = r.expiresAt;
     user = r.user;
+    _lastRefreshAt = DateTime.now();
+    // 若登录前在本机选过头像框、而云端尚未设置，则自动带到云端
+    if (user!.avatarFrame.isEmpty && _localAvatarFrame.isNotEmpty) {
+      final carry = _localAvatarFrame;
+      user = user!.copyWith(avatarFrame: carry);
+      unawaited(AccountApi.instance.updateAvatarFrame(token!, carry).then((u) async {
+        user = u;
+        await _persist();
+        notifyListeners();
+      }).catchError((_) {}));
+    } else {
+      _localAvatarFrame = user!.avatarFrame;
+    }
     await _persist();
+    await _sp?.setString(_kAvatarFrame, _localAvatarFrame);
     _prepareAvatarFile();
     notifyListeners();
     unawaited(_prefetchAvatar());
@@ -144,6 +178,16 @@ class Account extends ChangeNotifier {
     token = r.token;
     expiresAt = r.expiresAt;
     user = r.user;
+    _lastRefreshAt = DateTime.now();
+    if (_localAvatarFrame.isNotEmpty) {
+      final carry = _localAvatarFrame;
+      user = user!.copyWith(avatarFrame: carry);
+      unawaited(AccountApi.instance.updateAvatarFrame(token!, carry).then((u) async {
+        user = u;
+        await _persist();
+        notifyListeners();
+      }).catchError((_) {}));
+    }
     await _persist();
     _prepareAvatarFile();
     notifyListeners();
@@ -164,6 +208,30 @@ class Account extends ChangeNotifier {
   Future<void> updateName(String name) async {
     user = await AccountApi.instance.updateName(token!, name);
     await _persist();
+    notifyListeners();
+  }
+
+  /// 切换主页头像框：所有用户可用；已登录时立即同步云端，未登录时保存在本机。
+  Future<void> setAvatarFrame(String frameId) async {
+    final seq = ++_frameOpSeq;
+    _localAvatarFrame = frameId;
+    final sp = _sp ??= await SharedPreferences.getInstance();
+    await sp.setString(_kAvatarFrame, frameId);
+    final reqToken = token;
+    if (loggedIn && user != null && reqToken != null) {
+      user = user!.copyWith(avatarFrame: frameId);
+      await _persist();
+      notifyListeners();
+      final updated = await AccountApi.instance.updateAvatarFrame(reqToken, frameId);
+      // 防止并发切换或中途登出导致旧请求覆盖新状态
+      if (!loggedIn || token != reqToken || seq != _frameOpSeq) return;
+      user = updated;
+      _localAvatarFrame = updated.avatarFrame;
+      await sp.setString(_kAvatarFrame, _localAvatarFrame);
+      await _persist();
+      notifyListeners();
+      return;
+    }
     notifyListeners();
   }
 
@@ -268,14 +336,18 @@ class Account extends ChangeNotifier {
   }
 
   Future<void> _clearLocal() async {
+    _frameOpSeq++;
     token = null;
     user = null;
     expiresAt = 0;
     avatarFile = null;
+    _localAvatarFrame = '';
+    _lastRefreshAt = DateTime.fromMillisecondsSinceEpoch(0);
     final sp = _sp ??= await SharedPreferences.getInstance();
     await sp.remove(_kToken);
     await sp.remove(_kExpires);
     await sp.remove(_kUser);
+    await sp.remove(_kAvatarFrame);
   }
 
   String _deviceLabel() {

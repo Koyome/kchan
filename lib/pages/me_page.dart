@@ -4,6 +4,8 @@
 /// 登录后自动同步（见 SyncEngine）。
 library;
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../api/account/account_service.dart';
@@ -61,6 +63,7 @@ class _MePageState extends State<MePage> with WidgetsBindingObserver {
     if (now.difference(_lastResumeSync).inSeconds < 20) return;
     _lastResumeSync = now;
     SyncEngine.instance.syncNow();
+    unawaited(Account.instance.refreshIfStale());
   }
 
   void _onAccountChanged() {
@@ -291,9 +294,12 @@ class _MePageState extends State<MePage> with WidgetsBindingObserver {
                                 ),
                           ),
                         ),
-                        if (logged && (acc.user?.isOwner ?? false)) ...[
+                        if (logged && (acc.user?.hasBadge ?? false)) ...[
                           const SizedBox(width: 7),
-                          const OwnerBadge(),
+                          UserBadge(
+                            badge: acc.user!.badge,
+                            label: acc.user!.effectiveBadgeLabel,
+                          ),
                         ],
                       ],
                     ),
