@@ -6,9 +6,9 @@ K酱是用 Flutter 开发的追番播放器。番剧资料来自 [Bangumi 番组
 
 | 平台 | 当前版本 | 安装方式 |
 | --- | --- | --- |
-| Android | v2.3.5 b79 | [ARM64 精简包](https://dl.kchan.top/Kchan-Android-v2.3.5-b79-arm64-v8a.apk) · [通用 APK](https://dl.kchan.top/Kchan-Android-v2.3.5-b79-universal.apk) |
-| iOS / iPadOS | v2.3.5 b88 | 下载 [IPA](https://dl.kchan.top/Kchan-iOS-v2.3.5-b88_no_sign.ipa) 后，按 [官网教程](https://kchan.top/ios-guide/) 自签安装 |
-| Windows | v2.3.5 | 下载 [Setup 安装包](https://dl.kchan.top/Kchan-Windows-v2.3.5-Setup.exe) 一键安装，查看 [使用说明](https://kchan.top/win-guide/) |
+| Android | v2.3.6 b82 | [ARM64 精简包](https://dl.kchan.top/Kchan-Android-v2.3.6-b82-arm64-v8a.apk) · [通用 APK](https://dl.kchan.top/Kchan-Android-v2.3.6-b82-universal.apk) |
+| iOS / iPadOS | v2.3.6 b93 | 下载 [IPA](https://dl.kchan.top/Kchan-iOS-v2.3.6-b93_no_sign.ipa) 后，按 [官网教程](https://kchan.top/ios-guide/) 自签安装 |
+| Windows | v2.3.6 | 下载 [Setup 安装包](https://dl.kchan.top/Kchan-Windows-v2.3.6-Setup.exe) 一键安装，查看 [使用说明](https://kchan.top/win-guide/) |
 
 [官网](https://kchan.top/) · [历史版本和更新日志](https://github.com/Koyome/kchan/releases)
 
