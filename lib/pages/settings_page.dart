@@ -111,7 +111,7 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Future<void> _checkAppUpdate() async {
-    if (_updating) return;
+    if (_updating || !tryBeginUpdateFlow()) return;
     setState(() {
       _updating = true;
       _updateMsg = '正在检查…';
@@ -168,6 +168,8 @@ class _SettingsPageState extends State<SettingsPage> {
         _updating = false;
         _updateMsg = '更新失败：$e';
       });
+    } finally {
+      endUpdateFlow();
     }
   }
 
@@ -708,7 +710,7 @@ class _SettingsPageState extends State<SettingsPage> {
                             context: context,
                             builder: (ctx) => AlertDialog(
                               title: const Text('清除全部本地数据？'),
-                              content: const Text('将删除本机的收藏、观看进度、历史记录与观看足迹。此操作不可撤销。'),
+                              content: const Text('将删除本机的收藏、观看进度、历史记录与观看足迹（不会删除云端已同步数据）。此操作不可撤销。'),
                               actions: [
                                 TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
                                 FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('确认清除')),

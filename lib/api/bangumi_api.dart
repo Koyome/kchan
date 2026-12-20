@@ -7,7 +7,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:isolate';
 import 'dart:io' show File, HttpClient, Platform;
-import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, ValueNotifier, defaultTargetPlatform;
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart' show IOClient;
 import 'package:path_provider/path_provider.dart' show getApplicationDocumentsDirectory;
@@ -1328,6 +1329,8 @@ class BangumiApi {
   /// 形如 `{"1234":"23:00","5678":"01:30"}`，桌面端一键推送即可全员生效。
   /// 表里没有的番就只显示「周X · 日期」，**绝不编造时间**。
   static final Map<int, String> airTimes = {};
+  /// 时刻表拉取完成后自增，供首页命中缓存首屏时无感补显示 `HH:mm 更新`。
+  static final ValueNotifier<int> airTimesTick = ValueNotifier<int>(0);
   static const String kAirTimesUrl = String.fromEnvironment(
     'KCHAN_AIRTIME_URL',
     defaultValue: 'https://dl.kchan.top/airtimes.json',
@@ -1367,6 +1370,7 @@ class BangumiApi {
         count++;
       }
       _airTimesAt = DateTime.now();
+      if (count > 0) airTimesTick.value++;
       kLog('[放送表] 时刻表已加载 $count 条');
     } catch (e) {
       kLog('[放送表] 时刻表拉取失败（静默，只影响显示几点几分）: $e');

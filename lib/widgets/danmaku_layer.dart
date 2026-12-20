@@ -38,9 +38,13 @@ library;
 // 与本项目 `danmaku_source.dart` 里的数据条目同名 —— 这里 hide 掉它，
 // 避免歧义导入。两者语义不同：我们的是「从弹幕源拉到的原始数据」，
 // 它的是「已进入渲染管线的在场条目」。
+import 'dart:collection';
+import 'dart:io' show Platform;
+
 import 'package:canvas_danmaku/canvas_danmaku.dart' hide DanmakuItem;
-import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/foundation.dart' show kIsWeb, listEquals;
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 
 import '../api/danmaku_source.dart';
 import '../api/diag_log.dart';
@@ -132,9 +136,54 @@ class DanmakuLayerState extends State<DanmakuLayer> {
   /// 已发射条数（诊断用）
   int _emitted = 0;
 
+  /// 分帧注入队列：避免开启弹幕或快进重同步时在一帧内同步光栅化数十张
+  /// `ui.Image`，挤占 ANGLE/D3D11 GPU 队列引发视频纹理闪屏。
+  final Queue<DanmakuItem> _pendingQueue = Queue<DanmakuItem>();
+  bool _drainScheduled = false;
+
+  static bool get _isDesktopWindows => !kIsWeb && Platform.isWindows;
+  static int get _maxBurstPerFrame => _isDesktopWindows ? 8 : 14;
+  static int get _maxResyncCount => _isDesktopWindows ? 36 : 60;
+
   /// 供外部读取的诊断信息
   String get debugInfo =>
       '已发射 $_emitted / 共 ${widget.entries.length} 条，游标 $_cursor';
+
+  @override
+  void dispose() {
+    _pendingQueue.clear();
+    super.dispose();
+  }
+
+  void _enqueueForFramePacedEmit(DanmakuItem item) {
+    _pendingQueue.add(item);
+    _scheduleDrain();
+  }
+
+  void _scheduleDrain() {
+    if (_drainScheduled) return;
+    _drainScheduled = true;
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      _drainScheduled = false;
+      _drainRemaining();
+    });
+  }
+
+  void _drainRemaining() {
+    if (!mounted || _c == null || !widget.style.enabled) {
+      _pendingQueue.clear();
+      return;
+    }
+    if (!widget.playing) return;
+    var sent = 0;
+    while (_pendingQueue.isNotEmpty && sent < _maxBurstPerFrame) {
+      _addNow(_pendingQueue.removeFirst());
+      sent++;
+    }
+    if (_pendingQueue.isNotEmpty) {
+      _scheduleDrain();
+    }
+  }
 
   @override
   void didUpdateWidget(DanmakuLayer old) {
@@ -145,6 +194,7 @@ class DanmakuLayerState extends State<DanmakuLayer> {
       _cursor = 0;
       _lastPos = 0;
       _emitted = 0;
+      _pendingQueue.clear();
       _c?.clear();
       kLog('[弹幕] 列表已更换（${widget.entries.length} 条），时间轴重置');
       _pump();
@@ -152,9 +202,10 @@ class DanmakuLayerState extends State<DanmakuLayer> {
     }
 
     // 样式变化 → 必须走 updateOption（重建 widget 无效，见文件头说明）
+    final enabledToggled = old.style.enabled != widget.style.enabled;
     if (old.style.opacity != widget.style.opacity ||
         old.style.fontSize != widget.style.fontSize ||
-        old.style.enabled != widget.style.enabled ||
+        enabledToggled ||
         old.style.showTop != widget.style.showTop ||
         old.style.showBottom != widget.style.showBottom ||
         old.style.followVideoSpeed != widget.style.followVideoSpeed ||
@@ -163,17 +214,23 @@ class DanmakuLayerState extends State<DanmakuLayer> {
       _applyStyle();
     }
 
-    // 暂停 / 继续：弹幕动画与播放器手动配对
-    if (old.playing != widget.playing) {
-      if (widget.playing) {
+    // 暂停 / 继续：弹幕动画与播放器手动配对；关闭弹幕时清空待发队列并停掉 Ticker，
+    // 仅暂停/缓冲时保留已推进游标的待发队列，恢复播放后继续分帧补发。
+    final shouldRun = widget.playing && widget.style.enabled;
+    final wasRunning = old.playing && old.style.enabled;
+    if (shouldRun != wasRunning) {
+      if (shouldRun) {
         _c?.resume();
+        if (_pendingQueue.isNotEmpty) _scheduleDrain();
       } else {
+        if (!widget.style.enabled) _pendingQueue.clear();
         _c?.pause();
       }
     }
 
     if (widget.style.enabled &&
-        !listEquals(old.style.blockedWords, widget.style.blockedWords)) {
+        (!listEquals(old.style.blockedWords, widget.style.blockedWords) ||
+            (enabledToggled && widget.style.enabled))) {
       _resync(widget.positionMs);
       _lastPos = widget.positionMs;
     } else {
@@ -215,7 +272,7 @@ class DanmakuLayerState extends State<DanmakuLayer> {
   /// 按当前播放位置发射到点的弹幕；检测到 seek 则重同步
   void _pump() {
     final c = _c;
-    if (c == null || !widget.style.enabled) return;
+    if (c == null || !widget.style.enabled || !widget.playing) return;
 
     final pos = widget.positionMs;
 
@@ -228,15 +285,22 @@ class DanmakuLayerState extends State<DanmakuLayer> {
     }
     _lastPos = pos;
 
-    // 正常播放：把到点的弹幕全部发出去
+    // 正常播放：把到点的弹幕发出去；密集区单帧限流，超出部分分帧补发
+    var emittedThisTick = 0;
     while (_cursor < widget.entries.length &&
         widget.entries[_cursor].timeMs <= pos) {
-      _add(widget.entries[_cursor]);
+      final item = widget.entries[_cursor];
       _cursor++;
+      if (emittedThisTick < _maxBurstPerFrame) {
+        _addNow(item);
+        emittedThisTick++;
+      } else {
+        _enqueueForFramePacedEmit(item);
+      }
     }
   }
 
-  void _add(DanmakuItem e) {
+  void _addNow(DanmakuItem e) {
     final c = _c;
     if (c == null) return;
     if (e.mode == DanmakuMode.top && !widget.style.showTop) return;
@@ -259,22 +323,29 @@ class DanmakuLayerState extends State<DanmakuLayer> {
     _emitted++;
   }
 
-  /// seek 重同步：清屏 + 重新注入「最近一个滚动周期」内的弹幕
+  /// seek / 开启弹幕重同步：清屏 + 分帧重注入「最近一个滚动周期」内的弹幕
   void _resync(int posMs) {
     final c = _c;
     if (c == null) return;
+    _pendingQueue.clear();
     c.clear();
 
     // 有序时间轴上二分定位，避免每次 seek 都扫描整集弹幕。
     final end = _firstAfter(posMs);
     _cursor = end;
     // 0.3.3 没有 offset，只能从右边缘重新滚入最近一段。
-    // 最多 60 条，防止弹幕密集区一次生成数百张字形图片。
+    // Windows 限 36 条且按每帧 8 条分帧光栅化，防止与超分着色器抢 GPU 队列。
     final windowMs = (c.option.duration * _videoRate * 1000).round();
     final start = _firstAfter(posMs - windowMs);
-    final first = start > end - 60 ? start : end - 60;
+    final first = start > end - _maxResyncCount ? start : end - _maxResyncCount;
+    var emittedNow = 0;
     for (var i = first; i < end; i++) {
-      _add(widget.entries[i]);
+      if (emittedNow < _maxBurstPerFrame) {
+        _addNow(widget.entries[i]);
+        emittedNow++;
+      } else {
+        _enqueueForFramePacedEmit(widget.entries[i]);
+      }
     }
     kLog('[弹幕] seek 到 ${(posMs / 1000).toStringAsFixed(1)}s，'
         '重注入 ${end - first} 条，游标 → $_cursor');
@@ -295,32 +366,36 @@ class DanmakuLayerState extends State<DanmakuLayer> {
 
   @override
   Widget build(BuildContext context) {
-    return DanmakuScreen<void>(
-      createdController: (c) {
-        // 【注意】这里**不能** setState —— 它在 initState 阶段被调用
-        _c = c;
-        _applyStyle();
-        if (!widget.playing) c.pause();
-        // controller 就绪后补一次 pump，避免首帧前到点的弹幕被漏掉
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _pump();
-        });
-      },
-      option: DanmakuOption(
-        fontSize: widget.style.fontSize,
-        opacity: widget.style.opacity,
-        fontWeight: 4,
-        // 滚动弹幕横穿屏幕的秒数
-        duration: _scrollSeconds / _animationRate,
-        // 顶部/底部静止弹幕停留秒数
-        staticDuration: _staticSeconds / _animationRate,
-        strokeWidth: 1.5,
-        lineHeight: 1.6,
-        // 为底部控制栏预留空间，避免弹幕压住控件
-        safeArea: true,
-        hideScroll: !widget.style.enabled,
-        hideTop: !widget.style.enabled || !widget.style.showTop,
-        hideBottom: !widget.style.enabled || !widget.style.showBottom,
+    // 独立 RepaintBoundary：把 60Hz 弹幕重绘与下方视频纹理完全隔离，
+    // 避免 Windows ANGLE/D3D11 开启超分时因合层脏区触发纹理闪屏。
+    return RepaintBoundary(
+      child: DanmakuScreen<void>(
+        createdController: (c) {
+          // 【注意】这里**不能** setState —— 它在 initState 阶段被调用
+          _c = c;
+          _applyStyle();
+          if (!widget.playing || !widget.style.enabled) c.pause();
+          // controller 就绪后补一次 pump，避免首帧前到点的弹幕被漏掉
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _pump();
+          });
+        },
+        option: DanmakuOption(
+          fontSize: widget.style.fontSize,
+          opacity: widget.style.opacity,
+          fontWeight: 4,
+          // 滚动弹幕横穿屏幕的秒数
+          duration: _scrollSeconds / _animationRate,
+          // 顶部/底部静止弹幕停留秒数
+          staticDuration: _staticSeconds / _animationRate,
+          strokeWidth: 1.5,
+          lineHeight: 1.6,
+          // 为底部控制栏预留空间，避免弹幕压住控件
+          safeArea: true,
+          hideScroll: !widget.style.enabled,
+          hideTop: !widget.style.enabled || !widget.style.showTop,
+          hideBottom: !widget.style.enabled || !widget.style.showBottom,
+        ),
       ),
     );
   }

@@ -748,6 +748,7 @@ class _PlayerPageState extends State<PlayerPage> {
     }
     WidgetsBinding.instance.addObserver(_lifecycle);
     _lifecycle.onPause = () {
+      _cancelKeySeek();
       _footprintRevision++;
       _saveProgress();
       if (_isMobile) {
@@ -932,7 +933,12 @@ class _PlayerPageState extends State<PlayerPage> {
   /// 真正隐藏/恢复。
   void _toggleDanmaku() {
     final on = !_danmakuStyle.enabled;
-    if (_isMobile && on) _syncDanmakuClock(_controller);
+    if (on) {
+      if (_isMobile) _syncDanmakuClock(_controller);
+      if (_danmakus.isEmpty && !_danmakuLoadStarted && !widget.offline) {
+        unawaited(_loadDanmaku(force: true));
+      }
+    }
     setState(() {
       _danmakuStyle = _danmakuStyle.copyWith(enabled: on);
     });
@@ -1006,6 +1012,12 @@ class _PlayerPageState extends State<PlayerPage> {
     });
   }
 
+  void _cancelKeySeek() {
+    _keySeekFast = false;
+    _keySeekTimer?.cancel();
+    _keySeekTimer = null;
+  }
+
   /// 桌面端全局键盘事件入口（对齐 Kazumi `PlayerKeyboardShortcuts`）。
   ///
   /// 由 `FocusManager.addEarlyKeyEventHandler` 调用 —— 在焦点树之前执行，
@@ -1018,13 +1030,17 @@ class _PlayerPageState extends State<PlayerPage> {
     if (!mounted) return KeyEventResult.ignored;
     // 弹了对话框/底部面板时让它们自己处理（Esc 关面板等）
     final route = ModalRoute.of(context);
-    if (route != null && !route.isCurrent) return KeyEventResult.ignored;
+    if (route != null && !route.isCurrent) {
+      _cancelKeySeek();
+      return KeyEventResult.ignored;
+    }
     // 正在文本框里打字 → 不抢按键
     final focus = FocusManager.instance.primaryFocus;
     final fctx = focus?.context;
     if (fctx != null &&
         (fctx.widget is EditableText ||
             fctx.findAncestorWidgetOfExactType<EditableText>() != null)) {
+      _cancelKeySeek();
       return KeyEventResult.ignored;
     }
     return _onKey(event);
@@ -1036,8 +1052,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final key = event.logicalKey;
     if (event is KeyUpEvent) {
       if (key == LogicalKeyboardKey.arrowRight && _keySeekFast) {
-        _keySeekFast = false;
-        _keySeekTimer?.cancel();
+        _cancelKeySeek();
       }
       return KeyEventResult.ignored;
     }
@@ -1046,6 +1061,36 @@ class _PlayerPageState extends State<PlayerPage> {
     }
     final repeat = event is KeyRepeatEvent;
 
+    if (_locked) {
+      _cancelKeySeek();
+      if (key == LogicalKeyboardKey.escape) {
+        if (repeat) return KeyEventResult.handled;
+        if (_windowFullscreen) {
+          _toggleFullscreen();
+        } else {
+          setState(() => _locked = false);
+          _showHint('已解锁');
+        }
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.keyL) {
+        if (repeat) return KeyEventResult.handled;
+        setState(() => _locked = false);
+        _showHint('已解锁');
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.handled;
+    }
+
+    if (_stage != _Stage.playing &&
+        key != LogicalKeyboardKey.escape &&
+        key != LogicalKeyboardKey.backspace &&
+        key != LogicalKeyboardKey.keyF &&
+        key != LogicalKeyboardKey.f11) {
+      _cancelKeySeek();
+      return KeyEventResult.ignored;
+    }
+
     switch (key) {
       case LogicalKeyboardKey.space:
       case LogicalKeyboardKey.mediaPlayPause:
@@ -1053,17 +1098,18 @@ class _PlayerPageState extends State<PlayerPage> {
         _togglePlayPause();
         return KeyEventResult.handled;
       case LogicalKeyboardKey.arrowRight:
+        if (repeat) return KeyEventResult.handled;
         _seekRelative(const Duration(seconds: 5));
-        // 长按 → 连续快进（Kazumi 的 forward 长按加速）
-        if (!repeat) {
-          _keySeekFast = true;
-          _keySeekTimer?.cancel();
-          _keySeekTimer = Timer.periodic(const Duration(milliseconds: 220), (_) {
-            if (mounted && _keySeekFast) {
-              _seekRelative(const Duration(seconds: 5));
-            }
-          });
-        }
+        // 长按 → 连续快进（忽略系统 KeyRepeatEvent，避免与 220ms 定时器双重叠加）
+        _keySeekFast = true;
+        _keySeekTimer?.cancel();
+        _keySeekTimer = Timer.periodic(const Duration(milliseconds: 220), (_) {
+          if (mounted && _keySeekFast && !_locked && _stage == _Stage.playing) {
+            _seekRelative(const Duration(seconds: 5));
+          } else {
+            _cancelKeySeek();
+          }
+        });
         return KeyEventResult.handled;
       case LogicalKeyboardKey.arrowLeft:
         _seekRelative(const Duration(seconds: -5));
@@ -2717,7 +2763,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
       // 仅刷新弹幕子树：整页 setState 会重建视频 Stack、手势、控制栏，
       // 高频 position 回调下尤其容易造成卡顿。播放/暂停也由同一时钟驱动。
-      if (_danmakus.isNotEmpty && (!_isMobile || _danmakuStyle.enabled)) {
+      if (_danmakus.isNotEmpty && _danmakuStyle.enabled) {
         _syncDanmakuClock(controller);
       }
       if (controller.hasError) {
@@ -2866,11 +2912,11 @@ class _PlayerPageState extends State<PlayerPage> {
   ///
   /// 【原则】弹幕是附加功能：任何失败都只记日志 + 给个轻提示，
   /// **绝不影响视频播放**（不抛异常、不阻塞起播、不改播放状态）。
-  Future<void> _loadDanmaku() async {
+  Future<void> _loadDanmaku({bool force = false}) async {
     if (widget.offline) return;
     if (_danmakuLoadStarted) return;
+    if (!force && !Store.settings.danmakuEnabled && !_danmakuStyle.enabled) return;
     _danmakuLoadStarted = true;
-    if (!Store.settings.danmakuEnabled) return;
     final title = widget.subject.displayName.isNotEmpty
         ? widget.subject.displayName
         : widget.subject.name;
@@ -5330,7 +5376,7 @@ class _PlayerPageState extends State<PlayerPage> {
                     child: c.videoWidget(fit: _fitMode == 3 ? BoxFit.cover : BoxFit.contain),
                   ),
                   // 弹幕时间轴只更新这棵子树，保留视频纹理和控制栏的稳定性。
-                  if (_danmakus.isNotEmpty && Store.settings.danmakuEnabled)
+                  if (_danmakus.isNotEmpty)
                     Positioned.fill(
                       child: ValueListenableBuilder<({int positionMs, bool playing, double speed})>(
                         valueListenable: _danmakuClock,
@@ -5552,13 +5598,17 @@ class _PlayerPageState extends State<PlayerPage> {
   ///
   /// 必须在这里主动退出全屏：直接 pop 的话窗口会留在无边框全屏状态，
   /// 用户回到列表页看到的是一个没有标题栏、关不掉的窗口（很难受）。
+  bool _closing = false;
+
   Future<void> _closePlayer() async {
+    if (_closing) return;
     if (_windowFullscreen) {
       windowCtl.exitFullscreen();
       _windowFullscreen = false;
     }
     // 【v2.1.12】全屏时点返回 = 退出全屏，回到选集界面（不是回详情页）
     if (_isMobile && _stage != _Stage.playing) {
+      _closing = true;
       _switchGen++;
       Navigator.of(context).pop();
       return;
@@ -5567,6 +5617,8 @@ class _PlayerPageState extends State<PlayerPage> {
       _toggleOrientation();
       return;
     }
+    _closing = true;
+    _cancelKeySeek();
     _saveProgress();
     if (_isMobile) {
       unawaited(Store.progress.flush());

@@ -508,6 +508,7 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
     Duration? errorPosition;
     final subs = [
       _player.stream.playing.listen((v) {
+        if (_disposed) return;
         _playing = v;
         // 【v2.1.11】已经在播放 = 流可用（音频起来就说明解复用/解码通了）
         if (v && !_initialized) _initialized = true;
@@ -515,11 +516,13 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
         notifyListeners();
       }),
       _player.stream.completed.listen((v) {
+        if (_disposed) return;
         _completed = v;
         _syncBuffering();
         notifyListeners();
       }),
       _player.stream.position.listen((v) {
+        if (_disposed) return;
         _position = v;
         _syncBuffering();
         final anchor = errorPosition;
@@ -539,20 +542,24 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
         notifyListeners();
       }),
       _player.stream.duration.listen((v) {
+        if (_disposed) return;
         _duration = v;
         if (!_initialized && v > Duration.zero) _initialized = true;
         notifyListeners();
       }),
       _player.stream.buffering.listen((v) {
+        if (_disposed) return;
         _rawBuffering = v;
         _syncBuffering();
         notifyListeners();
       }),
       _player.stream.rate.listen((v) {
+        if (_disposed) return;
         _rate = v;
         notifyListeners();
       }),
       _player.stream.width.listen((v) {
+        if (_disposed) return;
         _width = v ?? 0;
         // 【v2.1.11】拿到视频尺寸 = 视频轨已就位
         if (!_initialized && _width > 0) _initialized = true;
@@ -565,10 +572,12 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
         notifyListeners();
       }),
       _player.stream.height.listen((v) {
+        if (_disposed) return;
         _height = v ?? 0;
         notifyListeners();
       }),
       _player.stream.error.listen((v) {
+        if (_disposed) return;
         if (v.isNotEmpty) {
           _hasError = true;
           errorPosition = _position;
@@ -953,35 +962,25 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
     if (_disposed) return;
     _disposed = true;
     _bufferingStabilizer.dispose();
-    // ═══════════════════════════════════════════════════════════════════
-    // 【v1.9.9 · 修「换线路后两条线路同时出声/同时播」】
-    //
-    // 旧实现直接 `_player.dispose()`。但 media_kit 的 `dispose()` 是**异步**
-    // 释放：它会去停 libmpv 的播放线程并等待，期间**音频仍在继续**。
-    // 而调用方（`_resetForSwitch`）只 `await` 了我们这一层，
-    // 紧接着就创建了新播放器 —— 于是出现「旧线路还在放、新线路也开始放」。
-    //
-    // 修法：**先把播放停掉并静音**，再走资源释放。
-    // `pause()` + `setVolume(0)` 是同步生效的（立刻作用于 mpv），
-    // 这样即便 dispose 内部还要花时间，用户也不会再听到旧线路的声音。
-    // ═══════════════════════════════════════════════════════════════════
+    // 先立刻解绑所有流订阅，避免 pause/dispose 期间仍有回调触发 notifyListeners
+    final subs = List<dynamic>.of(_subs);
+    _subs.clear();
+    for (final s in subs) {
+      try {
+        await s.cancel();
+      } catch (_) {}
+    }
+    // 先暂停并静音，防止 libmpv 异步销毁线程期间继续吐声
     try {
       await _player.pause();
     } catch (_) {}
     try {
       await _player.setVolume(0);
     } catch (_) {}
-    // 解绑所有流订阅，避免 dispose 过程中还有回调触发 setState
-    for (final s in _subs) {
-      try {
-        await s.cancel();
-      } catch (_) {}
-    }
-    _subs.clear();
     try {
       await _player.dispose();
     } catch (_) {}
-    kLog('[播放器] 已释放 media-kit 实例（已先暂停并静音）');
+    kLog('[播放器] 已释放 media-kit 实例（已先解绑并静音）');
     super.dispose();
   }
 }
@@ -1081,7 +1080,16 @@ class FvpHandle extends ChangeNotifier implements VideoHandle {
   }
 
   @override
-  Widget videoWidget({required BoxFit fit}) => VideoPlayer(_c);
+  Widget videoWidget({required BoxFit fit}) {
+    final sz = _c.value.size;
+    final w = sz.width > 0 ? sz.width : 16.0;
+    final h = sz.height > 0 ? sz.height : 9.0;
+    return FittedBox(
+      fit: fit,
+      clipBehavior: Clip.hardEdge,
+      child: SizedBox(width: w, height: h, child: VideoPlayer(_c)),
+    );
+  }
 
   @override
   Future<void> play() {

@@ -9,9 +9,7 @@ import '../api/bangumi_api.dart';
 import '../models.dart';
 import '../store/local_store.dart';
 import '../theme.dart';
-import '../widgets/announcement.dart';
 import '../widgets/app_logo.dart';
-import '../widgets/update_prompt.dart';
 import '../api/subject_scores.dart';
 import '../widgets/common.dart';
 import '../widgets/ios_glass_icon_button.dart';
@@ -41,22 +39,22 @@ class _HomePageState extends State<HomePage> {
     super.initState();
     _load();
     // 【v2.2.0】番剧更新时刻表（有就显示「几点几分更新」，没有就只显示日期）
+    BangumiApi.airTimesTick.addListener(_onAirTimesUpdated);
     unawaited(_api.loadAirTimes());
-    // 【v2.1.12】启动公告：首帧后弹出（关闭后 14 天内不再显示）
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      unawaited(maybeShowAnnouncement(context).then((_) async {
-        if (mounted) await maybePromptUpdate(context);
-      }));
-    });
     // 【v1.9.2】中文名在后台补齐后无感刷新（不再阻塞首屏）
     BangumiApi.nameEnrichTick.addListener(_onNamesEnriched);
   }
 
   @override
   void dispose() {
+    BangumiApi.airTimesTick.removeListener(_onAirTimesUpdated);
     BangumiApi.nameEnrichTick.removeListener(_onNamesEnriched);
     super.dispose();
+  }
+
+  void _onAirTimesUpdated() {
+    if (!mounted || !_isCurrentSeason || _days == null) return;
+    setState(() {});
   }
 
   /// 后台补完中文名：用缓存回填后轻量刷新（不发请求）

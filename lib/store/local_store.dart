@@ -227,8 +227,9 @@ class SettingsStore extends ChangeNotifier {
   /// 【v2.1.12】启动公告：上次点「我知道了」的时间（14 天内不再显示）
   static const _kAnnouncementAtMs = 'announcement_closed_at_ms';
 
-  /// 上次「自动检查更新」的时间（每天最多一次）
+  /// 上次「自动更新弹窗」的时间戳与对应版本号（按版本区分，新版本发布立即提示）
   static const _kUpdatePromptAtMs = 'update_prompt_at_ms';
+  static const _kUpdatePromptVersion = 'update_prompt_version';
   static const _kFollowAutoScan = 'follow_auto_scan';
 
   late SharedPreferences _sp;
@@ -406,6 +407,7 @@ class SettingsStore extends ChangeNotifier {
       rulesLastCheckMs = _sp.getInt(_kRulesLastCheckMs) ?? 0;
     announcementClosedAtMs = _sp.getInt(_kAnnouncementAtMs) ?? 0;
     updatePromptAtMs = _sp.getInt(_kUpdatePromptAtMs) ?? 0;
+    updatePromptVersion = _sp.getString(_kUpdatePromptVersion) ?? '';
       followAutoScan = _sp.getBool(_kFollowAutoScan) ?? true;
     }
     _apply();
@@ -491,7 +493,7 @@ class SettingsStore extends ChangeNotifier {
     }
     // 【v2.2.2】新接入 anime7 / akianime：老用户的开关快照里没有这两条，
     // 一次性打开（只做一次，之后用户自己关掉不会被覆盖）。
-    if (_sp.getBool('sources_v222_seeded') != true) {
+    if (_spReady && _sp.getBool('sources_v222_seeded') != true) {
       for (final name in const ['anime7', 'akianime']) {
         if (overrides[name] != true) {
           overrides = {...overrides, name: true};
@@ -505,7 +507,7 @@ class SettingsStore extends ChangeNotifier {
     }
 
     // 【v2.2.2】anime7 / baimao 撤线（用户要求）：老用户里已开启的强制关掉
-    if (_sp.getBool('sources_drop_anime7_baimao') != true) {
+    if (_spReady && _sp.getBool('sources_drop_anime7_baimao') != true) {
       var changed = false;
       for (final name in const ['anime7', 'baimao']) {
         if (overrides[name] != false) {
@@ -533,7 +535,7 @@ class SettingsStore extends ChangeNotifier {
     }
     // 【v2.3.5】mutefun 默认启用（支持应用内验证码）：对老用户只补开一次，
     // 之后用户手动关闭不会被再次覆盖。
-    if (_sp.getBool('sources_v235_mutefun_seeded') != true) {
+    if (_spReady && _sp.getBool('sources_v235_mutefun_seeded') != true) {
       if (overrides['mutefun'] != true) {
         overrides = {...overrides, 'mutefun': true};
         sourceOverrides = overrides;
@@ -545,7 +547,7 @@ class SettingsStore extends ChangeNotifier {
     }
     // 【v2.3.5】giriGiriLove / milimili / LMM 默认启用：对老用户只补开一次，
     // 之后用户手动关闭不会被再次覆盖。
-    if (_sp.getBool('sources_v235_extra_seeded') != true) {
+    if (_spReady && _sp.getBool('sources_v235_extra_seeded') != true) {
       var changed = false;
       for (final name in const ['giriGiriLove', 'milimili', 'LMM']) {
         if (overrides[name] != true) {
@@ -617,12 +619,18 @@ class SettingsStore extends ChangeNotifier {
   /// 上次关闭启动公告的时间戳（毫秒），0 = 从未看过
   int announcementClosedAtMs = 0;
 
-  /// 上次自动检查更新的时间戳（毫秒）
+  /// 上次自动更新弹窗的时间戳（毫秒）与版本号
   int updatePromptAtMs = 0;
+  String updatePromptVersion = '';
 
   Future<void> setUpdatePromptAtMs(int ms) async {
     updatePromptAtMs = ms;
     await _w(() => _sp.setInt(_kUpdatePromptAtMs, ms));
+  }
+
+  Future<void> setUpdatePromptVersion(String version) async {
+    updatePromptVersion = version;
+    await _w(() => _sp.setString(_kUpdatePromptVersion, version));
   }
 
   Future<void> setAnnouncementClosedAtMs(int ms) async {
@@ -1333,10 +1341,10 @@ class HistoryStore extends _JsonFileStore {
         ? 0
         : (duration > 0 && positionMs > duration ? duration : positionMs);
     final changed = entry.positionMs != clampedPos || entry.durationMs != duration;
-    if (!changed && !touchTime) return;
+    if (!changed) return;
     entry.positionMs = clampedPos;
     entry.durationMs = duration;
-    if (touchTime && changed) {
+    if (touchTime) {
       final now = DateTime.now().millisecondsSinceEpoch;
       if (now > entry.watchedAt) entry.watchedAt = now;
       if (idx != 0) {
@@ -1508,12 +1516,31 @@ class Store {
     ]);
   }
 
+  /// 由 SyncEngine 注册：清除本机数据时屏蔽删除墓碑回推，避免误删云端其他设备数据。
+  static Future<void> Function(Future<void> Function() action)? localClearGuard;
+
   static Future<void> clearAllUserData() async {
-    favorites.clear();
-    progress.clear();
-    history.clear();
-    adRemovals.clear();
-    followUpdates.clear();
-    await watchFootprint.clear();
+    Future<void> run() async {
+      favorites.clear();
+      progress.clear();
+      history.clear();
+      adRemovals.clear();
+      followUpdates.clear();
+      await Future.wait([
+        favorites.flush(),
+        progress.flush(),
+        history.flush(),
+        adRemovals.flush(),
+        followUpdates.flush(),
+        watchFootprint.clear(),
+      ]);
+    }
+
+    final guard = localClearGuard;
+    if (guard != null) {
+      await guard(run);
+    } else {
+      await run();
+    }
   }
 }

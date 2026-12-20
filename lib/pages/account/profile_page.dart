@@ -34,7 +34,7 @@ class _AccountProfilePageState extends State<AccountProfilePage> {
   }
 
   Future<void> _loadSessions() async {
-    if (!Account.instance.loggedIn) return;
+    if (!mounted || !Account.instance.loggedIn) return;
     setState(() => _loadingSessions = true);
     try {
       final list = await Account.instance.sessions();
@@ -85,32 +85,24 @@ class _AccountProfilePageState extends State<AccountProfilePage> {
   /* ── 昵称 ── */
 
   Future<void> _editName() async {
-    final ctrl = TextEditingController(text: Account.instance.user?.name ?? '');
-    final name = await showDialog<String>(
+    final values = await showDialog<List<String>>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('修改昵称'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          maxLength: 24,
-          decoration: const InputDecoration(
-            labelText: '昵称',
+      builder: (_) => _AccountTextDialog(
+        title: '修改昵称',
+        confirmLabel: '保存',
+        fields: [
+          _DialogFieldSpec(
+            label: '昵称',
             helperText: '最多 24 个字，同步到所有设备',
-          ),
-          onSubmitted: (v) => Navigator.pop(ctx, v),
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text),
-            child: const Text('保存'),
+            initialValue: Account.instance.user?.name ?? '',
+            autofocus: true,
+            maxLength: 24,
           ),
         ],
       ),
     );
-    if (name == null) return;
-    final t = name.trim();
+    if (values == null || values.isEmpty) return;
+    final t = values.first.trim();
     if (t.isEmpty) {
       _toast('昵称不能为空');
       return;
@@ -126,43 +118,24 @@ class _AccountProfilePageState extends State<AccountProfilePage> {
   /* ── 密码 ── */
 
   Future<void> _changePassword() async {
-    final oldCtrl = TextEditingController();
-    final newCtrl = TextEditingController();
-    final ok = await showDialog<bool>(
+    final values = await showDialog<List<String>>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('修改密码'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: oldCtrl,
-              obscureText: true,
-              decoration: const InputDecoration(labelText: '当前密码'),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: newCtrl,
-              obscureText: true,
-              decoration: const InputDecoration(
-                labelText: '新密码',
-                helperText: '至少 6 位；改完其它设备要重新登录',
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('确认修改'),
+      builder: (_) => const _AccountTextDialog(
+        title: '修改密码',
+        confirmLabel: '确认修改',
+        fields: [
+          _DialogFieldSpec(label: '当前密码', obscure: true),
+          _DialogFieldSpec(
+            label: '新密码',
+            helperText: '至少 6 位；改完其它设备要重新登录',
+            obscure: true,
           ),
         ],
       ),
     );
-    if (ok != true) return;
+    if (values == null || values.length < 2) return;
     try {
-      await Account.instance.changePassword(oldCtrl.text, newCtrl.text);
+      await Account.instance.changePassword(values[0], values[1]);
       _toast('密码已更新，其它设备需要重新登录');
       await _loadSessions();
     } on AccountException catch (e) {
@@ -187,47 +160,32 @@ class _AccountProfilePageState extends State<AccountProfilePage> {
     if (ok != true) return;
     await Account.instance.logout();
     if (!mounted) return;
-    Navigator.of(context).pop();
+    if (Navigator.of(context).canPop()) {
+      Navigator.of(context).pop();
+    }
   }
 
   Future<void> _deleteAccount() async {
-    final ctrl = TextEditingController();
-    final ok = await showDialog<bool>(
+    final values = await showDialog<List<String>>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('注销账号？'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              '云端的追番、历史、头像会被永久删除，无法恢复。本机数据不受影响。',
-              style: TextStyle(fontSize: 13, height: 1.6),
-            ),
-            const SizedBox(height: 14),
-            TextField(
-              controller: ctrl,
-              obscureText: true,
-              decoration: const InputDecoration(labelText: '输入密码确认'),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
-          FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: K.accent),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('确认注销'),
-          ),
+      builder: (_) => _AccountTextDialog(
+        title: '注销账号？',
+        description: '云端的追番、历史、头像会被永久删除，无法恢复。本机数据不受影响。',
+        confirmLabel: '确认注销',
+        confirmColor: K.accent,
+        fields: const [
+          _DialogFieldSpec(label: '输入密码确认', obscure: true),
         ],
       ),
     );
-    if (ok != true) return;
+    if (values == null || values.isEmpty) return;
     try {
-      await Account.instance.deleteAccount(ctrl.text);
+      await Account.instance.deleteAccount(values.first);
       if (!mounted) return;
       _toast('账号已注销');
-      Navigator.of(context).pop();
+      if (Navigator.of(context).canPop()) {
+        Navigator.of(context).pop();
+      }
     } on AccountException catch (e) {
       _toast(e.message);
     }
@@ -369,8 +327,10 @@ class _AccountProfilePageState extends State<AccountProfilePage> {
                   onTap: _editName,
                 ),
                 _row(
-                  icon: Icons.alternate_email,
-                  title: '邮箱',
+                  icon: isPureDigitsAccountId(acc.user?.email ?? '')
+                      ? Icons.dialpad_rounded
+                      : Icons.alternate_email,
+                  title: isPureDigitsAccountId(acc.user?.email ?? '') ? '数字账号' : '邮箱',
                   value: acc.user?.email ?? '',
                   onTap: null,
                 ),
@@ -608,5 +568,108 @@ class _AccountProfilePageState extends State<AccountProfilePage> {
     if (diff.inDays < 1) return '${diff.inHours} 小时前';
     if (diff.inDays < 30) return '${diff.inDays} 天前';
     return '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+  }
+}
+
+class _DialogFieldSpec {
+  const _DialogFieldSpec({
+    required this.label,
+    this.helperText,
+    this.initialValue = '',
+    this.obscure = false,
+    this.autofocus = false,
+    this.maxLength,
+  });
+
+  final String label;
+  final String? helperText;
+  final String initialValue;
+  final bool obscure;
+  final bool autofocus;
+  final int? maxLength;
+}
+
+/// 独立管理 TextEditingController 生命周期的弹窗，随退场动画自动安全释放，避免内存泄漏或退场报错。
+class _AccountTextDialog extends StatefulWidget {
+  const _AccountTextDialog({
+    required this.title,
+    required this.confirmLabel,
+    required this.fields,
+    this.description,
+    this.confirmColor,
+  });
+
+  final String title;
+  final String? description;
+  final String confirmLabel;
+  final Color? confirmColor;
+  final List<_DialogFieldSpec> fields;
+
+  @override
+  State<_AccountTextDialog> createState() => _AccountTextDialogState();
+}
+
+class _AccountTextDialogState extends State<_AccountTextDialog> {
+  late final List<TextEditingController> _controllers = [
+    for (final f in widget.fields) TextEditingController(text: f.initialValue),
+  ];
+
+  @override
+  void dispose() {
+    for (final c in _controllers) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  void _submit() {
+    Navigator.pop(context, [for (final c in _controllers) c.text]);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.title),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (widget.description != null) ...[
+            Text(
+              widget.description!,
+              style: const TextStyle(fontSize: 13, height: 1.6),
+            ),
+            const SizedBox(height: 14),
+          ],
+          for (var i = 0; i < widget.fields.length; i++) ...[
+            if (i > 0) const SizedBox(height: 10),
+            TextField(
+              controller: _controllers[i],
+              autofocus: widget.fields[i].autofocus,
+              obscureText: widget.fields[i].obscure,
+              maxLength: widget.fields[i].maxLength,
+              decoration: InputDecoration(
+                labelText: widget.fields[i].label,
+                helperText: widget.fields[i].helperText,
+              ),
+              onSubmitted: i == widget.fields.length - 1 ? (_) => _submit() : null,
+            ),
+          ],
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          style: widget.confirmColor != null
+              ? FilledButton.styleFrom(backgroundColor: widget.confirmColor)
+              : null,
+          onPressed: _submit,
+          child: Text(widget.confirmLabel),
+        ),
+      ],
+    );
   }
 }

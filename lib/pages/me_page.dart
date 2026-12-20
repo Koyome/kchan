@@ -1,7 +1,6 @@
 /// 「我的」：账号头部 + 追番 / 历史（原来两个独立页签并入这里）
 ///
-/// 未登录时和以前完全一样：数据落在本机，功能不受限。
-/// 登录后自动同步（见 SyncEngine）。
+/// 未登录时数据落在本机，功能不受限；登录后自动同步（见 SyncEngine）。
 library;
 
 import 'dart:async';
@@ -62,8 +61,8 @@ class _MePageState extends State<MePage> with WidgetsBindingObserver {
     final now = DateTime.now();
     if (now.difference(_lastResumeSync).inSeconds < 20) return;
     _lastResumeSync = now;
+    // `/me` 静默刷新已由 RootShell 统一触发，这里仅触发跨端数据同步避免双发请求
     SyncEngine.instance.syncNow();
-    unawaited(Account.instance.refreshIfStale());
   }
 
   void _onAccountChanged() {
@@ -83,7 +82,7 @@ class _MePageState extends State<MePage> with WidgetsBindingObserver {
       MaterialPageRoute(builder: (_) => LoginPage(startWithRegister: register)),
     );
     if (ok != true || !mounted) return;
-    await SyncEngine.instance.attach();
+    await SyncEngine.instance.attach(waitForSync: true);
     final pulled = SyncEngine.instance.lastPulled;
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(

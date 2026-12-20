@@ -441,6 +441,7 @@ class _SnowfallOverlayState extends State<SnowfallOverlay>
       if (!_ticker.isActive) {
         _lastTick = Duration.zero;
         _lastPaintMs = -1000;
+        _lastDriftEmitMs = -1000;
         _ticker.start();
       }
     } else if (_ticker.isActive) {

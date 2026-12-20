@@ -4,16 +4,35 @@
 /// 这里只负责「发请求 / 解析错误」，不持有任何状态。
 library;
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show ValueNotifier, visibleForTesting;
 import 'package:http/http.dart' as http;
 
-/// 账号接口主地址。第二个是 workers.dev 备用入口（自定义域证书没就绪时兜底）。
+/// 账号接口候选地址：优先自定义域，多入口并发竞速 + 失败自动切换。
 const List<String> kAccountBases = [
+  'https://account.kchan.top',
   'https://me.kchan.top',
   'https://kchan-account.2056415316.workers.dev',
 ];
+
+final RegExp _kDigitsAccountRe = RegExp(r'^\d{5,15}$');
+final RegExp _kEmailAccountRe = RegExp(r'^[^\s@]+@[^\s@.]+(\.[^\s@.]+)+$');
+
+/// 归一化账号标识（纯数字或邮箱），格式不合法返回 null。
+String? normalizeAccountId(String raw) {
+  final s = raw.trim().toLowerCase();
+  if (s.isEmpty || s.length > 190) return null;
+  if (_kDigitsAccountRe.hasMatch(s)) return s;
+  if (_kEmailAccountRe.hasMatch(s)) return s;
+  return null;
+}
+
+bool isValidAccountId(String raw) => normalizeAccountId(raw) != null;
+
+bool isPureDigitsAccountId(String raw) => _kDigitsAccountRe.hasMatch(raw.trim());
 
 /// 账号服务错误（带业务码，便于 UI 给准确文案）
 class AccountException implements Exception {
@@ -23,8 +42,9 @@ class AccountException implements Exception {
 
   const AccountException(this.code, this.message, [this.status = 0]);
 
-  /// 登录态失效（要静默登出，不能弹「网络错误」）
-  bool get isUnauthorized => status == 401 || code == 'UNAUTHORIZED';
+  /// 登录态失效（要静默登出，不能弹「网络错误」；改密/注销输错旧密码不算会话失效）
+  bool get isUnauthorized =>
+      code == 'UNAUTHORIZED' || (status == 401 && code != 'INVALID_CREDENTIALS');
 
   bool get isNetwork => code == 'NETWORK';
 
@@ -220,6 +240,14 @@ class AccountApi {
   static final AccountApi instance = AccountApi._();
 
   String? _base;
+  DateTime? _baseCheckedAt;
+  Future<String>? _probing;
+
+  /// 连接就绪状态（供登录页显示轻提示，便于用户确认通道正常）
+  final ValueNotifier<String?> activeHost = ValueNotifier<String?>(null);
+
+  /// 是否正在并发探测最快通道（用于区分「探测中」与「全部节点暂不可达」）
+  final ValueNotifier<bool> probing = ValueNotifier<bool>(false);
 
   /// 全局复用：每次请求 new Client 会反复建连（§22.3 明确禁止）
   http.Client? _client;
@@ -227,83 +255,196 @@ class AccountApi {
 
   String get base => _base ?? kAccountBases.first;
 
-  /// 探活：失败就切下一个候选地址（一小时内只试一次）
-  Future<void> _ensureBase() async {
-    if (_base != null) return;
-    for (final b in kAccountBases) {
-      try {
-        final r = await _http
-            .get(Uri.parse('$b/health'), headers: {'accept': 'application/json'})
-            .timeout(const Duration(seconds: 6));
-        if (r.statusCode == 200 && r.body.contains('kchan-account')) {
-          _base = b;
-          return;
-        }
-      } catch (_) {/* 试下一个 */}
-    }
-    _base = kAccountBases.first;
+  @visibleForTesting
+  void setTestClient(http.Client? client, {String? base}) {
+    _client?.close();
+    _client = client;
+    _base = base;
+    _baseCheckedAt = base == null ? null : DateTime.now();
+    activeHost.value = base == null ? null : Uri.tryParse(base)?.host;
+    probing.value = false;
   }
+
+  /// 并发竞速预热：同时向全部候选入口发 /health，谁最快返回 200 就钉谁。
+  /// 登录页挂载时提前触发，等用户输完账号密码时 TLS 连接已经复用就绪。
+  Future<String> prewarm({bool force = false}) {
+    if (!force &&
+        _base != null &&
+        _baseCheckedAt != null &&
+        DateTime.now().difference(_baseCheckedAt!) < const Duration(minutes: 30)) {
+      return Future.value(_base!);
+    }
+    final existing = _probing;
+    if (existing != null && !force) return existing;
+    if (force) activeHost.value = null;
+    probing.value = true;
+    final future = _raceHealth();
+    _probing = future;
+    future.whenComplete(() {
+      if (identical(_probing, future)) {
+        _probing = null;
+        probing.value = false;
+      }
+    });
+    return future;
+  }
+
+  Future<String> _raceHealth() async {
+    final winner = Completer<String?>();
+    var remaining = kAccountBases.length;
+
+    void finish(String? picked) {
+      if (winner.isCompleted) return;
+      if (picked != null) {
+        winner.complete(picked);
+        return;
+      }
+      remaining--;
+      if (remaining <= 0) winner.complete(null);
+    }
+
+    for (final candidate in kAccountBases) {
+      unawaited(() async {
+        try {
+          final r = await _http
+              .get(
+                Uri.parse('$candidate/health'),
+                headers: const {'accept': 'application/json'},
+              )
+              .timeout(const Duration(seconds: 5));
+          if (r.statusCode == 200 && r.body.contains('kchan-account')) {
+            finish(candidate);
+            return;
+          }
+        } catch (_) {}
+        finish(null);
+      }());
+    }
+
+    final chosen = await winner.future.timeout(
+      const Duration(seconds: 6),
+      onTimeout: () => null,
+    );
+    if (chosen != null) {
+      _base = chosen;
+      _baseCheckedAt = DateTime.now();
+      activeHost.value = Uri.tryParse(chosen)?.host;
+      return chosen;
+    }
+    _base ??= kAccountBases.first;
+    return _base!;
+  }
+
+  List<String> _orderedBases() {
+    final cur = _base;
+    if (cur == null || !kAccountBases.contains(cur)) {
+      return List<String>.of(kAccountBases);
+    }
+    return <String>[cur, for (final b in kAccountBases) if (b != cur) b];
+  }
+
+  static bool _isRetryableGatewayStatus(int status) =>
+      status == 502 || status == 503 || status == 504 ||
+      status == 520 || status == 521 || status == 522 ||
+      status == 524 || status == 525 || status == 530;
 
   Future<Map<String, dynamic>> _json(
     String method,
     String path, {
     Map<String, dynamic>? body,
     String? token,
-    Duration timeout = const Duration(seconds: 20),
+    Duration timeout = const Duration(seconds: 12),
   }) async {
-    await _ensureBase();
-    final uri = Uri.parse('$base$path');
+    // 预热最多等 800ms：避免冷启动刚打开就点「登录」时干等 6 秒 /health 超时才发真正请求
+    if (_base == null) {
+      await prewarm().timeout(
+        const Duration(milliseconds: 800),
+        onTimeout: () => base,
+      );
+    }
     final headers = <String, String>{
       'accept': 'application/json',
       if (body != null) 'content-type': 'application/json',
       if (token != null && token.isNotEmpty) 'authorization': 'Bearer $token',
     };
-    http.Response r;
-    try {
-      switch (method) {
-        case 'POST':
-          r = await _http
-              .post(uri, headers: headers, body: body == null ? null : jsonEncode(body))
-              .timeout(timeout);
-          break;
-        case 'PATCH':
-          r = await _http
-              .patch(uri, headers: headers, body: jsonEncode(body ?? const {}))
-              .timeout(timeout);
-          break;
-        case 'DELETE':
-          r = await _http
-              .delete(uri, headers: headers, body: body == null ? null : jsonEncode(body))
-              .timeout(timeout);
-          break;
-        default:
-          r = await _http.get(uri, headers: headers).timeout(timeout);
+    final encodedBody = body == null ? null : jsonEncode(body);
+    final candidates = _orderedBases();
+    AccountException? lastNetworkErr;
+
+    for (var i = 0; i < candidates.length; i++) {
+      final candidate = candidates[i];
+      final uri = Uri.parse('$candidate$path');
+      http.Response r;
+      try {
+        switch (method) {
+          case 'POST':
+            r = await _http
+                .post(uri, headers: headers, body: encodedBody)
+                .timeout(timeout);
+            break;
+          case 'PATCH':
+            r = await _http
+                .patch(uri, headers: headers, body: encodedBody ?? '{}')
+                .timeout(timeout);
+            break;
+          case 'DELETE':
+            r = await _http
+                .delete(uri, headers: headers, body: encodedBody)
+                .timeout(timeout);
+            break;
+          default:
+            r = await _http.get(uri, headers: headers).timeout(timeout);
+        }
+      } on SocketException {
+        lastNetworkErr = const AccountException('NETWORK', '连不上账号服务，正在尝试切换通道，请稍后再试');
+        continue;
+      } on HttpException {
+        lastNetworkErr = const AccountException('NETWORK', '网络波动，请稍后再试');
+        continue;
+      } on TimeoutException {
+        lastNetworkErr = const AccountException('NETWORK', '连接超时，请检查网络后重试');
+        continue;
+      } catch (e) {
+        if (e is AccountException) rethrow;
+        lastNetworkErr = const AccountException('NETWORK', '网络超时，请检查网络后重试');
+        continue;
       }
-    } on SocketException {
-      throw const AccountException('NETWORK', '连不上账号服务，检查一下网络');
-    } on HttpException {
-      throw const AccountException('NETWORK', '网络异常，请稍后再试');
-    } catch (e) {
-      if (e is AccountException) rethrow;
-      throw const AccountException('NETWORK', '网络超时，请稍后再试');
+
+      Map<String, dynamic>? data;
+      try {
+        final t = utf8.decode(r.bodyBytes);
+        if (t.trim().isNotEmpty) data = jsonDecode(t) as Map<String, dynamic>;
+      } catch (_) {/* 非 JSON（比如网关错误页） */}
+
+      if (r.statusCode >= 200 && r.statusCode < 300 && (data?['ok'] == true)) {
+        _base = candidate;
+        _baseCheckedAt = DateTime.now();
+        activeHost.value = Uri.tryParse(candidate)?.host;
+        return data ?? const {};
+      }
+
+      // 5xx 网关错误自动切下一个备用节点；最后一个节点同样标记为 NETWORK 以便前端重试与重测通道
+      if (_isRetryableGatewayStatus(r.statusCode)) {
+        lastNetworkErr = AccountException(
+          'NETWORK',
+          '账号服务节点繁忙（网关错误 ${r.statusCode}），请稍后重试',
+          r.statusCode,
+        );
+        if (i + 1 < candidates.length) continue;
+        activeHost.value = null;
+        throw lastNetworkErr;
+      }
+
+      final err = data?['error'];
+      final code = (err is Map ? err['code']?.toString() : null) ?? 'HTTP_${r.statusCode}';
+      final msg = (err is Map ? err['message']?.toString() : null) ??
+          '请求失败（${r.statusCode}）';
+      throw AccountException(code, msg, r.statusCode);
     }
 
-    Map<String, dynamic>? data;
-    try {
-      final t = utf8.decode(r.bodyBytes);
-      if (t.trim().isNotEmpty) data = jsonDecode(t) as Map<String, dynamic>;
-    } catch (_) {/* 非 JSON（比如网关错误页） */}
-
-    if (r.statusCode >= 200 && r.statusCode < 300 && (data?['ok'] == true)) {
-      return data ?? const {};
-    }
-    final err = data?['error'];
-    final code = (err is Map ? err['code']?.toString() : null) ?? 'HTTP_${r.statusCode}';
-    final msg = (err is Map ? err['message']?.toString() : null) ??
-        (r.statusCode == 502 || r.statusCode == 522 || r.statusCode == 530
-            ? '账号服务暂时不可用（网关错误 $r.statusCode）'
-            : '请求失败（${r.statusCode}）');
-    throw AccountException(code, msg, r.statusCode);
+    activeHost.value = null;
+    throw lastNetworkErr ??
+        const AccountException('NETWORK', '连不上账号服务，请检查网络后重试');
   }
 
   /* ───────── 认证 ───────── */
@@ -371,36 +512,50 @@ class AccountApi {
       });
 
   Future<int> uploadAvatar(String token, List<int> bytes, {String mime = 'image/jpeg'}) async {
-    await _ensureBase();
-    try {
-      final r = await _http
-          .put(
-            Uri.parse('$base/me/avatar'),
-            headers: {
-              'authorization': 'Bearer $token',
-              'content-type': mime,
-            },
-            body: bytes,
-          )
-          .timeout(const Duration(seconds: 30));
-      Map<String, dynamic>? data;
+    if (_base == null) await prewarm();
+    final candidates = _orderedBases();
+    AccountException? lastNetErr;
+    for (var i = 0; i < candidates.length; i++) {
+      final candidate = candidates[i];
       try {
-        data = jsonDecode(utf8.decode(r.bodyBytes)) as Map<String, dynamic>;
-      } catch (_) {}
-      if (r.statusCode == 200 && data?['ok'] == true) {
-        return (data?['avatarVer'] as num?)?.toInt() ?? 1;
+        final r = await _http
+            .put(
+              Uri.parse('$candidate/me/avatar'),
+              headers: {
+                'authorization': 'Bearer $token',
+                'content-type': mime,
+              },
+              body: bytes,
+            )
+            .timeout(const Duration(seconds: 25));
+        Map<String, dynamic>? data;
+        try {
+          data = jsonDecode(utf8.decode(r.bodyBytes)) as Map<String, dynamic>;
+        } catch (_) {}
+        if (r.statusCode == 200 && data?['ok'] == true) {
+          _base = candidate;
+          _baseCheckedAt = DateTime.now();
+          return (data?['avatarVer'] as num?)?.toInt() ?? 1;
+        }
+        if (_isRetryableGatewayStatus(r.statusCode)) {
+          lastNetErr = AccountException('NETWORK', '头像上传节点繁忙（${r.statusCode}），请重试', r.statusCode);
+          if (i + 1 < candidates.length) continue;
+          activeHost.value = null;
+          throw lastNetErr;
+        }
+        final err = data?['error'];
+        throw AccountException(
+          (err is Map ? err['code']?.toString() : null) ?? 'UPLOAD_FAILED',
+          (err is Map ? err['message']?.toString() : null) ?? '头像上传失败（${r.statusCode}）',
+          r.statusCode,
+        );
+      } on AccountException {
+        rethrow;
+      } catch (_) {
+        lastNetErr = const AccountException('NETWORK', '头像上传失败，请检查网络');
       }
-      final err = data?['error'];
-      throw AccountException(
-        (err is Map ? err['code']?.toString() : null) ?? 'UPLOAD_FAILED',
-        (err is Map ? err['message']?.toString() : null) ?? '头像上传失败（${r.statusCode}）',
-        r.statusCode,
-      );
-    } on AccountException {
-      rethrow;
-    } catch (_) {
-      throw const AccountException('NETWORK', '头像上传失败，检查网络');
     }
+    throw lastNetErr ?? const AccountException('NETWORK', '头像上传失败，请检查网络');
   }
 
   Future<int> deleteAvatar(String token) async {

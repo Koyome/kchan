@@ -1,9 +1,7 @@
-#define _CRT_SECURE_NO_WARNINGS
 #include "win32_window.h"
 
 #include <dwmapi.h>
 #include <flutter_windows.h>
-#include <cstdio>
 
 #include "resource.h"
 
@@ -180,29 +178,6 @@ Win32Window::MessageHandler(HWND hwnd,
                             UINT const message,
                             WPARAM const wparam,
                             LPARAM const lparam) noexcept {
-  // 【诊断】退出路径追踪：kchan 静默退出（rc=0）时确认是窗口被销毁还是引擎退出
-  {
-    static FILE* f = nullptr;
-    if (!f) f = fopen("D:\\dev\\tmp\\wnd_dbg.log", "a");
-    if (f) {
-      switch (message) {
-        case WM_CLOSE:
-          fprintf(f, "[%lu] WM_CLOSE\n", (unsigned long)GetTickCount()); break;
-        case WM_DESTROY:
-          fprintf(f, "[%lu] WM_DESTROY\n", (unsigned long)GetTickCount()); break;
-        case WM_QUERYENDSESSION:
-          fprintf(f, "[%lu] WM_QUERYENDSESSION\n", (unsigned long)GetTickCount()); break;
-        case WM_ENDSESSION:
-          fprintf(f, "[%lu] WM_ENDSESSION\n", (unsigned long)GetTickCount()); break;
-        case WM_SYSCOMMAND:
-          if ((wparam & 0xFFF0) == SC_CLOSE)
-            fprintf(f, "[%lu] WM_SYSCOMMAND SC_CLOSE\n", (unsigned long)GetTickCount());
-          break;
-        default: break;
-      }
-      fflush(f);
-    }
-  }
   switch (message) {
     case WM_DESTROY:
       window_handle_ = nullptr;

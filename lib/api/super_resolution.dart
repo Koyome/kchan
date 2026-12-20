@@ -114,6 +114,8 @@ class SuperResolution {
   static Directory? _shaderCacheDir;
   static bool _extracting = false;
   static Future<void>? _preparing;
+  static Future<void> _applyChain = Future<void>.value();
+  static int _applySeq = 0;
 
   /// Persistent directory for libmpv's compiled GPU shader cache so toggling
   /// Anime4K modes reuses precompiled binaries instead of stalling playback.
@@ -141,6 +143,7 @@ class SuperResolution {
 
   /// 把资产里的 glsl 拷到应用支持目录（幂等，只拷一次；已存在则跳过）
   static Future<void> ensureReady() {
+    if (_dir != null) return Future.value();
     return _preparing ??= _extract();
   }
 
@@ -158,7 +161,6 @@ class SuperResolution {
       if (!await dir.exists()) {
         await dir.create(recursive: true);
       }
-      _dir = dir;
       var copied = 0;
       final all = {...Anime4KShaders.quality, ...Anime4KShaders.efficiency};
       for (final name in all) {
@@ -181,6 +183,7 @@ class SuperResolution {
         _dir = null;
         return;
       }
+      _dir = dir;
       kLog('[超分] 着色器就绪：${dir.path}（共 ${all.length} 个，本次新拷 $copied 个）');
     } catch (e) {
       kLog('[超分] 着色器准备失败（超分将不可用，不影响播放）: $e');
@@ -218,9 +221,24 @@ class SuperResolution {
 
   /// 下发到 mpv。返回是否成功（失败绝不能让播放受影响）。
   ///
+  /// 串行排队并用单调序号淘汰过期的并发切换，防止旧调用覆盖新档位。
   /// [platform] 传 media_kit 的 `NativePlayer`（`player.platform`）。
-  static Future<bool> apply(dynamic platform, SuperResolutionMode mode) async {
-    if (!supported) return false;
+  static Future<bool> apply(dynamic platform, SuperResolutionMode mode) {
+    if (!supported) return Future.value(false);
+    final seq = ++_applySeq;
+    final run = _applyChain.catchError((_) {}).then((_) async {
+      if (seq != _applySeq) return false;
+      return _applySerial(platform, mode, seq);
+    });
+    _applyChain = run.then((_) {}, onError: (_) {});
+    return run;
+  }
+
+  static Future<bool> _applySerial(
+    dynamic platform,
+    SuperResolutionMode mode,
+    int seq,
+  ) async {
     try {
       if (mode == SuperResolutionMode.off) {
         await platform.setProperty('glsl-shaders', '');
@@ -230,6 +248,7 @@ class SuperResolution {
         return true;
       }
       await ensureReady();
+      if (seq != _applySeq) return false;
       final dir = _dir;
       if (dir == null) return false;
       // 【v2.3.5】Android 与 iOS 均在播放器初始化时即采用 copy 模式硬解
@@ -245,8 +264,10 @@ class SuperResolution {
       // 不存在的路径（日志实测：下发 7 个 → mpv 实际生效 1 个 = 完全没效果）。
       await platform.setProperty('glsl-shaders', paths);
       await Future<void>.delayed(const Duration(milliseconds: 120));
+      if (seq != _applySeq) return false;
       // 读回校验：确认 mpv 真的收下了这条链（顺便把原始值打出来，便于定位）
       final count = await effectiveCount(platform);
+      if (seq != _applySeq) return false;
       kLog('[超分] 已启用「${mode.label}」：下发 ${shaders.length} 个，'
           'mpv 实际生效 ${count < 0 ? "未知" : count} 个');
       if (count == 0) {

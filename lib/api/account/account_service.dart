@@ -32,6 +32,8 @@ class Account extends ChangeNotifier {
   String _localAvatarFrame = '';
   DateTime _lastRefreshAt = DateTime.fromMillisecondsSinceEpoch(0);
   int _frameOpSeq = 0;
+  Future<void>? _initFuture;
+  Future<({bool ok, AccountException? err})>? _refreshFuture;
 
   bool _checkedOnce = false;
   bool get checkedOnce => _checkedOnce;
@@ -56,7 +58,11 @@ class Account extends ChangeNotifier {
 
   SharedPreferences? _sp;
 
-  Future<void> init() async {
+  Future<void> init() {
+    return _initFuture ??= _initImpl();
+  }
+
+  Future<void> _initImpl() async {
     try {
       _sp = await SharedPreferences.getInstance();
       token = _sp!.getString(_kToken);
@@ -68,8 +74,12 @@ class Account extends ChangeNotifier {
           user = AccountUser.fromJson(jsonDecode(raw) as Map<String, dynamic>);
         } catch (_) {}
       }
-      // 过期了但还有 refresh 的机会：这里只清「明显已死」的（超过 3 天）
-      if (loggedIn && expiresAt > 0 && DateTime.now().millisecondsSinceEpoch > expiresAt + 3 * 86400000) {
+      // 过期超过宽限期，或本地仅有残缺 token 缺少用户资料 → 清理后重新登录
+      final expiredHard = loggedIn &&
+          expiresAt > 0 &&
+          DateTime.now().millisecondsSinceEpoch > expiresAt + 3 * 86400000;
+      final brokenSession = loggedIn && user == null;
+      if (expiredHard || brokenSession) {
         await _clearLocal();
       }
       _prepareAvatarFile();
@@ -77,9 +87,12 @@ class Account extends ChangeNotifier {
     _checkedOnce = true;
     notifyListeners();
 
-    // 静默校验：成功就刷新资料与到期时间；401 才登出；网络错误保持原状
-    if (loggedIn) {
+    // 已登录：静默校验（401 才登出；离线/网络抖动保持登录态）；
+    // 未登录：立即并发预热最快账号节点，降低用户输入完毕后的登录延迟。
+    if (loggedIn && user != null) {
       unawaited(refresh(silent: true));
+    } else {
+      unawaited(AccountApi.instance.prewarm());
     }
   }
 
@@ -94,13 +107,45 @@ class Account extends ChangeNotifier {
     avatarFile = f.existsSync() ? f : null;
   }
 
-  /// 拉一次 /me。返回是否仍然有效。
+  String _requireToken() {
+    final t = token;
+    if (t == null || t.isEmpty) {
+      throw const AccountException('UNAUTHORIZED', '登录已过期，请重新登录', 401);
+    }
+    return t;
+  }
+
+  /// 拉一次 /me。返回是否仍然有效（并发调用自动复用同一次在途请求）。
   ///
   /// `silent` 为 true 时不抛错（启动阶段用），失败只保留原状态。
   Future<bool> refresh({bool silent = true}) async {
     if (!loggedIn) return false;
+    final existing = _refreshFuture;
+    if (existing != null) {
+      final res = await existing;
+      if (!silent && res.err != null) throw res.err!;
+      return res.ok;
+    }
+    final future = _refreshCore();
+    _refreshFuture = future;
     try {
-      final r = await AccountApi.instance.me(token!);
+      final res = await future;
+      if (!silent && res.err != null) throw res.err!;
+      return res.ok;
+    } finally {
+      if (identical(_refreshFuture, future)) _refreshFuture = null;
+    }
+  }
+
+  Future<({bool ok, AccountException? err})> _refreshCore() async {
+    final reqToken = token;
+    final reqUid = user?.id;
+    if (reqToken == null || reqToken.isEmpty) return (ok: false, err: null);
+    try {
+      final r = await AccountApi.instance.me(reqToken);
+      if (token != reqToken || (reqUid != null && user != null && user!.id != reqUid)) {
+        return (ok: false, err: null);
+      }
       user = r.user;
       expiresAt = r.expiresAt;
       _localAvatarFrame = r.user.avatarFrame;
@@ -109,16 +154,16 @@ class Account extends ChangeNotifier {
       await _sp?.setString(_kAvatarFrame, _localAvatarFrame);
       _prepareAvatarFile();
       notifyListeners();
-      return true;
+      return (ok: true, err: null);
     } on AccountException catch (e) {
+      if (token != reqToken) return (ok: false, err: null);
       if (e.isUnauthorized) {
         await _clearLocal();
         notifyListeners();
-        return false;
+        return (ok: false, err: null);
       }
       // 网络问题：**不动登录态**（这是「一个月内不提示登录」的关键）
-      if (!silent) rethrow;
-      return false;
+      return (ok: false, err: e);
     }
   }
 
@@ -148,12 +193,17 @@ class Account extends ChangeNotifier {
     token = r.token;
     expiresAt = r.expiresAt;
     user = r.user;
+    _checkedOnce = true;
     _lastRefreshAt = DateTime.now();
     // 若登录前在本机选过头像框、而云端尚未设置，则自动带到云端
     if (user!.avatarFrame.isEmpty && _localAvatarFrame.isNotEmpty) {
       final carry = _localAvatarFrame;
+      final reqToken = token!;
+      final reqUid = user!.id;
+      final seq = ++_frameOpSeq;
       user = user!.copyWith(avatarFrame: carry);
-      unawaited(AccountApi.instance.updateAvatarFrame(token!, carry).then((u) async {
+      unawaited(AccountApi.instance.updateAvatarFrame(reqToken, carry).then((u) async {
+        if (token != reqToken || user?.id != reqUid || seq != _frameOpSeq) return;
         user = u;
         await _persist();
         notifyListeners();
@@ -178,11 +228,16 @@ class Account extends ChangeNotifier {
     token = r.token;
     expiresAt = r.expiresAt;
     user = r.user;
+    _checkedOnce = true;
     _lastRefreshAt = DateTime.now();
     if (_localAvatarFrame.isNotEmpty) {
       final carry = _localAvatarFrame;
+      final reqToken = token!;
+      final reqUid = user!.id;
+      final seq = ++_frameOpSeq;
       user = user!.copyWith(avatarFrame: carry);
-      unawaited(AccountApi.instance.updateAvatarFrame(token!, carry).then((u) async {
+      unawaited(AccountApi.instance.updateAvatarFrame(reqToken, carry).then((u) async {
+        if (token != reqToken || user?.id != reqUid || seq != _frameOpSeq) return;
         user = u;
         await _persist();
         notifyListeners();
@@ -206,7 +261,10 @@ class Account extends ChangeNotifier {
   }
 
   Future<void> updateName(String name) async {
-    user = await AccountApi.instance.updateName(token!, name);
+    final reqToken = _requireToken();
+    final updated = await AccountApi.instance.updateName(reqToken, name);
+    if (token != reqToken) return;
+    user = updated;
     await _persist();
     notifyListeners();
   }
@@ -236,23 +294,27 @@ class Account extends ChangeNotifier {
   }
 
   Future<void> changePassword(String oldPassword, String newPassword) async {
-    await AccountApi.instance.changePassword(token!, oldPassword, newPassword);
+    await AccountApi.instance.changePassword(_requireToken(), oldPassword, newPassword);
   }
 
-  Future<List<SessionInfo>> sessions() => AccountApi.instance.sessions(token!);
+  Future<List<SessionInfo>> sessions() => AccountApi.instance.sessions(_requireToken());
 
   Future<void> revokeSession(String id) =>
-      AccountApi.instance.revokeSession(token!, id);
+      AccountApi.instance.revokeSession(_requireToken(), id);
 
   Future<void> deleteAccount(String password) async {
-    await AccountApi.instance.deleteAccount(token!, password);
+    final reqToken = _requireToken();
+    await AccountApi.instance.deleteAccount(reqToken, password);
+    if (token != reqToken) return;
     await _clearLocal();
     notifyListeners();
   }
 
   /// 上传头像：字节由原生相册选择器给（已压到 256×256 JPEG）
   Future<void> uploadAvatar(List<int> bytes) async {
-    final ver = await AccountApi.instance.uploadAvatar(token!, bytes);
+    final reqToken = _requireToken();
+    final ver = await AccountApi.instance.uploadAvatar(reqToken, bytes);
+    if (token != reqToken) return;
     user = user?.copyWith(avatarVer: ver);
     await _persist();
     await _saveAvatarFile(bytes, ver);
@@ -260,15 +322,18 @@ class Account extends ChangeNotifier {
   }
 
   Future<void> removeAvatar() async {
-    final ver = await AccountApi.instance.deleteAvatar(token!);
+    final reqToken = _requireToken();
+    final reqUid = user?.id;
+    final ver = await AccountApi.instance.deleteAvatar(reqToken);
+    if (token != reqToken) return;
     user = user?.copyWith(avatarVer: ver);
     await _persist();
     final dir = Store.dir;
-    if (dir != null && user != null) {
+    if (dir != null && reqUid != null && reqUid.isNotEmpty) {
       try {
         for (final f in dir.listSync()) {
           final n = f.path.split(Platform.pathSeparator).last;
-          if (n.startsWith('avatar_${user!.id}_')) f.deleteSync();
+          if (n.startsWith('avatar_${reqUid}_')) f.deleteSync();
         }
       } catch (_) {}
     }
@@ -305,16 +370,25 @@ class Account extends ChangeNotifier {
   /// 首次登录后把头像拉到本地（离线可显示）
   Future<void> _prefetchAvatar() async {
     final u = user;
-    if (u == null || u.avatarVer <= 0) return;
+    final reqToken = token;
+    if (u == null || reqToken == null || u.avatarVer <= 0) return;
     if (avatarFile != null) return;
+    final url = avatarUrl();
+    if (url.isEmpty) return;
     try {
-      final client = HttpClient();
+      final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
       try {
-        final req = await client.getUrl(Uri.parse(avatarUrl()));
-        final res = await req.close();
+        final req = await client.getUrl(Uri.parse(url));
+        final res = await req.close().timeout(const Duration(seconds: 12));
         if (res.statusCode == 200) {
           final bytes = await res.fold<List<int>>(<int>[], (a, b) => a..addAll(b));
-          if (bytes.isNotEmpty) await _saveAvatarFile(bytes, u.avatarVer);
+          if (bytes.isNotEmpty &&
+              token == reqToken &&
+              user?.id == u.id &&
+              user?.avatarVer == u.avatarVer) {
+            await _saveAvatarFile(bytes, u.avatarVer);
+            notifyListeners();
+          }
         }
       } finally {
         client.close();

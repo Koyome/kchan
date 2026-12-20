@@ -18,6 +18,7 @@ import 'pages/detail_page.dart';
 import 'theme.dart';
 import 'api/diag_log.dart';
 import 'api/account/account_service.dart';
+import 'api/account/sync_engine.dart';
 import 'api/playback_probe.dart';
 import 'api/ip_pin.dart';
 import 'api/bangumi_api.dart';
@@ -42,10 +43,12 @@ import 'pages/library_page.dart';
 import 'pages/history_page.dart';
 import 'pages/me_page.dart';
 import 'pages/settings_page.dart';
+import 'widgets/announcement.dart';
 import 'widgets/offline_download_host.dart';
 import 'widgets/snowfall_overlay.dart';
 import 'widgets/solar_icon.dart';
 import 'widgets/ios_glass_icon_button.dart';
+import 'widgets/update_prompt.dart';
 
 
 /// 【诊断】同步落盘的**启动阶段追踪**（异步 IOSink 在原生崩溃时会丢数据，
@@ -104,9 +107,11 @@ Future<void> main() async {
   FlutterError.onError = (FlutterErrorDetails details) {
     FlutterError.presentError(details);
     debugPrint('[K酱][FlutterError] ${details.exceptionAsString()}');
+    _syncDiag('FlutterError: ${details.exception}');
   };
   PlatformDispatcher.instance.onError = (Object error, StackTrace stack) {
     debugPrint('[K酱][PlatformError] $error\n$stack');
+    _syncDiag('未捕获异常: $error\n$stack');
     return true; // 已处理，不让它终止进程
   };
 
@@ -115,10 +120,6 @@ Future<void> main() async {
     _syncDiag('step: diag');
     initDiagFileLog(Directory.systemTemp.path);
     kLogSink = combineSinks(debugPrint, diagFileSink);
-    PlatformDispatcher.instance.onError = (e, st) {
-      _syncDiag('未捕获异常: $e\n$st');
-      return true;
-    };
   } catch (e) {
     debugPrint('initDiagFileLog failed: $e');
   }
@@ -133,11 +134,6 @@ Future<void> main() async {
     debugPrint('Store.init failed: $e');
   }
 
-  // 账号（仅手机）：只读本地 token，不发请求，所以不阻塞首帧；
-  // 真正的 /me 校验在 init() 里异步做，失败也只会回到「未登录」，不会弹窗。
-  if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
-    unawaited(Account.instance.init());
-  }
   LicenseRegistry.addLicense(() async* {
     yield LicenseEntryWithLineBreaks(['K酱'], await rootBundle.loadString('LICENSE'));
   });
@@ -180,8 +176,7 @@ Future<void> main() async {
   } catch (e) {
     debugPrint('installProxyOverrides failed: $e');
   }
-  if (!kIsWeb && Platform.isWindows &&
-      Platform.environment['KCHAN_E2E_DATA_DIR'] == null) {
+  if (!kIsWeb && (Platform.isAndroid || Platform.isIOS || Platform.isWindows)) {
     unawaited(Account.instance.init());
   }
 
@@ -209,13 +204,6 @@ Future<void> main() async {
   }
 
   final e2eSubject = int.tryParse(Platform.environment['KCHAN_E2E_SUBJECT'] ?? '');
-
-  /// 【自检】`KCHAN_E2E_PAGE` 让自动化测试直接打开指定页面。
-  ///
-  /// 用途：发布前的回归测试要逐页确认「页面能渲染、网络请求发出、日志无异常」，
-  /// 但自动化环境里**没法可靠地点 UI**（鼠标坐标脆弱、输入法会截走按键）。
-  /// 这个钩子把「打不开页面」这类问题变成可自动验证的：
-  ///   home / popular / search / settings / detail
   final e2ePage = Platform.environment['KCHAN_E2E_PAGE'] ?? '';
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -228,9 +216,6 @@ Future<void> main() async {
       '（e2eSubject=$e2eSubject e2ePage=${e2ePage.isEmpty ? '-' : e2ePage}）');
   if (Platform.isAndroid || Platform.isIOS) unawaited(CoverStore.shared.warm());
   _syncDiag('before runApp');
-  FlutterError.onError = (details) {
-    _syncDiag('FlutterError: ${details.exception}');
-  };
   // 【退出清理】onExitRequested 是 Flutter 提供的「可拦截退出」钩子，
   // 返回后框架才真正退出 —— 正好用来回收子进程树。
   // 注意：若进程被强杀（任务管理器结束任务），这里不会执行；
@@ -445,16 +430,61 @@ Future<void> _warmUpAfterFirstFrame() async {
   flushDiagLog();
 }
 
-class KChanApp extends StatelessWidget {
+class KChanApp extends StatefulWidget {
   final int? e2eSubject;
 
   /// 【自检】自动化测试要直接打开的页面名（空 = 正常启动 RootShell）
   final String e2ePage;
   const KChanApp({super.key, this.e2eSubject, this.e2ePage = ''});
 
+  @override
+  State<KChanApp> createState() => _KChanAppState();
+}
+
+class _KChanAppState extends State<KChanApp> {
+  late int _themeMode = Store.settings.themeMode;
+  late String _themeChoice = Store.settings.themeChoice;
+  late Object? _remoteTheme = K.remoteTheme;
+  late ThemeData _lightTheme = K.light();
+  late ThemeData _darkTheme = K.dark();
+
+  @override
+  void initState() {
+    super.initState();
+    Store.settings.addListener(_onThemeChanged);
+    RemoteConfig.instance.addListener(_onThemeChanged);
+  }
+
+  @override
+  void dispose() {
+    Store.settings.removeListener(_onThemeChanged);
+    RemoteConfig.instance.removeListener(_onThemeChanged);
+    super.dispose();
+  }
+
+  /// 仅当主题模式、主题选择或远程皮肤变化时才重建 MaterialApp，
+  /// 避免播放页调节亮度/音量/倍速/超分时触发全应用重建。
+  void _onThemeChanged() {
+    final nextMode = Store.settings.themeMode;
+    final nextChoice = Store.settings.themeChoice;
+    final nextRemote = K.remoteTheme;
+    final paletteChanged =
+        nextChoice != _themeChoice || !identical(nextRemote, _remoteTheme);
+    if (nextMode == _themeMode && !paletteChanged) return;
+    setState(() {
+      _themeMode = nextMode;
+      if (paletteChanged) {
+        _themeChoice = nextChoice;
+        _remoteTheme = nextRemote;
+        _lightTheme = K.light();
+        _darkTheme = K.dark();
+      }
+    });
+  }
+
   /// 按 `KCHAN_E2E_PAGE` 的值构造对应页面；未知值返回 null（走正常流程）
   Widget? _e2ePage() {
-    switch (e2ePage) {
+    switch (widget.e2ePage) {
       case 'settings':
         return const SettingsPage();
       case 'search':
@@ -471,42 +501,36 @@ class KChanApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      // 【v2.2.0】同时监听设置与远程配置：主题换肤要即时重建 MaterialApp
-      animation: Listenable.merge([Store.settings, RemoteConfig.instance]),
-      builder: (context, _) {
-        final mode = Store.settings.themeMode;
-        final target = _e2ePage();
-        return MaterialApp(
-          title: 'K酱',
-          navigatorObservers: [if (useIosPresentation) iosGlassRoutes],
-          debugShowCheckedModeBanner: false,
-          theme: K.light(),
-          darkTheme: K.dark(),
-          themeMode: mode == 1 ? ThemeMode.light : (mode == 2 ? ThemeMode.dark : ThemeMode.system),
-          locale: const Locale('zh', 'CN'),
-          builder: useMobilePresentation ? (context, child) {
-            final host = OfflineDownloadHost(child: child!);
-            if (!useIosPresentation) return host;
-            final media = MediaQuery.of(context);
-            return MediaQuery(
-              data: media.copyWith(textScaler: _IosTextScaler(media.textScaler)),
-              child: host,
-            );
-          } : null,
-          supportedLocales: const [Locale('zh', 'CN'), Locale('en')],
-          localizationsDelegates: const [
-            GlobalMaterialLocalizations.delegate,
-            GlobalWidgetsLocalizations.delegate,
-            GlobalCupertinoLocalizations.delegate,
-          ],
-          home: e2eSubject != null
-              ? DetailPage(subjectId: e2eSubject!, autoPlay: true)
-              : (target != null
-                  ? Scaffold(appBar: AppBar(title: const Text('K酱 · 自检')), body: target)
-                  : const RootShell()),
+    final mode = _themeMode;
+    final target = _e2ePage();
+    return MaterialApp(
+      title: 'K酱',
+      navigatorObservers: [if (useIosPresentation) iosGlassRoutes],
+      debugShowCheckedModeBanner: false,
+      theme: _lightTheme,
+      darkTheme: _darkTheme,
+      themeMode: mode == 1 ? ThemeMode.light : (mode == 2 ? ThemeMode.dark : ThemeMode.system),
+      locale: const Locale('zh', 'CN'),
+      builder: useMobilePresentation ? (context, child) {
+        final host = OfflineDownloadHost(child: child!);
+        if (!useIosPresentation) return host;
+        final media = MediaQuery.of(context);
+        return MediaQuery(
+          data: media.copyWith(textScaler: _IosTextScaler(media.textScaler)),
+          child: host,
         );
-      },
+      } : null,
+      supportedLocales: const [Locale('zh', 'CN'), Locale('en')],
+      localizationsDelegates: const [
+        GlobalMaterialLocalizations.delegate,
+        GlobalWidgetsLocalizations.delegate,
+        GlobalCupertinoLocalizations.delegate,
+      ],
+      home: widget.e2eSubject != null
+          ? DetailPage(subjectId: widget.e2eSubject!, autoPlay: true)
+          : (target != null
+              ? Scaffold(appBar: AppBar(title: const Text('K酱 · 自检')), body: target)
+              : const RootShell()),
     );
   }
 }
@@ -535,10 +559,12 @@ class RootShell extends StatefulWidget {
   State<RootShell> createState() => _RootShellState();
 }
 
-class _RootShellState extends State<RootShell> with SingleTickerProviderStateMixin {
+class _RootShellState extends State<RootShell>
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   int _index = 0;
   int _searchReturnIndex = 0;
   bool _useGlassTabs = false;
+  bool _startupNoticesRan = false;
   final _glassTabsCtl = _IosGlassTabsController();
   ({double left, double right, double topInView})? _glassPillMetrics;
   final _searchFocus = FocusNode(debugLabel: 'Windows search');
@@ -556,7 +582,14 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    if (Account.instance.loggedIn && !SyncEngine.instance.ready) {
+      unawaited(SyncEngine.instance.attach());
+    }
     if (useIosPresentation) unawaited(_checkGlassAvailability());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_runStartupNotices());
+    });
     if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
       _gateCtrl = wv.WebViewController()
         ..setJavaScriptMode(wv.JavaScriptMode.unrestricted);
@@ -591,8 +624,26 @@ class _RootShellState extends State<RootShell> with SingleTickerProviderStateMix
     }
   }
 
+  Future<void> _runStartupNotices() async {
+    if (_startupNoticesRan || !mounted) return;
+    _startupNoticesRan = true;
+    await maybeShowAnnouncement(context);
+    if (!mounted) return;
+    await maybePromptUpdate(context, forceCheck: true);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed || !mounted) return;
+    if (Account.instance.loggedIn) {
+      unawaited(Account.instance.refreshIfStale());
+    }
+    unawaited(maybePromptUpdate(context));
+  }
+
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _tabAnimation.dispose();
     _searchFocus.dispose();
     super.dispose();

@@ -40,8 +40,11 @@ class SyncEngine extends ChangeNotifier {
   String? _uid;
   bool _busy = false;
   bool _attached = false;
-  bool _attaching = false;
   bool _hasPulled = false;
+  bool _suppressLocalChange = false;
+  bool _pushPendingAfterSync = false;
+  Future<void>? _attachFuture;
+  Future<void>? _syncFuture;
   Timer? _debounce;
   SharedPreferences? _sp;
 
@@ -75,17 +78,25 @@ class SyncEngine extends ChangeNotifier {
   /* ───────── 生命周期 ───────── */
 
   /// 登录成功 / 启动时已登录 → 挂上监听并做首次同步
-  Future<void> attach({bool immediate = true}) async {
-    if (_attaching) return;
-    _attaching = true;
+  ///
+  /// `waitForSync` 为 true 时会等待首次拉取+推送完成，便于登录页准确展示合并条数。
+  Future<void> attach({bool immediate = true, bool waitForSync = false}) async {
+    final existing = _attachFuture;
+    if (existing != null) {
+      await existing;
+      if (waitForSync && _attached) await syncNow();
+      return;
+    }
+    final future = _attachInner(immediate: immediate, waitForSync: waitForSync);
+    _attachFuture = future;
     try {
-      await _attachInner(immediate: immediate);
+      await future;
     } finally {
-      _attaching = false;
+      if (identical(_attachFuture, future)) _attachFuture = null;
     }
   }
 
-  Future<void> _attachInner({required bool immediate}) async {
+  Future<void> _attachInner({required bool immediate, required bool waitForSync}) async {
     final a = Account.instance;
     if (!a.loggedIn) return;
     final uid = a.user?.id ?? '';
@@ -96,19 +107,51 @@ class SyncEngine extends ChangeNotifier {
     }
     final newUid = a.user!.id;
     if (_attached && _uid == newUid) {
-      if (immediate) unawaited(syncNow());
+      if (waitForSync) {
+        await syncNow();
+      } else if (immediate) {
+        unawaited(syncNow());
+      }
       return;
     }
     detach();
     _uid = newUid;
     _sp = await SharedPreferences.getInstance();
+    if (!a.loggedIn || a.user?.id != newUid) {
+      _uid = null;
+      return;
+    }
     _loadTombstones();
     _cursor = 0; // 每个会话都从全量开始：保证能识别「本地删掉的条目」
     Store.favorites.addListener(_onLocalChange);
     Store.progress.addListener(_onLocalChange);
     Store.history.addListener(_onLocalChange);
+    Store.localClearGuard = runLocalClear;
     _attached = true;
-    if (immediate) unawaited(syncNow());
+    if (waitForSync) {
+      await syncNow();
+    } else if (immediate) {
+      unawaited(syncNow());
+    }
+  }
+
+  /// 仅清除本机用户数据时调用：阻止删除墓碑回推到云端，并重置本地同步基线。
+  Future<void> runLocalClear(Future<void> Function() action) async {
+    _debounce?.cancel();
+    _debounce = null;
+    _pushPendingAfterSync = false;
+    _suppressLocalChange = true;
+    try {
+      await action();
+    } finally {
+      _suppressLocalChange = false;
+    }
+    _server.clear();
+    _serverAt.clear();
+    _tomb.clear();
+    _cursor = 0;
+    _hasPulled = false;
+    await _saveTombstones();
   }
 
   void detach() {
@@ -117,27 +160,73 @@ class SyncEngine extends ChangeNotifier {
       Store.progress.removeListener(_onLocalChange);
       Store.history.removeListener(_onLocalChange);
     }
+    if (Store.localClearGuard == runLocalClear) {
+      Store.localClearGuard = null;
+    }
     _debounce?.cancel();
+    _debounce = null;
     _attached = false;
     _hasPulled = false;
+    _pushPendingAfterSync = false;
     _server.clear();
     _serverAt.clear();
+    _tomb.clear();
     _cursor = 0;
     _uid = null;
+    lastSyncAt = null;
+    lastError = null;
+    lastPushed = 0;
+    lastPulled = 0;
+    lastOk = false;
   }
 
   void _onLocalChange() {
-    if (!_attached) return;
+    if (!_attached || _suppressLocalChange) return;
     _debounce?.cancel();
     _debounce = Timer(const Duration(milliseconds: 1200), () {
-      unawaited(_flushPush());
+      unawaited(_flushPushSafe());
     });
+  }
+
+  Future<void> _flushPushSafe() async {
+    if (!_attached) return;
+    if (_busy) {
+      _pushPendingAfterSync = true;
+      return;
+    }
+    try {
+      await _flushPush();
+    } on AccountException catch (e) {
+      lastError = e.message;
+      lastOk = false;
+      if (e.isUnauthorized) {
+        await Account.instance.refresh(silent: true);
+        detach();
+      }
+      notifyListeners();
+    } catch (e) {
+      lastError = '$e';
+      lastOk = false;
+      notifyListeners();
+    }
   }
 
   /* ───────── 对外入口 ───────── */
 
   /// 手动/自动同步：拉 + 推
-  Future<void> syncNow() async {
+  Future<void> syncNow() {
+    if (!_attached) return Future.value();
+    final existing = _syncFuture;
+    if (existing != null) return existing;
+    final future = _syncNowImpl();
+    _syncFuture = future;
+    future.whenComplete(() {
+      if (identical(_syncFuture, future)) _syncFuture = null;
+    });
+    return future;
+  }
+
+  Future<void> _syncNowImpl() async {
     if (_busy || !_attached) return;
     _busy = true;
     lastError = null;
@@ -152,6 +241,7 @@ class SyncEngine extends ChangeNotifier {
         // 不要因为一次超时就让用户看到「同步失败」。
         try {
           await Future<void>.delayed(const Duration(milliseconds: 1500));
+          if (!_attached) return;
           await _syncOnce();
           lastSyncAt = DateTime.now();
           lastOk = true;
@@ -176,6 +266,10 @@ class SyncEngine extends ChangeNotifier {
     } finally {
       _busy = false;
       notifyListeners();
+      if (_pushPendingAfterSync && _attached) {
+        _pushPendingAfterSync = false;
+        _onLocalChange();
+      }
     }
   }
 
@@ -296,32 +390,37 @@ class SyncEngine extends ChangeNotifier {
 
     if (favChanges.isNotEmpty || favDeletes.isNotEmpty || progChanges.isNotEmpty ||
         progDeletes.isNotEmpty || hisChanges.isNotEmpty || hisDeletes.isNotEmpty) {
-      // 批量应用：三个 Store 各只通知一次，避免列表重建几十次
-      if (favChanges.isNotEmpty || favDeletes.isNotEmpty) {
-        Store.favorites.batch(() {
-          favChanges.forEach(Store.favorites.applyRemote);
-          for (final sid in favDeletes) {
-            Store.favorites.removeRemote(sid);
-          }
-        });
-      }
-      if (progChanges.isNotEmpty || progDeletes.isNotEmpty) {
-        Store.progress.batch(() {
-          progChanges.forEach(Store.progress.applyRemote);
-          for (final sid in progDeletes) {
-            Store.progress.removeRemote(sid);
-          }
-        });
-      }
-      if (hisChanges.isNotEmpty || hisDeletes.isNotEmpty) {
-        Store.history.batch(() {
-          for (final e in hisChanges) {
-            Store.history.applyRemote(e);
-          }
-          for (final d in hisDeletes) {
-            Store.history.removeRemote(d[0] as int, (d[1] as num).toDouble());
-          }
-        });
+      // 批量应用：三个 Store 各只通知一次，且屏蔽本地变更回调避免冗余回推
+      _suppressLocalChange = true;
+      try {
+        if (favChanges.isNotEmpty || favDeletes.isNotEmpty) {
+          Store.favorites.batch(() {
+            favChanges.forEach(Store.favorites.applyRemote);
+            for (final sid in favDeletes) {
+              Store.favorites.removeRemote(sid);
+            }
+          });
+        }
+        if (progChanges.isNotEmpty || progDeletes.isNotEmpty) {
+          Store.progress.batch(() {
+            progChanges.forEach(Store.progress.applyRemote);
+            for (final sid in progDeletes) {
+              Store.progress.removeRemote(sid);
+            }
+          });
+        }
+        if (hisChanges.isNotEmpty || hisDeletes.isNotEmpty) {
+          Store.history.batch(() {
+            for (final e in hisChanges) {
+              Store.history.applyRemote(e);
+            }
+            for (final d in hisDeletes) {
+              Store.history.removeRemote(d[0] as int, (d[1] as num).toDouble());
+            }
+          });
+        }
+      } finally {
+        _suppressLocalChange = false;
       }
     }
   }
@@ -329,10 +428,13 @@ class SyncEngine extends ChangeNotifier {
   /* ───────── 推 ───────── */
 
   Future<void> _flushPush() async {
-    if (!_attached) return;
+    final uid = _uid;
+    if (!_attached || uid == null) return;
     final a = Account.instance;
     if (!a.loggedIn) return;
     if (!await a.ensureValid()) return;
+    final token = a.token;
+    if (!_attached || _uid != uid || token == null || token.isEmpty) return;
 
     final pending = _diff();
     if (pending.isEmpty) return;
@@ -343,7 +445,8 @@ class SyncEngine extends ChangeNotifier {
         i,
         (i + _pushBatch) > pending.length ? pending.length : i + _pushBatch,
       );
-      await AccountApi.instance.push(a.token!, chunk);
+      await AccountApi.instance.push(token, chunk);
+      if (!_attached || _uid != uid || a.token != token) return;
       accepted += chunk.length;
       // 推送成功即认为服务端已是这份内容
       for (final r in chunk) {
@@ -397,53 +500,97 @@ class SyncEngine extends ChangeNotifier {
     );
   }
 
-  /// 墓碑落到本地：远端没比墓碑更新 → 把本地这条再删一遍（防止拉取复活）
+  /// 墓碑落到本地：远端和本机都没比墓碑更新 → 把本地这条再删一遍（防止拉取复活）
   Future<void> _applyTombstonesToLocal() async {
     if (_tomb.isEmpty) return;
     final favDeletes = <int>[];
     final progDeletes = <int>[];
     final hisDeletes = <List<Object>>[];
-    _tomb.forEach((id, at) {
+    final expired = <String>[];
+
+    for (final entry in _tomb.entries.toList()) {
+      final id = entry.key;
+      final at = entry.value;
       final srvAt = _serverAt[id] ?? 0;
       if (srvAt > at) {
-        _tomb.remove(id); // 别人后来居上，墓碑作废
-        return;
+        expired.add(id); // 别人后来居上，墓碑作废
+        continue;
       }
       final i = id.indexOf(':');
-      if (i <= 0) return;
+      if (i <= 0) continue;
       final kind = id.substring(0, i);
       final key = id.substring(i + 1);
       switch (kind) {
         case 'fav':
           final sid = int.tryParse(key);
-          if (sid != null) favDeletes.add(sid);
+          if (sid == null) break;
+          final local = Store.favorites.map[sid];
+          if (local != null && local.updatedAt > at) {
+            expired.add(id); // 离线删后又重新加入，尊重更新的本地条目
+          } else if (local != null) {
+            favDeletes.add(sid);
+          }
           break;
         case 'progress':
           final sid = int.tryParse(key);
-          if (sid != null) progDeletes.add(sid);
+          if (sid == null) break;
+          final local = Store.progress.map[sid];
+          if (local != null && local.updatedAt > at) {
+            expired.add(id);
+          } else if (local != null) {
+            progDeletes.add(sid);
+          }
           break;
         case 'history':
           final p = parseHistoryKey(key);
-          if (p != null) hisDeletes.add([p.subjectId, p.epSort]);
+          if (p == null) break;
+          final matched = Store.history.items.where(
+            (e) => e.subject.id == p.subjectId && e.epSort == p.epSort,
+          );
+          if (matched.isNotEmpty) {
+            if (matched.first.watchedAt > at) {
+              expired.add(id);
+            } else {
+              hisDeletes.add([p.subjectId, p.epSort]);
+            }
+          }
           break;
       }
-    });
+    }
+
+    if (expired.isNotEmpty) {
+      for (final id in expired) {
+        _tomb.remove(id);
+      }
+      await _saveTombstones();
+    }
     if (favDeletes.isEmpty && progDeletes.isEmpty && hisDeletes.isEmpty) return;
-    Store.favorites.batch(() {
-      for (final id in favDeletes) {
-        Store.favorites.removeRemote(id);
+    _suppressLocalChange = true;
+    try {
+      if (favDeletes.isNotEmpty) {
+        Store.favorites.batch(() {
+          for (final id in favDeletes) {
+            Store.favorites.removeRemote(id);
+          }
+        });
       }
-    });
-    Store.progress.batch(() {
-      for (final id in progDeletes) {
-        Store.progress.removeRemote(id);
+      if (progDeletes.isNotEmpty) {
+        Store.progress.batch(() {
+          for (final id in progDeletes) {
+            Store.progress.removeRemote(id);
+          }
+        });
       }
-    });
-    Store.history.batch(() {
-      for (final d in hisDeletes) {
-        Store.history.removeRemote(d[0] as int, (d[1] as num).toDouble());
+      if (hisDeletes.isNotEmpty) {
+        Store.history.batch(() {
+          for (final d in hisDeletes) {
+            Store.history.removeRemote(d[0] as int, (d[1] as num).toDouble());
+          }
+        });
       }
-    });
+    } finally {
+      _suppressLocalChange = false;
+    }
   }
 
   /* ───────── 墓碑持久化 ───────── */
