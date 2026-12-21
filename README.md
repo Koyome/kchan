@@ -70,6 +70,10 @@ Windows 诊断日志位于 `%TEMP%\kchan_diag.log`，可按 `[源搜索]`、`[�
 
 K酱根据规则读取第三方站点的公开播放地址，不提供、存储或代理视频。媒体版权归各自权利人所有。项目供个人学习与技术交流使用，请勿用于商业用途。
 
-项目采用 [MIT 许可证](LICENSE)，第三方组件和出处见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+项目采用 [MIT 许可证](LICENSE)。
+
+### 第三方组件
+
+本项目使用了若干开源组件，并在实现上参考了同领域的优秀项目。它们的许可证与版权归各自作者所有，逐项说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 感谢 [Bangumi](https://bgm.tv)、[Kazumi](https://github.com/Predidit/Kazumi)、[KazumiRules](https://github.com/Predidit/KazumiRules)、[弹弹play](https://www.dandanplay.com/)、[media_kit](https://github.com/media-kit/media-kit) 和 [fvp](https://github.com/wang-bin/fvp)。
