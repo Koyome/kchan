@@ -5,6 +5,47 @@ import '../api/danmaku_source.dart';
 import '../store/local_store.dart';
 import 'danmaku_controls.dart';
 
+const danmakuHint = '发个友善弹幕见证当下';
+
+/// An input affordance that does not take keyboard focus from the player
+/// until the composer has its own route.
+class DanmakuPrompt extends StatelessWidget {
+  const DanmakuPrompt({super.key, required this.onTap});
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    textField: true,
+    enabled: onTap != null,
+    label: '发弹幕',
+    child: Material(
+      color: const Color(0x55222222),
+      shape: const StadiumBorder(side: BorderSide(color: Colors.white38)),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: const SizedBox(
+          height: 36,
+          child: Padding(
+            padding: EdgeInsets.symmetric(horizontal: 10),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  danmakuHint,
+                  maxLines: 1,
+                  style: TextStyle(fontSize: 13, color: Colors.white),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
 enum DanmakuPanelTab { settings, sources, send }
 
 /// The video keeps playing behind the panel. No player or URL is passed to it.
@@ -49,6 +90,36 @@ class _DanmakuPanelState extends State<DanmakuPanel> {
   bool _busy = false;
   String? _message;
   int _revision = 0;
+  bool _imeVisible = false;
+  bool _closing = false;
+
+  void _dismiss() {
+    if (!mounted || _closing || ModalRoute.of(context)?.isCurrent != true)
+      return;
+    _closing = true;
+    _revision++;
+    FocusScope.of(context).unfocus();
+    Navigator.of(context).pop();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final visible = MediaQuery.viewInsetsOf(context).bottom > 0;
+    // On Android, back is consumed by the IME. Do not leave a focused
+    // editor sitting over the video when that back press hides the keyboard.
+    if (_imeVisible &&
+        !visible &&
+        _tab == DanmakuPanelTab.send &&
+        Theme.of(context).platform == TargetPlatform.android &&
+        !_busy &&
+        !_closing) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_imeVisible && !_busy) _dismiss();
+      });
+    }
+    _imeVisible = visible;
+  }
 
   @override
   void dispose() {
@@ -84,7 +155,7 @@ class _DanmakuPanelState extends State<DanmakuPanel> {
     if (_busy) return;
     final revision = ++_revision;
     if (!_current(revision)) return;
-    FocusScope.of(context).unfocus();
+    if (_tab != DanmakuPanelTab.send) FocusScope.of(context).unfocus();
     setState(() {
       _busy = true;
       _message = null;
@@ -125,7 +196,7 @@ class _DanmakuPanelState extends State<DanmakuPanel> {
       setState(() => _message = '请输入 1 至 50 字');
       return;
     }
-    _run<void>(() => widget.onSend(text), (_) => Navigator.pop(context));
+    _run<void>(() => widget.onSend(text), (_) => _dismiss());
   }
 
   void _choose(String? label, List<DanmakuItem> items) {
@@ -135,7 +206,7 @@ class _DanmakuPanelState extends State<DanmakuPanel> {
       return;
     }
     widget.onSource(label, items);
-    Navigator.pop(context);
+    _dismiss();
   }
 
   @override
@@ -145,7 +216,11 @@ class _DanmakuPanelState extends State<DanmakuPanel> {
     final send = _tab == DanmakuPanelTab.send;
     final side = !send && screen.width > screen.height && screen.width >= 580;
     final theme = Theme.of(context);
-    const radius = Radius.circular(22);
+    final keyboardSpace =
+        (screen.height - keyboard - MediaQuery.paddingOf(context).vertical)
+            .clamp(0.0, screen.height);
+    final height = side || keyboard > 0 ? keyboardSpace : screen.height * .68;
+    final source = _tab == DanmakuPanelTab.sources;
     return SafeArea(
       child: Padding(
         padding: EdgeInsets.only(bottom: keyboard),
@@ -153,61 +228,144 @@ class _DanmakuPanelState extends State<DanmakuPanel> {
           alignment: side ? Alignment.centerRight : Alignment.bottomCenter,
           child: ConstrainedBox(
             constraints: BoxConstraints(
-              maxWidth: side ? (screen.width * .55).clamp(336, 420) : 540,
-              maxHeight: side || keyboard > 0
-                  ? screen.height
-                  : screen.height * .68,
+              maxWidth: side ? (screen.width * .54).clamp(328, 412) : 540,
+              maxHeight: height,
             ),
             child: Material(
               color: theme.colorScheme.surface,
               borderRadius: side
-                  ? BorderRadius.horizontal(left: radius)
-                  : BorderRadius.vertical(top: radius),
+                  ? const BorderRadius.horizontal(left: Radius.circular(20))
+                  : const BorderRadius.vertical(top: Radius.circular(20)),
               clipBehavior: Clip.antiAlias,
-              child: SingleChildScrollView(
-                key: ValueKey(_tab),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    if (!send || keyboard == 0)
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(18, 6, 6, 0),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Text(switch (_tab) {
-                                DanmakuPanelTab.settings => '弹幕设置',
-                                DanmakuPanelTab.sources => '切换弹幕源',
-                                DanmakuPanelTab.send => '发弹幕',
-                              }, style: theme.textTheme.titleMedium),
-                            ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (!send && height >= 130) ...[
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(14, 4, 6, 4),
+                      child: Row(
+                        children: [
+                          if (source &&
+                              widget.initialTab == DanmakuPanelTab.settings)
                             IconButton(
-                              tooltip: '关闭',
-                              onPressed: () => Navigator.pop(context),
-                              icon: const Icon(Icons.close_rounded),
+                              tooltip: '返回弹幕设置',
+                              onPressed: () => setState(() {
+                                _resetSearch();
+                                _tab = DanmakuPanelTab.settings;
+                              }),
+                              icon: const Icon(Icons.arrow_back_rounded),
                             ),
-                          ],
-                        ),
+                          Expanded(
+                            child: Text(
+                              source ? '切换弹幕源' : '弹幕设置',
+                              style: theme.textTheme.titleMedium,
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: '关闭',
+                            onPressed: _dismiss,
+                            icon: const Icon(Icons.close_rounded),
+                          ),
+                        ],
                       ),
-                    if (_tab == DanmakuPanelTab.settings)
-                      ..._settings()
-                    else
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            if (send) ..._compose() else ..._sources(),
-                          ],
-                        ),
-                      ),
+                    ),
+                    const Divider(height: 1),
                   ],
-                ),
+                  Flexible(
+                    child: SingleChildScrollView(
+                      key: ValueKey(_tab),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          if (_tab == DanmakuPanelTab.settings)
+                            ..._settings()
+                          else
+                            Padding(
+                              padding: EdgeInsets.fromLTRB(
+                                16,
+                                send ? 4 : 10,
+                                16,
+                                12,
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: send ? _compose() : _sources(),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _adjustment(
+    String label,
+    String valueText,
+    double value,
+    double min,
+    double max,
+    int divisions,
+    ValueChanged<double> onChange,
+  ) {
+    final step = (max - min) / divisions;
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 2),
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            child: Row(
+              children: [
+                Expanded(child: Text(label, style: theme.textTheme.bodyMedium)),
+                Text(
+                  valueText,
+                  style: theme.textTheme.labelLarge?.copyWith(
+                    color: theme.colorScheme.primary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Row(
+            children: [
+              IconButton(
+                tooltip: '减小$label',
+                onPressed: value <= min
+                    ? null
+                    : () => onChange((value - step).clamp(min, max)),
+                icon: const Icon(Icons.remove_rounded, size: 19),
+              ),
+              Expanded(
+                child: Slider(
+                  key: ValueKey(label),
+                  allowedInteraction: SliderInteraction.slideOnly,
+                  min: min,
+                  max: max,
+                  divisions: divisions,
+                  value: value,
+                  onChanged: onChange,
+                  label: valueText,
+                ),
+              ),
+              IconButton(
+                tooltip: '增大$label',
+                onPressed: value >= max
+                    ? null
+                    : () => onChange((value + step).clamp(min, max)),
+                icon: const Icon(Icons.add_rounded, size: 19),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }
@@ -230,44 +388,30 @@ class _DanmakuPanelState extends State<DanmakuPanel> {
         ),
       ListenableBuilder(
         listenable: settings,
-        builder: (_, __) => Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: Column(
-            children: [
-              Row(
-                children: [
-                  const Text('不透明度'),
-                  Expanded(
-                    child: Slider(
-                      min: .1,
-                      max: 1,
-                      divisions: 18,
-                      value: settings.danmakuOpacity,
-                      onChanged: settings.setDanmakuOpacity,
-                    ),
-                  ),
-                  Text('${(settings.danmakuOpacity * 100).round()}%'),
-                ],
-              ),
-              Row(
-                children: [
-                  const Text('弹幕字号'),
-                  Expanded(
-                    child: Slider(
-                      min: 10,
-                      max: 40,
-                      divisions: 30,
-                      value: settings.danmakuFontSize,
-                      onChanged: settings.setDanmakuFontSize,
-                    ),
-                  ),
-                  Text('${settings.danmakuFontSize.round()}'),
-                ],
-              ),
-            ],
-          ),
+        builder: (_, __) => Column(
+          children: [
+            _adjustment(
+              '不透明度',
+              '${(settings.danmakuOpacity * 100).round()}%',
+              settings.danmakuOpacity,
+              .1,
+              1,
+              18,
+              settings.setDanmakuOpacity,
+            ),
+            _adjustment(
+              '弹幕字号',
+              '${settings.danmakuFontSize.round()}',
+              settings.danmakuFontSize,
+              10,
+              40,
+              30,
+              settings.setDanmakuFontSize,
+            ),
+          ],
         ),
       ),
+      const Divider(height: 20, indent: 16, endIndent: 16),
       DanmakuControls(settings: settings),
     ];
   }
@@ -285,13 +429,23 @@ class _DanmakuPanelState extends State<DanmakuPanel> {
   ];
 
   List<Widget> _compose() => [
-    Text(
-      '发到 K酱 · ${widget.title} · ${widget.episode}',
-      style: Theme.of(context).textTheme.bodySmall,
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
+    Row(
+      children: [
+        Expanded(
+          child: Text(
+            '发到 K酱 · ${widget.title} · ${widget.episode}',
+            style: Theme.of(context).textTheme.bodySmall,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+        TextButton(
+          key: const ValueKey('danmaku-cancel'),
+          onPressed: _dismiss,
+          child: Text(_busy ? '关闭' : '取消'),
+        ),
+      ],
     ),
-    const SizedBox(height: 8),
     if (!widget.canSend)
       const Text('请先在「我的」登录 K酱账号，再发送弹幕。')
     else ...[
@@ -305,9 +459,12 @@ class _DanmakuPanelState extends State<DanmakuPanel> {
               readOnly: _busy,
               maxLength: 50,
               textInputAction: TextInputAction.send,
+              onEditingComplete: () {},
               onSubmitted: (_) => _send(),
+              onTapOutside: (_) {},
               decoration: const InputDecoration(
-                hintText: '说点什么吧',
+                hintText: danmakuHint,
+                hintStyle: TextStyle(fontSize: 13),
                 isDense: true,
                 border: OutlineInputBorder(),
               ),
@@ -316,7 +473,7 @@ class _DanmakuPanelState extends State<DanmakuPanel> {
           const SizedBox(width: 10),
           FilledButton(
             onPressed: _busy ? null : _send,
-            child: const Text('发送'),
+            child: Text(_busy ? '发送中' : '发送'),
           ),
         ],
       ),

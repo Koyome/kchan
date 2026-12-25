@@ -461,7 +461,8 @@ class AccountApi {
     // 两个账号域名之间重试必须使用同一个请求标识。
     final nonce = List.generate(16, (_) =>
         random.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
-    final data = await _json('POST', '/danmaku', token: token, body: {
+    final data = await _json('POST', '/danmaku', token: token,
+        timeout: const Duration(seconds: 4), body: {
       'subjectId': subjectId, 'episodeKey': episodeKey,
       'timeMs': timeMs, 'text': text, 'nonce': nonce,
     });

@@ -211,7 +211,19 @@ void main() {
     expect(find.byType(Slider), findsNWidgets(2));
     await tester.tap(find.byType(Slider).first);
     await tester.pumpAndSettle();
-    expect(find.text('55%'), findsOneWidget);
+    expect(find.text('100%'), findsOneWidget);
+    await tester.tap(find.byType(Slider).last);
+    await tester.pumpAndSettle();
+    expect(find.text('20'), findsOneWidget);
+    await tester.tap(find.byTooltip('减小不透明度'));
+    await tester.pumpAndSettle();
+    expect(find.text('95%'), findsOneWidget);
+    await tester.drag(find.byType(Slider).last, const Offset(45, 0));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<Slider>(find.byType(Slider).last).value,
+      greaterThan(20),
+    );
     await tester.tap(find.text('切换弹幕源'));
     await tester.pumpAndSettle();
     expect(find.text('当前番名'), findsOneWidget);
@@ -278,5 +290,75 @@ void main() {
     await open(tester, DanmakuPanelTab.send, login: false);
     expect(find.textContaining('登录 K酱'), findsOneWidget);
     expect(find.byType(TextField), findsNothing);
+  });
+
+  test('手动搜索保留其他季与相关番，精确匹配优先并按来源 ID 去重', () async {
+    final lookedUp = <String>[];
+    DanmakuSeries result(String title, String id) =>
+        DanmakuSeries(title, () async => [], sourceId: id);
+    final list = await searchRelatedDanmaku('星空旅人 第二季', (title) async {
+      lookedUp.add(title);
+      if (title == '星空旅人 第二季') {
+        return [result('星空旅人 剧场版', '9'), result(title, '8')];
+      }
+      if (title == '星空旅人') {
+        return [
+          result('星空旅人 第二季', '8'),
+          result(title, '7'),
+          result('无关节目', '6'),
+        ];
+      }
+      throw const FormatException();
+    });
+    expect(list.map((e) => e.sourceId), ['8', '9', '7']);
+    expect(lookedUp.length, lessThanOrEqualTo(3));
+    expect(danmakuQueries('葬送的芙莉莲'), contains('芙莉莲'));
+  });
+
+  testWidgets('安卓输入法收起后取消发送，退出弹窗，不误发', (tester) async {
+    var calls = 0;
+    await open(
+      tester,
+      DanmakuPanelTab.send,
+      send: (_) async {
+        calls++;
+      },
+    );
+    expect(find.text(danmakuHint), findsOneWidget);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 275);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '未发送');
+    tester.view.viewInsets = const FakeViewPadding();
+    await tester.pumpAndSettle();
+    expect(find.byType(DanmakuPanel), findsNothing);
+    expect(find.text('打开'), findsOneWidget);
+    expect(calls, 0);
+  }, variant: const TargetPlatformVariant({TargetPlatform.android}));
+
+  testWidgets('横屏键盘展开也能点取消', (tester) async {
+    await open(
+      tester,
+      DanmakuPanelTab.send,
+      size: const Size(740, 340),
+      inset: 215,
+    );
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(find.byType(DanmakuPanel), findsNothing);
+  });
+
+  testWidgets('窄屏弹幕输入入口可点击', (tester) async {
+    var calls = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(width: 90, child: DanmakuPrompt(onTap: () => calls++)),
+        ),
+      ),
+    );
+    await tester.tap(find.text('发个友善弹幕见证当下'));
+    await tester.pump();
+    expect(calls, 1);
+    expect(tester.takeException(), isNull);
   });
 }

@@ -780,12 +780,19 @@ class _PlayerPageState extends State<PlayerPage> {
     }
   }
 
+  bool _danmakuPanelOpen = false;
+
   Future<void> _openDanmaku([DanmakuPanelTab tab = DanmakuPanelTab.settings]) async {
+    if (_danmakuPanelOpen || _disposed) return;
+    _danmakuPanelOpen = true;
     final generation = _danmakuGeneration;
-    final api = widget.offline ? null : _makeDanmakuApi();
+    final api = widget.offline || tab == DanmakuPanelTab.send ? null : _makeDanmakuApi();
     final episode = _epSort == _epSort.round() ? _epSort.toStringAsFixed(0) : '$_epSort';
     _uiTimer?.cancel();
     _onLongPressEnd();
+    if (tab == DanmakuPanelTab.send && Account.instance.loggedIn) {
+      unawaited(AccountApi.instance.prewarm().then<void>((_) {}, onError: (Object _) {}));
+    }
     try {
       await showGeneralDialog<void>(
         context: context,
@@ -823,6 +830,7 @@ class _PlayerPageState extends State<PlayerPage> {
         ),
       );
     } finally {
+      _danmakuPanelOpen = false;
       api?.dispose();
       if (mounted && !_disposed && _showUi) _autoHideUi();
     }
@@ -4048,7 +4056,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
   void _autoHideUi() {
     _uiTimer?.cancel();
-    if (_timelineDragging || _seekDragging) return;
+    if (_timelineDragging || _seekDragging || _danmakuPanelOpen) return;
     _uiTimer = Timer(const Duration(seconds: 3), () {
       if (mounted && !_timelineDragging && !_seekDragging) {
         setState(() => _showUi = false);
@@ -5152,10 +5160,13 @@ class _PlayerPageState extends State<PlayerPage> {
                           ),
                           _miniBtn(Icons.tune_rounded, _openDanmaku, label: '弹幕设置'),
                           if (!widget.offline)
-                            _miniBtn(Icons.edit_outlined,
-                                c == null ? null : () => _openDanmaku(DanmakuPanelTab.send),
-                                label: '发弹幕'),
-                          const Spacer(),
+                            Expanded(
+                              child: DanmakuPrompt(
+                                onTap: c == null ? null : () => _openDanmaku(DanmakuPanelTab.send),
+                              ),
+                            )
+                          else
+                            const Spacer(),
                           if (_isIos)
                             _miniBtn(
                               Icons.cast,
@@ -5516,13 +5527,16 @@ class _PlayerPageState extends State<PlayerPage> {
           );
         }
         final raw = c.aspectRatio;
-        final screenW = MediaQuery.of(context).size.width;
         // 画面比例：0 原始 / 1 16:9 / 2 4:3 / 3 铺满（按屏幕比例填充，可裁切）
         final ar = _fitMode == 1 ? 16 / 9 : (_fitMode == 2 ? 4 / 3 : raw);
         Widget fitVideo(Widget video) => _fitMode == 3
             ? SizedBox.expand(child: video)
             : Center(child: AspectRatio(aspectRatio: ar, child: video));
-        return GestureDetector(
+        return LayoutBuilder(builder: (context, viewport) {
+          final screenW = viewport.maxWidth;
+          return GestureDetector(
+          key: const ValueKey('player-gesture-area'),
+          behavior: HitTestBehavior.opaque,
           onTap: _locked ? null : _toggleUi,
           // 双击：桌面端 = 全屏（PotPlayer / VLC / Kazumi 的一致习惯）；
           //       移动端 = 播放/暂停（手机播放器的通用习惯）。
@@ -5558,7 +5572,7 @@ class _PlayerPageState extends State<PlayerPage> {
           onVerticalDragUpdate: _locked
               ? null
               : (d) {
-                  final h = MediaQuery.of(context).size.height;
+                  final h = viewport.maxHeight;
                   // 【v2.2.0】左半屏竖向拖动 = 亮度；右侧 = 音量
                   if (_brightnessDragging) {
                     _onBrightnessDragUpdate(d.delta.dy, h);
@@ -5584,12 +5598,14 @@ class _PlayerPageState extends State<PlayerPage> {
                     _onVolumeDragEnd();
                   }
                 },
-          child: fitVideo(Stack(
+          child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  KeyedSubtree(
-                    key: ObjectKey(c),
-                    child: c.videoWidget(fit: _fitMode == 3 ? BoxFit.cover : BoxFit.contain),
+                  fitVideo(
+                    KeyedSubtree(
+                      key: ObjectKey(c),
+                      child: c.videoWidget(fit: _fitMode == 3 ? BoxFit.cover : BoxFit.contain),
+                    ),
                   ),
                   // 弹幕时间轴只更新这棵子树，保留视频纹理和控制栏的稳定性。
                   if (_danmakus.isNotEmpty)
@@ -5702,8 +5718,9 @@ class _PlayerPageState extends State<PlayerPage> {
                       ),
                     ),
                 ],
-          )),
+          ),
         );
+        });
     }
   }
 
@@ -6368,7 +6385,7 @@ class _PlayerPageState extends State<PlayerPage> {
       child: Container(
         padding: EdgeInsets.fromLTRB(
           12 + (iosLayout ? safe.left : 0),
-          30,
+          18,
           12 + (iosLayout ? safe.right : 0),
           iosLayout ? safe.bottom.clamp(4.0, double.infinity) : safe.bottom + 12,
         ),
@@ -6383,65 +6400,41 @@ class _PlayerPageState extends State<PlayerPage> {
           builder: (context, _) {
             final playing = c != null && c.isPlaying && !c.isCompleted;
             final speed = c?.speed ?? Store.settings.playbackSpeed;
-            final transport = <Widget>[
-              IconButton(
-                onPressed: c == null ? null : () {
-                  _performUserSeek(c, c.position - const Duration(seconds: 10));
-                },
-                icon: _playerIcon('rewind-10-seconds-back', Icons.replay_10, 24),
-                tooltip: '快退 10 秒 (←)',
-              ),
-              IconButton(
-                onPressed: c == null ? null : () => _setPlaying(c, !playing),
-                icon: _playerIcon(
-                  playing ? 'pause-circle' : 'play-circle',
-                  playing ? Icons.pause_circle_filled : Icons.play_circle_filled,
-                  40,
-                ),
-                tooltip: _isIos ? (playing ? '暂停' : '播放') : null,
-              ),
-              IconButton(
-                onPressed: c == null ? null : () {
-                  _performUserSeek(c, c.position + const Duration(seconds: 10));
-                },
-                icon: _playerIcon('rewind-10-seconds-forward', Icons.forward_10, 24),
-                tooltip: '快进 10 秒 (→)',
-              ),
-              IconButton(
-                  onPressed: _toggleDanmaku,
-                  icon: Icon(
-                    _danmakuStyle.enabled ? Icons.subtitles : Icons.subtitles_off_outlined,
-                    color: Colors.white,
-                    size: 22,
+            final canStep = _currentEpisodes.isNotEmpty || widget.crossEpisode != null;
+            Widget action(String label, Widget icon, VoidCallback? invoke, {double width = 44}) =>
+                SizedBox(
+                  width: width, height: 44,
+                  child: IconButton(
+                    tooltip: label,
+                    onPressed: invoke,
+                    padding: EdgeInsets.zero,
+                    icon: Opacity(opacity: invoke == null ? .45 : 1, child: icon),
                   ),
-                  tooltip: _danmakuStyle.enabled ? '关闭弹幕' : '打开弹幕',
-                ),
-              IconButton(
-                onPressed: _openDanmaku,
-                icon: const Icon(Icons.tune_rounded, color: Colors.white, size: 22),
-                tooltip: '弹幕设置',
-              ),
-              if (!widget.offline)
-                IconButton(
-                  onPressed: c == null ? null : () => _openDanmaku(DanmakuPanelTab.send),
-                  icon: const Icon(Icons.edit_outlined, color: Colors.white, size: 21),
-                  tooltip: '发弹幕',
-                ),
+                );
+            final transport = <Widget>[
+              if (canStep)
+                action('上一集 (P)', const Icon(Icons.skip_previous_rounded,
+                    color: Colors.white, size: 28), () => _jumpEpisode(-1)),
+              action(playing ? '暂停' : '播放', _playerIcon(
+                  playing ? 'pause-circle' : 'play-circle',
+                  playing ? Icons.pause_circle_filled : Icons.play_circle_filled, 36),
+                  c == null ? null : () => _setPlaying(c, !playing), width: 48),
+              if (canStep)
+                action('下一集 (N)', const Icon(Icons.skip_next_rounded,
+                    color: Colors.white, size: 28), () => _jumpEpisode(1)),
+              const SizedBox(width: 6),
+              action(_danmakuStyle.enabled ? '关闭弹幕' : '打开弹幕',
+                  Icon(_danmakuStyle.enabled ? Icons.subtitles : Icons.subtitles_off_outlined,
+                    color: Colors.white, size: 22), _toggleDanmaku),
+              action('弹幕设置', const Icon(Icons.tune_rounded,
+                  color: Colors.white, size: 22), _openDanmaku),
             ];
             final options = <Widget>[
-              // 上一集 / 下一集（Kazumi 同款快捷切集）
-              if (_currentEpisodes.isNotEmpty)
-                IconButton(
-                  onPressed: () => _jumpEpisode(-1),
-                  icon: const Icon(Icons.skip_previous, color: Colors.white, size: 22),
-                  tooltip: '上一集 (P)',
-                ),
-              if (_currentEpisodes.isNotEmpty)
-                IconButton(
-                  onPressed: () => _jumpEpisode(1),
-                  icon: const Icon(Icons.skip_next, color: Colors.white, size: 22),
-                  tooltip: '下一集 (N)',
-                ),
+              action('快退 10 秒 (←)', _playerIcon('rewind-10-seconds-back', Icons.replay_10, 23),
+                  c == null ? null : () => _performUserSeek(c, c.position - const Duration(seconds: 10))),
+              action('快进 10 秒 (→)', _playerIcon('rewind-10-seconds-forward', Icons.forward_10, 23),
+                  c == null ? null : () => _performUserSeek(c, c.position + const Duration(seconds: 10))),
+              const SizedBox(width: 4),
               if (_canChooseEpisodes || widget.browseSources != null)
                 IconButton(
                   onPressed: _showEpisodeSheet,
@@ -6509,22 +6502,43 @@ class _PlayerPageState extends State<PlayerPage> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 _playerTimeline(),
-                  LayoutBuilder(
-                    builder: (context, bounds) => SingleChildScrollView(
+                LayoutBuilder(
+                  builder: (context, bounds) {
+                    final available = bounds.maxWidth;
+                    final editorWidth = (available * .24).clamp(148.0, 292.0);
+                    return SingleChildScrollView(
                       scrollDirection: Axis.horizontal,
                       child: ConstrainedBox(
-                        constraints: BoxConstraints(minWidth: bounds.maxWidth),
+                        constraints: BoxConstraints(minWidth: available),
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
                             Row(mainAxisSize: MainAxisSize.min, children: transport),
-                            Row(mainAxisSize: MainAxisSize.min, children: options),
+                            if (!widget.offline)
+                              Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 8),
+                                child: SizedBox(
+                                  width: editorWidth,
+                                  child: DanmakuPrompt(
+                                    onTap: c == null ? null : () => _openDanmaku(DanmakuPanelTab.send),
+                                  ),
+                                ),
+                              ),
+                            IconButtonTheme(
+                              data: const IconButtonThemeData(style: ButtonStyle(
+                                minimumSize: WidgetStatePropertyAll(Size(42, 44)),
+                                padding: WidgetStatePropertyAll(EdgeInsets.all(6)),
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              )),
+                              child: Row(mainAxisSize: MainAxisSize.min, children: options),
+                            ),
                           ],
                         ),
                       ),
-                    ),
-                  ),
+                    );
+                  },
+                ),
               ],
             );
           },

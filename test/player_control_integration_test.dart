@@ -1,3 +1,5 @@
+import 'package:kchan/api/danmaku_source.dart';
+import 'package:kchan/widgets/danmaku_layer.dart';
 import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:kchan/widgets/player_timeline.dart';
@@ -111,6 +113,15 @@ void main() {
               episodeSort: 1,
               playUrl: 'https://media.example/video.mp4',
               offline: true,
+              offlineDanmaku: const [
+                DanmakuItem(
+                  timeMs: 1380000,
+                  text: '测试',
+                  mode: DanmakuMode.scroll,
+                  color: 0xffffff,
+                ),
+              ],
+              crossEpisode: (_, __) async => false,
             ),
           ),
         );
@@ -164,8 +175,29 @@ void main() {
         for (var tick = 0; tick < 4; tick++) {
           await tester.pump(const Duration(milliseconds: 150));
         }
+        tester.view.physicalSize = const Size(900, 360);
+        await tester.pumpAndSettle();
+        final area = tester.getRect(
+          find.byKey(const ValueKey('player-gesture-area')),
+        );
+        final picture = tester.getRect(find.byKey(_surface));
+        expect(area.width, greaterThan(picture.width));
+        expect(tester.getRect(find.byType(DanmakuLayer)), area);
+        if (find.byTooltip('上一集 (P)').evaluate().isEmpty) {
+          await tester.tapAt(area.centerLeft + const Offset(20, 0));
+          await tester.pump(const Duration(milliseconds: 350));
+          await tester.pump();
+        }
+        expect(
+          tester.getCenter(find.byTooltip('上一集 (P)')).dx,
+          lessThan(tester.getCenter(find.byTooltip('下一集 (N)')).dx),
+        );
+        expect(
+          tester.getCenter(find.byTooltip('下一集 (N)')).dx,
+          lessThan(tester.getCenter(find.byTooltip('快退 10 秒 (←)')).dx),
+        );
         final hold = await tester.startGesture(
-          tester.getCenter(find.byKey(_surface)),
+          area.centerLeft + const Offset(22, 0),
         );
         await tester.pump(const Duration(milliseconds: 600));
         await tester.pump(const Duration(milliseconds: 800));
@@ -175,6 +207,15 @@ void main() {
         await tester.pumpAndSettle();
         expect(native.rates.last, (2, 1.0));
         expect(native.seeks.length, before + 1);
+        final scrub = await tester.startGesture(
+          area.centerRight - const Offset(14, 0),
+        );
+        await scrub.moveBy(const Offset(-36, 0));
+        await tester.pump();
+        await scrub.moveBy(const Offset(-60, 0));
+        await scrub.up();
+        await tester.pumpAndSettle();
+        expect(native.seeks.length, before + 2);
         expect(native.opened, 2);
         expect(native.plays, 2);
         expect(tester.takeException(), isNull);

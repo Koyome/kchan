@@ -289,7 +289,7 @@ class SettingsStore extends ChangeNotifier {
   /// 弹幕不透明度 0.1~1.0
   double danmakuOpacity = 1.0;
   /// 弹幕字号
-  double danmakuFontSize = 16;
+  double danmakuFontSize = 20;
   bool danmakuFollowSpeed = true;
   bool danmakuShowTop = true;
   bool danmakuShowBottom = false;
@@ -390,7 +390,7 @@ class SettingsStore extends ChangeNotifier {
       danmakuAppId = _sp.getString(_kDanmakuAppId) ?? '';
       danmakuAppSecret = _sp.getString(_kDanmakuAppSecret) ?? '';
     danmakuOpacity = (_sp.getDouble(_kDanmakuOpacity) ?? 1.0).clamp(0.1, 1.0);
-    danmakuFontSize = (_sp.getDouble(_kDanmakuFontSize) ?? 16).clamp(10.0, 40.0);
+    danmakuFontSize = (_sp.getDouble(_kDanmakuFontSize) ?? 20).clamp(10.0, 40.0);
     danmakuFollowSpeed = _sp.getBool(_kDanmakuFollowSpeed) ?? true;
     danmakuShowTop = _sp.getBool(_kDanmakuShowTop) ?? true;
     danmakuShowBottom = _sp.getBool(_kDanmakuShowBottom) ?? false;

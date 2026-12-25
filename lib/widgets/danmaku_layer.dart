@@ -62,7 +62,7 @@ class DanmakuStyle {
   const DanmakuStyle({
     this.enabled = true,
     this.opacity = 1.0,
-    this.fontSize = 16,
+    this.fontSize = 20,
     this.followVideoSpeed = false,
     this.showTop = true,
     this.showBottom = true,

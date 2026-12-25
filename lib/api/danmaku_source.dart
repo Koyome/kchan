@@ -80,9 +80,64 @@ class DanmakuItem {
 typedef DanmakuSearch = Future<List<DanmakuSeries>> Function(String title);
 
 class DanmakuSeries {
-  const DanmakuSeries(this.title, this.episodes);
+  const DanmakuSeries(this.title, this.episodes, {this.sourceId});
+  final String? sourceId;
   final String title;
   final Future<List<DanmakuEpisode>> Function() episodes;
+}
+
+/// Only expand manual searches. Automatic episode matching remains strict.
+List<String> danmakuQueries(String title) {
+  final raw = title.trim();
+  if (raw.isEmpty) return const [];
+  final terms = <String>{raw};
+  final base = raw.split(RegExp(r'[:：—（(【]')).first
+      .replaceFirst(RegExp(
+        r'\s*(?:第[一二三四五六七八九十百0-9]+[季期部篇]|最终季|剧场版|特别篇|s\d+|season\s*\d+|[0-9]+(?:st|nd|rd|th)\s*season|[0-9]+)\s*$',
+        caseSensitive: false), '').trim();
+  if (base.runes.length >= 2) terms.add(base);
+  final parts = base.split(RegExp(r'\s+|的|之|与|和|[·・\-]'))
+      .where((p) => p.runes.length >= 2 && p != base).toList()
+    ..sort((a,b) => b.length.compareTo(a.length));
+  terms.addAll(parts);
+  final chars = base.runes.toList();
+  if (chars.length >= 3) {
+    final count = (chars.length * .66).floor().clamp(2, 5);
+    terms.add(String.fromCharCodes(chars.take(count)));
+    if (chars.length >= 4) terms.add(String.fromCharCodes(chars.skip(chars.length - count)));
+  }
+  return terms.take(3).toList();
+}
+
+Future<List<DanmakuSeries>> searchRelatedDanmaku(String title, DanmakuSearch search) async {
+  final queries = danmakuQueries(title);
+  if (queries.isEmpty) return const [];
+  var succeeded = false;
+  final groups = await Future.wait(queries.map((term) async {
+    try {
+      final entries = await search(term).timeout(Duration(seconds: term == queries.first ? 15 : 4));
+      succeeded = true;
+      return entries;
+    } catch (_) {
+      return const <DanmakuSeries>[];
+    }
+  }));
+  if (!succeeded) throw const FormatException('弹幕源搜索失败');
+  final unique = <String>{};
+  final exact = <DanmakuSeries>[], related = <DanmakuSeries>[];
+  String normalize(String text) => text.toLowerCase().replaceAll(RegExp(r'[\s·・:：\-]'), '');
+  final query = normalize(title);
+  for (var i = 0; i < groups.length; i++) {
+    final term = normalize(queries[i]);
+    for (final series in groups[i]) {
+      final name = normalize(series.title);
+      if (name.isEmpty || (i > 0 && !name.contains(term))) continue;
+      final id = series.sourceId;
+      if (!unique.add(id == null || id.isEmpty || id == '0' ? 'name=$name' : 'id=$id')) continue;
+      (name == query ? exact : related).add(series);
+    }
+  }
+  return [...exact, ...related.take(60)];
 }
 
 class DanmakuEpisode {
@@ -108,7 +163,10 @@ List<DanmakuSeries> parseDanmakuSeries(
       episodes.add(DanmakuEpisode(
           label.isEmpty ? '剧集 $id' : label, () => load(id)));
     }
-    if (episodes.isNotEmpty) out.add(DanmakuSeries(name, () async => episodes));
+    if (episodes.isNotEmpty) {
+      out.add(DanmakuSeries(name, () async => episodes,
+          sourceId: show['animeId']?.toString()));
+    }
   }
   return out;
 }
@@ -173,7 +231,10 @@ class BilibiliDanmakuSource implements DanmakuSource {
       };
 
   /// 访问首页取 cookie。只需一次。
-  Future<void> _warmUp() async {
+  Future<void>? _warming;
+  Future<void> _warmUp() => _warming ??= _requestCookies();
+
+  Future<void> _requestCookies() async {
     if (_warmed) return;
     _warmed = true;
     try {
@@ -318,7 +379,7 @@ class BilibiliDanmakuSource implements DanmakuSource {
       final name = _stripTags('${result["title"] ?? ""}').trim();
       final id = int.tryParse('${result["season_id"]}');
       if (id == null || id <= 0 || name.isEmpty) continue;
-      out.add(DanmakuSeries(name, () => _seasonEpisodes(id)));
+      out.add(DanmakuSeries(name, () => _seasonEpisodes(id), sourceId: '$id'));
     }
     return out;
   }
