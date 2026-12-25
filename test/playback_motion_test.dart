@@ -71,6 +71,26 @@ void main() {
     );
   });
 
+  test('片头位置在相邻帧间抖动不能一直推迟卡死恢复', () {
+    final check = PlaybackStallCheck();
+    for (var tick = 0; tick <= 4; tick++) {
+      final frozen = check.observe(
+        Duration(milliseconds: tick.isEven ? 521 : 562),
+        Duration(seconds: tick * 3),
+        active: true,
+      );
+      expect(frozen, tick == 4);
+    }
+    expect(
+      check.observe(
+        const Duration(seconds: 1),
+        const Duration(seconds: 15),
+        active: true,
+      ),
+      isFalse,
+    );
+  });
+
   test('a pause, seek or resumed clock restarts the stall window', () {
     final check = PlaybackStallCheck();
     const position = Duration(minutes: 4);

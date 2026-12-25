@@ -32,7 +32,13 @@ class LoginPage extends StatefulWidget {
   State<LoginPage> createState() => _LoginPageState();
 }
 
-class _LoginPageState extends State<LoginPage> {
+class _LoginPageState extends State<LoginPage> with SingleTickerProviderStateMixin {
+  late final _mode = AnimationController(
+    vsync: this, duration: const Duration(milliseconds: 260),
+    value: widget.startWithRegister ? 1 : 0,
+  );
+  late final Animation<double> _phase = _mode.drive(CurveTween(curve: Curves.easeInOutCubic));
+  late final _position = _phase.drive(Tween<AlignmentGeometry>(begin: Alignment.centerLeft, end: Alignment.centerRight));
   late bool _register = widget.startWithRegister;
 
   final _account = TextEditingController();
@@ -62,6 +68,7 @@ class _LoginPageState extends State<LoginPage> {
 
   @override
   void dispose() {
+    _mode.dispose();
     _account.removeListener(_onAccountInputChanged);
     _account.dispose();
     _pass.dispose();
@@ -133,7 +140,7 @@ class _LoginPageState extends State<LoginPage> {
       if (!mounted) return;
       // 登录/注册成功后立即后台挂载云同步
       unawaited(SyncEngine.instance.attach());
-      if (Navigator.of(context).canPop()) {
+      if (ModalRoute.isCurrentOf(context) == true && Navigator.of(context).canPop()) {
         Navigator.of(context).pop(true);
       }
     } on AccountException catch (e) {
@@ -161,6 +168,14 @@ class _LoginPageState extends State<LoginPage> {
   void _switchMode(bool toRegister) {
     if (_busy || _register == toRegister) return;
     unawaited(HapticFeedback.selectionClick());
+    if (!toRegister && _nameFocus.hasFocus) _passFocus.requestFocus();
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _mode.value = toRegister ? 1 : 0;
+    } else if (toRegister) {
+      _mode.forward();
+    } else {
+      _mode.reverse();
+    }
     setState(() {
       _register = toRegister;
       _error = null;
@@ -231,7 +246,7 @@ class _LoginPageState extends State<LoginPage> {
     final isValidId = isValidAccountId(rawAccount);
 
     final content = Scaffold(
-      backgroundColor: Colors.transparent,
+      backgroundColor: isDark ? const Color(0xff091226) : const Color(0xfff3f7fe),
       body: OpticalGlassBackdrop(
         child: SafeArea(
           child: Stack(
@@ -307,9 +322,8 @@ class _LoginPageState extends State<LoginPage> {
                                       ),
                                     ),
                                     const SizedBox(height: 16),
-                                    Text(
-                                      _register ? '创建 K酱 账号' : '欢迎回到 K酱',
-                                      textAlign: TextAlign.center,
+                                    _modeCaption(
+                                      '欢迎回到 K酱', '创建 K酱 账号',
                                       style: TextStyle(
                                         fontFamily: K.serifFamily,
                                         fontFamilyFallback: K.serifFallback,
@@ -321,11 +335,9 @@ class _LoginPageState extends State<LoginPage> {
                                       ),
                                     ),
                                     const SizedBox(height: 6),
-                                    Text(
-                                      _register
-                                          ? '支持纯数字或邮箱注册，登录后追番与历史全端云同步'
-                                          : '账号用于同步追番与观看历史，不登录也能正常使用全部功能',
-                                      textAlign: TextAlign.center,
+                                    _modeCaption(
+                                      '登录可跨端同步追番与历史，也可免登录使用',
+                                      '可用数字账号或邮箱注册，追番与历史跨端同步',
                                       style: TextStyle(
                                         fontSize: 12.5,
                                         height: 1.5,
@@ -410,27 +422,29 @@ class _LoginPageState extends State<LoginPage> {
                                       ),
                                     ),
 
-                                    // 注册模式平滑展开昵称框
-                                    AnimatedSize(
-                                      duration: const Duration(milliseconds: 220),
-                                      curve: Curves.easeOutCubic,
-                                      child: _register
-                                          ? Padding(
-                                              padding: const EdgeInsets.only(top: 13),
-                                              child: _glassField(
-                                                controller: _name,
-                                                focusNode: _nameFocus,
-                                                label: '昵称（选填）',
-                                                hint: '留空将自动使用账号名',
-                                                textInputAction: TextInputAction.done,
-                                                icon: Icons.badge_outlined,
-                                                isDark: isDark,
-                                                primaryText: primaryText,
-                                                secondaryText: secondaryText,
-                                                onSubmitted: (_) => unawaited(_submit()),
-                                              ),
-                                            )
-                                          : const SizedBox.shrink(),
+                                    AnimatedBuilder(
+                                      animation: _mode,
+                                      child: Padding(
+                                        padding: const EdgeInsets.only(top: 13),
+                                        child: _glassField(
+                                          controller: _name, focusNode: _nameFocus,
+                                          label: '昵称（选填）', hint: '留空将自动使用账号名',
+                                          textInputAction: TextInputAction.done, icon: Icons.badge_outlined,
+                                          isDark: isDark, primaryText: primaryText, secondaryText: secondaryText,
+                                          onSubmitted: (_) => unawaited(_submit()),
+                                        ),
+                                      ),
+                                      builder: (_, child) {
+                                        if (!_register && _mode.isDismissed) return const SizedBox.shrink();
+                                        return IgnorePointer(ignoring: !_register,
+                                          child: ExcludeFocus(excluding: !_register,
+                                            child: SizeTransition(
+                                              sizeFactor: _phase, alignment: Alignment.topCenter,
+                                              child: FadeTransition(opacity: _phase, child: child),
+                                            ),
+                                          ),
+                                        );
+                                      },
                                     ),
 
                                     // 错误提示条（网络异常提供一键重试）
@@ -508,11 +522,11 @@ class _LoginPageState extends State<LoginPage> {
                                     ),
 
                                     const SizedBox(height: 14),
-                                    // 底部辅助行（忘记密码 / 快速切换）
-                                    Row(
+                                    // Keep the card height stable as the footer changes.
+                                    ConstrainedBox(constraints: const BoxConstraints(minHeight: 42), child: Row(
                                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                                       children: [
-                                        AnimatedBuilder(
+                                        Flexible(child: FittedBox(fit: BoxFit.scaleDown, child: AnimatedBuilder(
                                           animation: Listenable.merge([
                                             AccountApi.instance.activeHost,
                                             AccountApi.instance.probing,
@@ -526,7 +540,8 @@ class _LoginPageState extends State<LoginPage> {
                                               secondaryText: secondaryText,
                                             );
                                           },
-                                        ),
+                                        ))),
+                                        const SizedBox(width: 6),
                                         if (!_register)
                                           TextButton(
                                             onPressed: _busy ? null : _forgot,
@@ -554,7 +569,7 @@ class _LoginPageState extends State<LoginPage> {
                                             ),
                                           ),
                                       ],
-                                    ),
+                                    )),
                                   ],
                                 ),
                               ),
@@ -579,7 +594,10 @@ class _LoginPageState extends State<LoginPage> {
                         isDark: isDark,
                         icon: Icons.arrow_back_ios_new_rounded,
                         tooltip: '返回',
-                        onTap: () => Navigator.of(context).pop(false),
+                        onTap: () {
+                            FocusScope.of(context).unfocus();
+                            if (ModalRoute.isCurrentOf(context) == true) Navigator.of(context).pop(false);
+                          },
                       ),
                     const Spacer(),
                     _themeTogglePill(isDark),
@@ -592,100 +610,73 @@ class _LoginPageState extends State<LoginPage> {
       ),
     );
 
-    if (_glassDarkOverride != null) {
-      return Theme(data: isDark ? K.dark() : K.light(), child: content);
-    }
-    return content;
+    return Theme(
+      data: _glassDarkOverride == null ? baseTheme : (isDark ? K.dark() : K.light()),
+      child: RepaintBoundary(child: ClipRect(child: content)),
+    );
+  }
+
+  // Reserve the taller caption during a transition; rapid reversals cannot
+  // accumulate outgoing children or display both headings at once.
+  Widget _modeCaption(String login, String registration, {required TextStyle style}) {
+    return Stack(alignment: Alignment.center, children: [
+      for (final register in [false, true])
+        ExcludeSemantics(
+          excluding: register != _register,
+          child: FadeTransition(
+            opacity: (register ? _phase : ReverseAnimation(_phase)).drive(
+              CurveTween(curve: const Interval(.5, 1, curve: Curves.easeOut)),
+            ),
+            child: Text(register ? registration : login, textAlign: TextAlign.center, style: style),
+          ),
+        ),
+    ]);
   }
 
   Widget _modeSwitch(bool isDark, Color primaryText, Color secondaryText) {
     return Container(
       padding: const EdgeInsets.all(4),
       decoration: BoxDecoration(
-        color: isDark
-            ? Colors.white.withValues(alpha: 0.06)
-            : const Color(0xFF0F172A).withValues(alpha: 0.05),
+        color: isDark ? Colors.white.withValues(alpha: .06) : const Color(0x0d0f172a),
         borderRadius: BorderRadius.circular(14),
-        border: Border.all(
-          color: isDark
-              ? Colors.white.withValues(alpha: 0.08)
-              : Colors.white.withValues(alpha: 0.65),
-        ),
       ),
-      child: Row(
-        children: [
-          _modeTab(
-            label: '登录',
-            active: !_register,
-            isDark: isDark,
-            primaryText: primaryText,
-            secondaryText: secondaryText,
-            onTap: () => _switchMode(false),
-          ),
-          _modeTab(
-            label: '注册新账号',
-            active: _register,
-            isDark: isDark,
-            primaryText: primaryText,
-            secondaryText: secondaryText,
-            onTap: () => _switchMode(true),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _modeTab({
-    required String label,
-    required bool active,
-    required bool isDark,
-    required Color primaryText,
-    required Color secondaryText,
-    required VoidCallback onTap,
-  }) {
-    return Expanded(
-      child: GestureDetector(
-        onTap: onTap,
-        behavior: HitTestBehavior.opaque,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 200),
-          curve: Curves.easeOutCubic,
-          height: 36,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(10),
-            color: active
-                ? (isDark
-                    ? Colors.white.withValues(alpha: 0.14)
-                    : Colors.white.withValues(alpha: 0.92))
-                : Colors.transparent,
-            border: active
-                ? Border.all(
-                    color: isDark
-                        ? Colors.white.withValues(alpha: 0.14)
-                        : const Color(0xFFCBD5E1).withValues(alpha: 0.45),
-                  )
-                : null,
-            boxShadow: active
-                ? [
-                    BoxShadow(
-                      color: Colors.black.withValues(alpha: isDark ? 0.22 : 0.06),
-                      blurRadius: 8,
-                      offset: const Offset(0, 2),
-                    ),
-                  ]
-                : null,
-          ),
-          child: Text(
-            label,
-            style: TextStyle(
-              fontSize: 13.5,
-              fontWeight: active ? FontWeight.w600 : FontWeight.w500,
-              color: active ? primaryText : secondaryText,
+      child: SizedBox(height: 38, child: Stack(fit: StackFit.expand, children: [
+        AlignTransition(
+          alignment: _position,
+          child: FractionallySizedBox(
+            widthFactor: .5, heightFactor: 1,
+            child: DecoratedBox(
+              key: const ValueKey('login-selection'),
+              decoration: BoxDecoration(
+                color: Colors.white.withValues(alpha: isDark ? .15 : .95),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: isDark ? Colors.white12 : const Color(0x55cbd5e1)),
+                boxShadow: const [BoxShadow(color: Color(0x10000000), blurRadius: 6, offset: Offset(0,2))],
+              ),
             ),
           ),
         ),
-      ),
+        Row(children: [
+          for (final registration in [false,true])
+            Expanded(child: Semantics(
+              button: true, selected: registration == _register,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: _busy ? null : () => _switchMode(registration),
+                child: Center(child: AnimatedDefaultTextStyle(
+                  duration: Duration(milliseconds: MediaQuery.disableAnimationsOf(context) ? 0 : 160),
+                  style: TextStyle(
+                    fontFamily: K.sansFamily,
+                    fontFamilyFallback: K.sansFallback,
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    color: registration == _register ? primaryText : secondaryText),
+                  child: Text(registration ? '注册新账号' : '登录'),
+                )),
+              ),
+            )),
+        ]),
+      ])),
     );
   }
 

@@ -294,6 +294,8 @@ class SyncEngine extends ChangeNotifier {
     for (var page = 0; page < _maxPages; page++) {
       final r = await AccountApi.instance.pull(token, since: since);
       if (!_attached || _uid != uid) return;
+      if (a.token != token) return;
+      a.acceptActivity(uid, token, r.activity);
       got.addAll(r.records);
       since = r.cursor;
       if (!r.hasMore || r.records.isEmpty) break;
@@ -445,7 +447,9 @@ class SyncEngine extends ChangeNotifier {
         i,
         (i + _pushBatch) > pending.length ? pending.length : i + _pushBatch,
       );
-      await AccountApi.instance.push(token, chunk);
+      await AccountApi.instance.push(token, chunk, onActivity: (activity) {
+        if (_attached && _uid == uid) a.acceptActivity(uid, token, activity);
+      });
       if (!_attached || _uid != uid || a.token != token) return;
       accepted += chunk.length;
       // 推送成功即认为服务端已是这份内容

@@ -14,7 +14,7 @@ import 'dart:io' show Platform;
 import 'dart:math' as math;
 import 'dart:ui' show ImageFilter;
 
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show kIsWeb, defaultTargetPlatform, TargetPlatform;
 import 'package:flutter/material.dart';
 
 class _OpticalPhaseScope extends InheritedWidget {
@@ -62,15 +62,20 @@ class _OpticalGlassBackdropState extends State<OpticalGlassBackdrop>
     value: widget.initialProgress.clamp(0.0, 1.0),
   );
 
-  @override
-  void initState() {
-    super.initState();
-    if (widget.animate) _ctrl.repeat();
-  }
+  Animation<double>? _route;
+  bool _enabled = false;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final route = ModalRoute.of(context);
+    if (_route != route?.animation) {
+      _route?.removeStatusListener(_transition);
+      _route = route?.animation;
+      _route?.addStatusListener(_transition);
+    }
+    _enabled = (route?.isCurrent ?? true) && TickerMode.valuesOf(context).enabled &&
+        !MediaQuery.disableAnimationsOf(context);
     _syncTicker();
   }
 
@@ -80,23 +85,23 @@ class _OpticalGlassBackdropState extends State<OpticalGlassBackdrop>
     if (oldWidget.initialProgress != widget.initialProgress && !_ctrl.isAnimating) {
       _ctrl.value = widget.initialProgress.clamp(0.0, 1.0);
     }
-    if (oldWidget.animate != widget.animate) {
-      _syncTicker();
-    }
+    _syncTicker();
   }
 
+  void _transition(AnimationStatus _) => _syncTicker();
+
   void _syncTicker() {
-    final disable = MediaQuery.disableAnimationsOf(context) || !widget.animate;
-    if (disable) {
-      if (_ctrl.isAnimating) _ctrl.stop();
-      _ctrl.value = widget.initialProgress.clamp(0.0, 1.0);
-    } else if (!_ctrl.isAnimating) {
-      _ctrl.repeat();
-    }
+    // Freeze in place while entering, swiping back or showing another page.
+    // A cancelled back gesture resumes the existing phase.
+    final active = _enabled && widget.animate &&
+        (_route == null || _route!.status == AnimationStatus.completed);
+    if (active && !_ctrl.isAnimating) _ctrl.repeat();
+    if (!active && _ctrl.isAnimating) _ctrl.stop();
   }
 
   @override
   void dispose() {
+    _route?.removeStatusListener(_transition);
     _ctrl.dispose();
     super.dispose();
   }
@@ -107,10 +112,10 @@ class _OpticalGlassBackdropState extends State<OpticalGlassBackdrop>
     final isWindows = !kIsWeb && Platform.isWindows;
     return _OpticalPhaseScope(
       animation: _ctrl,
-      child: Stack(
+      child: ClipRect(child: Stack(
         fit: StackFit.expand,
         children: [
-          CustomPaint(
+          RepaintBoundary(child: CustomPaint(
             painter: _OpticalGlassPainter(
               animation: _ctrl,
               dark: isDark,
@@ -118,10 +123,10 @@ class _OpticalGlassBackdropState extends State<OpticalGlassBackdrop>
             ),
             isComplex: true,
             willChange: widget.animate,
-          ),
+          )),
           widget.child,
         ],
-      ),
+      )),
     );
   }
 }
@@ -420,6 +425,9 @@ class OpticalGlassCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final isWindows = !kIsWeb && Platform.isWindows;
+    // iOS may composite a native tab bar beneath the route. Paint the
+    // glass directly instead of sampling the previous route during pop.
+    final direct = isWindows || defaultTargetPlatform == TargetPlatform.iOS;
     final phaseAnim = _OpticalPhaseScope.maybeOf(context);
     final radius = BorderRadius.circular(borderRadius);
 
@@ -440,7 +448,7 @@ class OpticalGlassCard extends StatelessWidget {
               animation: phaseAnim,
               radius: borderRadius,
               dark: isDark,
-              desktopFastPath: isWindows,
+              desktopFastPath: direct,
             ),
           ),
         ),
@@ -474,7 +482,7 @@ class OpticalGlassCard extends StatelessWidget {
           ),
         ],
       ),
-      child: isWindows
+      child: direct
           ? glassBody
           : ClipRRect(
               borderRadius: radius,

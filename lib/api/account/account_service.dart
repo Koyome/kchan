@@ -146,7 +146,7 @@ class Account extends ChangeNotifier {
       if (token != reqToken || (reqUid != null && user != null && user!.id != reqUid)) {
         return (ok: false, err: null);
       }
-      user = r.user;
+      user = _mergeActivity(r.user);
       expiresAt = r.expiresAt;
       _localAvatarFrame = r.user.avatarFrame;
       _lastRefreshAt = DateTime.now();
@@ -192,7 +192,7 @@ class Account extends ChangeNotifier {
     );
     token = r.token;
     expiresAt = r.expiresAt;
-    user = r.user;
+    user = _mergeActivity(r.user);
     _checkedOnce = true;
     _lastRefreshAt = DateTime.now();
     // 若登录前在本机选过头像框、而云端尚未设置，则自动带到云端
@@ -204,7 +204,7 @@ class Account extends ChangeNotifier {
       user = user!.copyWith(avatarFrame: carry);
       unawaited(AccountApi.instance.updateAvatarFrame(reqToken, carry).then((u) async {
         if (token != reqToken || user?.id != reqUid || seq != _frameOpSeq) return;
-        user = u;
+        user = _mergeActivity(u);
         await _persist();
         notifyListeners();
       }).catchError((_) {}));
@@ -227,7 +227,7 @@ class Account extends ChangeNotifier {
     );
     token = r.token;
     expiresAt = r.expiresAt;
-    user = r.user;
+    user = _mergeActivity(r.user);
     _checkedOnce = true;
     _lastRefreshAt = DateTime.now();
     if (_localAvatarFrame.isNotEmpty) {
@@ -238,7 +238,7 @@ class Account extends ChangeNotifier {
       user = user!.copyWith(avatarFrame: carry);
       unawaited(AccountApi.instance.updateAvatarFrame(reqToken, carry).then((u) async {
         if (token != reqToken || user?.id != reqUid || seq != _frameOpSeq) return;
-        user = u;
+        user = _mergeActivity(u);
         await _persist();
         notifyListeners();
       }).catchError((_) {}));
@@ -264,7 +264,7 @@ class Account extends ChangeNotifier {
     final reqToken = _requireToken();
     final updated = await AccountApi.instance.updateName(reqToken, name);
     if (token != reqToken) return;
-    user = updated;
+    user = _mergeActivity(updated);
     await _persist();
     notifyListeners();
   }
@@ -283,7 +283,7 @@ class Account extends ChangeNotifier {
       final updated = await AccountApi.instance.updateAvatarFrame(reqToken, frameId);
       // 防止并发切换或中途登出导致旧请求覆盖新状态
       if (!loggedIn || token != reqToken || seq != _frameOpSeq) return;
-      user = updated;
+      user = _mergeActivity(updated);
       _localAvatarFrame = updated.avatarFrame;
       await sp.setString(_kAvatarFrame, _localAvatarFrame);
       await _persist();
@@ -394,6 +394,29 @@ class Account extends ChangeNotifier {
         client.close();
       }
     } catch (_) {}
+  }
+
+  AccountUser _mergeActivity(AccountUser incoming) {
+    final current = user;
+    if (current == null || current.id != incoming.id ||
+        incoming.activity?.advances(current.activity) == true) {
+      return incoming;
+    }
+    return incoming.copyWith(activity: current.activity);
+  }
+
+  void acceptActivity(String uid, String session, AccountActivity? snapshot) {
+    final current = user;
+    if (current == null || current.id != uid || token != session ||
+        snapshot == null || !snapshot.advances(current.activity)) {
+      return;
+    }
+    user = current.copyWith(activity: snapshot);
+    final sp = _sp;
+    if (sp != null) {
+      unawaited(sp.setString(_kUser, jsonEncode(user!.toJson())).catchError((_) => false));
+    }
+    notifyListeners();
   }
 
   Future<void> _persist() async {

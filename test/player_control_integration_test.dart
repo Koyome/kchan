@@ -1,3 +1,4 @@
+import 'package:kchan/widgets/player_edge_fade.dart';
 import 'package:kchan/api/danmaku_source.dart';
 import 'package:kchan/widgets/danmaku_layer.dart';
 import 'dart:async';
@@ -6,6 +7,7 @@ import 'package:kchan/widgets/player_timeline.dart';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kchan/api/kazumi_rules.dart';
 import 'package:kchan/api/player_backend.dart';
 import 'package:kchan/models.dart';
 import 'package:kchan/pages/player_page.dart';
@@ -15,6 +17,9 @@ const _surface = Key('native-video-surface');
 
 class _NativePlayer extends VideoPlayerPlatform {
   int opened = 0;
+  final sources = <String?>[];
+  Completer<void>? oldRelease;
+  int? stuckPlayer;
   int plays = 0;
   final events = <int, StreamController<VideoEvent>>{};
   final rates = <(int, double)>[];
@@ -25,8 +30,10 @@ class _NativePlayer extends VideoPlayerPlatform {
   Future<void> init() async {}
 
   @override
-  Future<int?> createWithOptions(VideoCreationOptions options) async =>
-      ++opened;
+  Future<int?> createWithOptions(VideoCreationOptions options) async {
+    sources.add(options.dataSource.uri);
+    return ++opened;
+  }
 
   @override
   Stream<VideoEvent> videoEventsFor(int playerId) {
@@ -59,6 +66,7 @@ class _NativePlayer extends VideoPlayerPlatform {
   @override
   Future<void> dispose(int playerId) async {
     unawaited(events.remove(playerId)?.close());
+    if (playerId == 1) await oldRelease?.future;
   }
 
   @override
@@ -80,6 +88,7 @@ class _NativePlayer extends VideoPlayerPlatform {
 
   @override
   Future<Duration> getPosition(int playerId) async {
+    if (stuckPlayer == playerId) return const Duration(seconds: 2);
     return positions[playerId] =
         (positions[playerId] ?? const Duration(seconds: 12)) +
         const Duration(milliseconds: 150);
@@ -87,6 +96,139 @@ class _NativePlayer extends VideoPlayerPlatform {
 }
 
 void main() {
+  for (final scenario in ['Giri', 'HLS', 'release', 'pause']) {
+    final delayedRelease = scenario == 'release';
+    final paused = scenario == 'pause';
+    final hls = scenario == 'HLS';
+    testWidgets(
+      switch (scenario) {
+        'release' => '切集时旧内核释放卡住不能阻塞新集，迟到的释放不影响播放',
+        'pause' => '手动暂停超过卡死窗口不自动启动，正常播放不重载',
+        _ => '$scenario 自动下一集卡在缓冲且没有报错，保留新集进度并只恢复一次',
+      },
+      (tester) async {
+        final prior = VideoPlayerPlatform.instance;
+        final ready = mediaKitReady;
+        final native = _NativePlayer();
+        VideoPlayerPlatform.instance = native;
+        mediaKitReady = false;
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(900, 440);
+        const first = 'https://cdn.test/episode1.mp4';
+        final second = hls
+            ? 'https://cdn.test/episode2.m3u8'
+            : 'https://ana.girigirilove.com/episode2.mp4';
+        const wrapper =
+            'https://pl.girigirilove.com/addons/aplyer/atom.php?url=';
+        Future<void> advance(int ticks) async {
+          for (var i = 0; i < ticks; i++) {
+            await tester.pump(const Duration(milliseconds: 250));
+          }
+        }
+
+        try {
+          await tester.pumpWidget(
+            MaterialApp(
+              home: PlayerPage(
+                subject: Subject.fromJson({'id': 29, 'name': '切集测试'}),
+                episodeTitle: '第 1 集',
+                episodeSort: 1,
+                rule: KazumiRule(
+                  api: '9',
+                  name: hls ? 'xfdm' : 'giriGiriLove',
+                  baseURL: 'https://example.test/',
+                ),
+                playUrl: first,
+                pageUrl: first,
+                // Use the real resolver with a simulated video backend, no external I/O.
+                offline: true,
+                episodes: [
+                  const PlayerEpisodeOption(
+                    sort: 1,
+                    title: '第 1 集',
+                    pageUrl: first,
+                  ),
+                  PlayerEpisodeOption(
+                    sort: 2,
+                    title: '第 2 集',
+                    pageUrl: hls ? second : '$wrapper$second',
+                  ),
+                ],
+              ),
+            ),
+          );
+          await advance(3);
+          expect(native.opened, 1);
+          if (paused) {
+            await tester.tap(find.byTooltip('暂停'));
+            await advance(85);
+            expect(native.sources, [first]);
+            expect(native.plays, 1);
+            expect(native.seeks, isEmpty);
+            return;
+          }
+          if (delayedRelease) {
+            native.oldRelease = Completer<void>();
+            await tester.tap(find.byTooltip('下一集 (N)'));
+            await advance(28);
+          } else {
+            native.stuckPlayer = 2;
+            native.positions[1] = const Duration(minutes: 23, seconds: 59);
+            await advance(1);
+            native.events[1]!.add(
+              VideoEvent(eventType: VideoEventType.completed),
+            );
+            await advance(14);
+          }
+          expect(native.sources, [first, second]);
+          expect(native.plays, 2);
+          if (delayedRelease) {
+            native.oldRelease!.complete();
+            // A short buffer that clears on its own must not reopen the player.
+            native.stuckPlayer = 2;
+            native.events[2]!.add(
+              VideoEvent(eventType: VideoEventType.bufferingStart),
+            );
+            await advance(32);
+            native.stuckPlayer = null;
+            native.events[2]!.add(
+              VideoEvent(eventType: VideoEventType.bufferingEnd),
+            );
+          } else {
+            native.events[2]!.add(
+              VideoEvent(eventType: VideoEventType.bufferingStart),
+            );
+          }
+          await advance(72);
+          expect(
+            native.sources,
+            delayedRelease ? [first, second] : [first, second, second],
+          );
+          if (!delayedRelease) {
+            expect(
+              native.seeks.where((s) => s.$1 == 3).single.$2,
+              const Duration(seconds: 2),
+            );
+          }
+          await advance(72);
+          expect(native.events.keys, [delayedRelease ? 2 : 3]);
+          expect(native.opened, delayedRelease ? 2 : 3);
+          expect(tester.takeException(), isNull);
+        } finally {
+          if (native.oldRelease?.isCompleted == false) {
+            native.oldRelease!.complete();
+          }
+          await tester.pumpWidget(const SizedBox.shrink());
+          await advance(36);
+          VideoPlayerPlatform.instance = prior;
+          mediaKitReady = ready;
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        }
+      },
+    );
+  }
+
   testWidgets(
     '播放页打开弹幕面板保持视频实例，中断自动重载后能拖动及长按倍速',
     (tester) async {
@@ -196,6 +338,18 @@ void main() {
           tester.getCenter(find.byTooltip('下一集 (N)')).dx,
           lessThan(tester.getCenter(find.byTooltip('快退 10 秒 (←)')).dx),
         );
+        final fade = tester.widget<PlayerEdgeFade>(find.byType(PlayerEdgeFade));
+        expect(fade.visible, isTrue);
+        expect(fade.sideWidth, closeTo((area.width - picture.width) / 2, .01));
+        await tester.tapAt(area.centerRight - const Offset(16, 0));
+        await tester.pump(const Duration(milliseconds: 350));
+        await tester.pump();
+        expect(
+          tester.widget<PlayerEdgeFade>(find.byType(PlayerEdgeFade)).visible,
+          isFalse,
+        );
+        expect(tester.getRect(find.byType(DanmakuLayer)), area);
+        expect(native.opened, 2);
         final hold = await tester.startGesture(
           area.centerLeft + const Offset(22, 0),
         );

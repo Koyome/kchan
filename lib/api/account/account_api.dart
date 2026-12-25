@@ -53,7 +53,46 @@ class AccountException implements Exception {
   String toString() => message;
 }
 
+/// A server-confirmed snapshot. Older app/server data may omit it.
+class AccountActivity {
+  final int level, score, registeredDays, activeDays, episodes, floor;
+  final int? next;
+  const AccountActivity({
+    required this.level, required this.score, required this.registeredDays,
+    required this.activeDays, required this.episodes, required this.floor, this.next,
+  });
+
+  static AccountActivity? parse(Object? data) {
+    if (data is! Map) return null;
+    for (final key in ['level', 'score', 'registeredDays', 'activeDays', 'episodes', 'floor']) {
+      final value = data[key];
+      if (value is! int || value < 0) return null;
+    }
+    final int level = data['level'], score = data['score'], floor = data['floor'];
+    final next = data['next'];
+    if (level < 1 || level > 10 || score > 1000 || floor > 1000 ||
+        (level < 10 && (next is! int || next <= score || next > 1000 || floor > score)) ||
+        (level == 10 && next != null)) {
+      return null;
+    }
+    return AccountActivity(level: level, score: score, registeredDays: data['registeredDays'],
+        activeDays: data['activeDays'], episodes: data['episodes'], floor: floor, next: next);
+  }
+
+  Map<String, dynamic> toJson() => {
+    'level': level, 'score': score, 'registeredDays': registeredDays,
+    'activeDays': activeDays, 'episodes': episodes, 'floor': floor, 'next': next,
+  };
+
+  // The profile request and a history push can finish out of order.
+  bool advances(AccountActivity? old) => old == null ||
+      (registeredDays >= old.registeredDays && activeDays >= old.activeDays &&
+       episodes >= old.episodes && (activeDays != old.activeDays ||
+       registeredDays != old.registeredDays || episodes != old.episodes || level != old.level));
+}
+
 class AccountUser {
+  final AccountActivity? activity;
   final String id;
   final String email;
   final String name;
@@ -78,6 +117,7 @@ class AccountUser {
     this.createdAt = 0,
     this.badge = '',
     this.badgeLabel = '',
+    this.activity,
     this.avatarFrame = '',
   });
 
@@ -111,6 +151,7 @@ class AccountUser {
     int? avatarVer,
     String? badge,
     String? badgeLabel,
+    AccountActivity? activity,
     String? avatarFrame,
   }) =>
       AccountUser(
@@ -121,6 +162,7 @@ class AccountUser {
         createdAt: createdAt,
         badge: badge ?? this.badge,
         badgeLabel: badgeLabel ?? this.badgeLabel,
+        activity: activity ?? this.activity,
         avatarFrame: avatarFrame ?? this.avatarFrame,
       );
 
@@ -132,6 +174,7 @@ class AccountUser {
         'createdAt': createdAt,
         'badge': badge,
         'badgeLabel': badgeLabel,
+        if (activity != null) 'activity': activity!.toJson(),
         'avatarFrame': avatarFrame,
       };
 
@@ -143,6 +186,7 @@ class AccountUser {
         createdAt: (j['createdAt'] as num?)?.toInt() ?? 0,
         badge: j['badge']?.toString() ?? '',
         badgeLabel: j['badgeLabel']?.toString() ?? '',
+        activity: AccountActivity.parse(j['activity']),
         avatarFrame: j['avatarFrame']?.toString() ?? '',
       );
 }
@@ -229,7 +273,10 @@ class PullResult {
   final int cursor;
   final bool hasMore;
 
+  final AccountActivity? activity;
+
   const PullResult({
+    this.activity,
     required this.records,
     required this.cursor,
     this.hasMore = false,
@@ -611,6 +658,7 @@ class AccountApi {
     );
     final list = (j['records'] as List?) ?? const [];
     return PullResult(
+      activity: AccountActivity.parse(j['activity']),
       records: [
         for (final e in list.whereType<Map>())
           SyncRecord.fromJson(e.cast<String, dynamic>()),
@@ -620,11 +668,13 @@ class AccountApi {
     );
   }
 
-  Future<int> push(String token, List<SyncRecord> records) async {
+  Future<int> push(String token, List<SyncRecord> records, {void Function(AccountActivity)? onActivity}) async {
     if (records.isEmpty) return 0;
     final j = await _json('POST', '/sync/push', token: token, body: {
       'records': [for (final r in records) r.toPushJson()],
     }, timeout: const Duration(seconds: 20));
+    final activity = AccountActivity.parse(j['activity']);
+    if (activity != null) onActivity?.call(activity);
     return (j['accepted'] as num?)?.toInt() ?? 0;
   }
 

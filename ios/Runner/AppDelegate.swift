@@ -349,7 +349,6 @@ final class GlassTabBarView: UIView {
     ("推荐", "star", "star.fill"),
     ("放送", "calendar", "calendar"),
     ("搜索", "magnifyingglass", "magnifyingglass"),
-    ("我的", "person.crop.circle", "person.crop.circle.fill"),
   ]
 
   private let glassView: UIVisualEffectView
@@ -396,7 +395,7 @@ final class GlassTabBarView: UIView {
     selectionPill.layer.cornerCurve = .continuous
     glassView.contentView.addSubview(selectionPill)
 
-    // 3. 四个原生 Tab 按钮
+    // 3. 三个原生 Tab 按钮
     stackView.axis = .horizontal
     stackView.distribution = .fillEqually
     stackView.alignment = .fill

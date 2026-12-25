@@ -256,33 +256,51 @@ class GiriRangeCache {
         await out.close();
         return;
       }
+      var retries = 0;
       while (offset <= last && !_closed && !disconnected) {
-        final block = await _block(offset);
-        final until = min(last + 1, block.end);
-        var warmed = false;
-        while (offset < until && !_closed && !disconnected) {
-          final index = offset - block.start;
-          await block.available(index);
-          if (disconnected || _closed) break;
-          final next = min(until - block.start, block.used);
-          out.add(Uint8List.sublistView(block.bytes, index, next));
-          offset = block.start + next;
-          final first = !started;
-          started = true;
-          if (first || offset == until || next ~/ 131072 != index ~/ 131072) {
-            await out.flush();
+        var readingOrigin = true;
+        try {
+          final block = await _block(offset);
+          final until = min(last + 1, block.end);
+          var warmed = false;
+          while (offset < until && !_closed && !disconnected) {
+            final index = offset - block.start;
+            readingOrigin = true;
+            await block.available(index);
+            readingOrigin = false;
+            if (disconnected || _closed) break;
+            final next = min(until - block.start, block.used);
+            out.add(Uint8List.sublistView(block.bytes, index, next));
+            offset = block.start + next;
+            final first = !started;
+            started = true;
+            if (first || offset == until || next ~/ 131072 != index ~/ 131072) {
+              await out.flush();
+            }
+            // Overlap the next four reads with decoding so high-latency CDNs
+            // keep the player buffer saturated. A short probe never starts
+            // unrelated sequential reads.
+            if (!warmed &&
+                !disconnected &&
+                !_closed &&
+                block.end <= last &&
+                (block.start != 0 ||
+                    next >= min(block.bytes.length ~/ 2, 192 * 1024))) {
+              warmed = true;
+              _warm(block.end, last + 1, 4);
+            }
           }
-          // Overlap the next four reads with decoding so high-latency CDNs
-          // keep the player buffer saturated. A short probe never starts
-          // unrelated sequential reads.
-          if (!warmed &&
-              !disconnected &&
-              !_closed &&
-              block.end <= last &&
-              (block.start != 0 ||
-                  next >= min(block.bytes.length ~/ 2, 192 * 1024))) {
-            warmed = true;
-            _warm(block.end, last + 1, 4);
+          retries = 0;
+        } catch (_) {
+          // A 206 already in progress cannot redirect. Continue at the
+          // next undelivered byte, never retry a write to a closed player.
+          if (!readingOrigin || !started || _closed || disconnected ||
+              _direct || retries >= 2) {
+            rethrow;
+          }
+          retries++;
+          if (retries > 1) {
+            await Future<void>.delayed(const Duration(milliseconds: 250));
           }
         }
       }

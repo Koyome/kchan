@@ -8,7 +8,11 @@ class PlaybackStallCheck {
   Duration? _unchangedSince;
 
   bool observe(Duration position, Duration elapsed, {required bool active}) {
-    if (!active || position != _position || _unchangedSince == null) {
+    // Native decoders can oscillate between adjacent timestamps while
+    // showing one frame. User seeks & pauses already clear the anchor.
+    final anchor = _position;
+    if (!active || anchor == null || _unchangedSince == null ||
+        position - anchor >= const Duration(milliseconds: 120)) {
       _position = active ? position : null;
       _unchangedSince = active ? elapsed : null;
       return false;

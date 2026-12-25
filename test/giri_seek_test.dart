@@ -58,6 +58,8 @@ void main() {
   final reads = <int>[];
   final segments = <String>[];
   var failed = false;
+  var cutAfter = 0;
+  var unavailableAt = -1;
   late Directory dir;
   setUpAll(() async {
     dir = await Directory.systemTemp.createTemp('kchan-giri-');
@@ -85,7 +87,10 @@ void main() {
         final end = min(int.parse(values[1]), data.length - 1);
         reads.add(start);
         await Future<void>.delayed(const Duration(milliseconds: 10));
-        if (start > end) {
+        if (start == unavailableAt) {
+          unavailableAt = -1;
+          out.statusCode = 503;
+        } else if (start > end) {
           out.statusCode = 416;
         } else {
           out.statusCode = 206;
@@ -93,6 +98,16 @@ void main() {
             'content-range',
             'bytes ${failed ? start + 1 : start}-$end/${data.length}',
           );
+          if (cutAfter > 0) {
+            // A chunked 206 ends before the promised Content-Range.
+            final count = cutAfter;
+            cutAfter = 0;
+            out.add(data.sublist(start, start + count));
+            await out.flush();
+            await Future<void>.delayed(const Duration(milliseconds: 35));
+            await out.close();
+            return;
+          }
           out.contentLength = end - start + 1;
           out.add(data.sublist(start, end + 1));
         }
@@ -107,6 +122,8 @@ void main() {
   });
   setUp(() async {
     failed = false;
+    cutAfter = 0;
+    unavailableAt = -1;
     reads.clear();
     segments.clear();
     client = HttpClient();
@@ -187,6 +204,34 @@ void main() {
       expect((await get(client, url, '12340-')).bytes, data.sublist(12340));
     },
   );
+  test('Giri 切集后首块中断，从已交付的最后一个字节继续，保留尾部索引', () async {
+    cutAfter = 337;
+    final result = await get(
+      client,
+      url,
+      '0-897',
+    ).timeout(const Duration(seconds: 4));
+    expect(result.range, 'bytes 0-897/12593');
+    expect(result.bytes, data.sublist(0, 898));
+    expect(reads, [0, 337]);
+    expect(
+      (await get(client, url, '-97')).bytes,
+      data.sublist(data.length - 97),
+    );
+  });
+
+  test('MP4 正在播放时下一个分块瞬时 503 不截断当前响应', () async {
+    unavailableAt = 1024;
+    final result = await get(
+      client,
+      url,
+      '0-1500',
+    ).timeout(const Duration(seconds: 4));
+    expect(result.bytes, data.sublist(0, 1501));
+    expect(reads.where((offset) => offset == 1024).length, 2);
+    expect(reads.where((offset) => offset == 0).length, 1);
+  });
+
   test(
     'malformed upstream range redirects without storing incorrect bytes',
     () async {

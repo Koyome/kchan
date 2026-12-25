@@ -56,6 +56,7 @@ import '../models.dart';
 import '../store/local_store.dart';
 import '../theme.dart';
 import '../widgets/danmaku_layer.dart';
+import '../widgets/player_edge_fade.dart';
 import '../widgets/offline_episode_picker.dart';
 import '../widgets/ios_solar_icon.dart';
 import '../widgets/ios_glass_icon_button.dart';
@@ -1973,6 +1974,7 @@ class _PlayerPageState extends State<PlayerPage> {
         kLog('[播放] 跳过阻塞预检（手机端），直接起播');
       } else {
         pre = await _preflightPlayable(stream);
+        if (!_isCurrent(gen)) return false;
         kLog('[播放] 预检 ${pre ? '通过' : '失败(流被拒)'}');
       }
       if (pre) {
@@ -2203,7 +2205,7 @@ class _PlayerPageState extends State<PlayerPage> {
       cleanup = Future.wait<void>([
         _stopResolverWebView(),
         if (_isAndroid) AndroidSniffer.close(),
-        if (oldController != null) oldController.dispose(),
+        if (oldController != null) _disposePlayer(oldController),
       ]).then<void>((_) {}, onError: (Object error) {
         kLog('[播放] 切集清理失败：$error');
       });
@@ -2635,7 +2637,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _controller = controller;
     _input = PlaybackInput(changeRate: controller.setSpeed, seek: controller.seekTo);
     _srAppliedMode = SuperResolutionMode.off;
-    if (_isMobile) {
+    if (_isMobile || _isWindows) {
       _playbackRequested = true;
       _completedHandled = false;
       _errorReported = false;
@@ -3282,21 +3284,24 @@ class _PlayerPageState extends State<PlayerPage> {
     final controller = _controller;
     final generation = _switchGen;
     final stall = PlaybackStallCheck();
-    final clock = Stopwatch()..start();
+    const interval = Duration(seconds: 3);
     // 起播后先等一小段，避免把首帧前的正常状态当黑屏
-    _outWatchdog = Timer.periodic(const Duration(seconds: 3), (_) async {
+    _outWatchdog = Timer.periodic(interval, (timer) async {
       final c = controller;
       if (c == null || !_isCurrent(generation) || !identical(_controller, c) ||
           !_canProbePlayerUi || _stage != _Stage.playing) return;
-      if (_isMobile) {
+      if (_isMobile || _isWindows) {
         final life = _lifecycle.state;
         final seeking = _lastSeekAt != null &&
             DateTime.now().difference(_lastSeekAt!) < const Duration(seconds: 4);
         final active = _playbackRequested && !_recovering && !_seekDragging && !_timelineDragging &&
             !_srSwitching && !identical(_resumeController, c) &&
             !seeking && !c.hasError && !c.isCompleted &&
-            (life == null || life == AppLifecycleState.resumed);
-        if (stall.observe(c.position, clock.elapsed, active: active)) {
+            (life == null || life == AppLifecycleState.resumed ||
+                (_isWindows && life == AppLifecycleState.inactive));
+        // A decoder waiting on data may report buffering forever, no FPS,
+        // or even playing=false. The user's explicit play intent governs.
+        if (stall.observe(c.position, interval * timer.tick, active: active)) {
           kLog('[看门狗] 播放进度长时间未前进，重新解析当前线路');
           await _onPlaybackError('播放进度停止', c, generation);
           return;
@@ -3656,6 +3661,13 @@ class _PlayerPageState extends State<PlayerPage> {
     final requireFilteredHls = _requiresFilteredHls(info);
     if (widget.offline || !_useMediaCache ||
         ((!MediaCache.enabled || _iosAirPlay) && !requireFilteredHls)) {
+      return direct;
+    }
+
+    // Do not send a stalled progressive stream back through the same
+    // range proxy on the single recovery attempt. Keep HLS filtering intact.
+    if (_sameSourceRetry.used && info.isProgressiveMp4 && !info.isHls &&
+        _cacheHandle?.proxied == true && _cacheHandle?.playlistId == null) {
       return direct;
     }
 
@@ -5605,6 +5617,12 @@ class _PlayerPageState extends State<PlayerPage> {
                     KeyedSubtree(
                       key: ObjectKey(c),
                       child: c.videoWidget(fit: _fitMode == 3 ? BoxFit.cover : BoxFit.contain),
+                    ),
+                  ),
+                  Positioned.fill(
+                    child: PlayerEdgeFade(
+                      visible: _showUi && !_locked,
+                      sideWidth: _fitMode == 3 ? 0 : PlayerEdgeFade.measure(viewport.biggest, raw, ar),
                     ),
                   ),
                   // 弹幕时间轴只更新这棵子树，保留视频纹理和控制栏的稳定性。

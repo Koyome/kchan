@@ -41,7 +41,6 @@ import 'pages/popular_page.dart';
 import 'pages/search_page.dart';
 import 'pages/library_page.dart';
 import 'pages/history_page.dart';
-import 'pages/me_page.dart';
 import 'pages/settings_page.dart';
 import 'widgets/announcement.dart';
 import 'widgets/offline_download_host.dart';
@@ -583,9 +582,8 @@ class _RootShellState extends State<RootShell>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    if (Account.instance.loggedIn && !SyncEngine.instance.ready) {
-      unawaited(SyncEngine.instance.attach());
-    }
+    Account.instance.addListener(_bindSession);
+    _bindSession();
     if (useIosPresentation) unawaited(_checkGlassAvailability());
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) unawaited(_runStartupNotices());
@@ -632,11 +630,57 @@ class _RootShellState extends State<RootShell>
     await maybePromptUpdate(context, forceCheck: true);
   }
 
+  // Session sync used to be kept alive by the fourth tab. A closed drawer
+  // must never stop background history pushes or account changes.
+  String? _boundSession;
+  Timer? _dayTimer;
+  DateTime? _lastResumeSync;
+
+  void _bindSession() {
+    final account = Account.instance;
+    final current = account.loggedIn ? account.token : null;
+    if (_boundSession == current) return;
+    _boundSession = current;
+    _lastResumeSync = null;
+    _dayTimer?.cancel();
+    if (current == null) {
+      SyncEngine.instance.resetSession();
+    } else {
+      unawaited(SyncEngine.instance.attach());
+      _scheduleActiveDay();
+    }
+  }
+
+  void _scheduleActiveDay() {
+    _dayTimer?.cancel();
+    if (_boundSession == null) return;
+    final local = DateTime.now().toUtc().add(const Duration(hours: 8));
+    final next = DateTime.utc(local.year, local.month, local.day + 1, 0, 0, 2);
+    _dayTimer = Timer(next.difference(local), () {
+      if (!mounted || !Account.instance.loggedIn ||
+          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+        return;
+      }
+      unawaited(Account.instance.refresh());
+      _scheduleActiveDay();
+    });
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state != AppLifecycleState.resumed || !mounted) return;
+    if (state != AppLifecycleState.resumed || !mounted) {
+      _dayTimer?.cancel();
+      return;
+    }
     if (Account.instance.loggedIn) {
+      _scheduleActiveDay();
       unawaited(Account.instance.refreshIfStale());
+      final now = DateTime.now();
+      if (_lastResumeSync == null ||
+          now.difference(_lastResumeSync!).inSeconds >= 20) {
+        _lastResumeSync = now;
+        unawaited(SyncEngine.instance.syncNow());
+      }
     }
     unawaited(maybePromptUpdate(context));
   }
@@ -644,6 +688,8 @@ class _RootShellState extends State<RootShell>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _dayTimer?.cancel();
+    Account.instance.removeListener(_bindSession);
     _tabAnimation.dispose();
     _searchFocus.dispose();
     super.dispose();
@@ -662,13 +708,12 @@ class _RootShellState extends State<RootShell>
     (Icons.star_outline_rounded, Icons.star_rounded, '推荐'),
     (Icons.calendar_month_outlined, Icons.calendar_month, '放送'),
     (Icons.search_outlined, Icons.search, '搜索'),
-    (Icons.person_outline_rounded, Icons.person_rounded, '我的'),
   ];
 
-  static const _solarTabs = ['star-angle', 'calendar', 'magnifer', 'user-circle'];
+  static const _solarTabs = ['star-angle', 'calendar', 'magnifer'];
 
   void _selectMobileTab(int index, {bool fromNative = false}) {
-    if (index == _index) return;
+    if (index < 0 || index >= _androidDestinations.length || index == _index) { return; }
     if (index == 2) _searchReturnIndex = _index;
     FocusManager.instance.primaryFocus?.unfocus();
     if (!fromNative) unawaited(HapticFeedback.selectionClick());
@@ -689,7 +734,6 @@ class _RootShellState extends State<RootShell>
             const PopularPage(),
             const HomePage(),
             SearchPage(onExit: () => _selectMobileTab(_searchReturnIndex)),
-            const MePage(),
           ]
         : const [
             PopularPage(),
@@ -724,7 +768,7 @@ class _RootShellState extends State<RootShell>
                         ExcludeFocus(
                           excluding: i != index,
                           child: TickerMode(
-                            enabled: i == index,
+                            enabled: i == index && isCurrentRoute,
                             child: FadeTransition(opacity: _tabAnimation, child: pages[i]),
                           ),
                         ),
@@ -818,6 +862,7 @@ class _RootShellState extends State<RootShell>
   }
 
   Widget _windowsShell(BuildContext context) {
+    final front = ModalRoute.isCurrentOf(context) ?? true;
     return CallbackShortcuts(
       bindings: {
         const SingleActivator(LogicalKeyboardKey.keyK, control: true): () {
@@ -841,7 +886,7 @@ class _RootShellState extends State<RootShell>
                 ),
                 selectedIndex: _index,
                 onDestinationSelected: (index) {
-                  if (index == _index) return;
+                  if (index < 0 || index >= _androidDestinations.length || index == _index) { return; }
                   FocusManager.instance.primaryFocus?.unfocus();
                   setState(() => _index = index);
                 },
@@ -864,11 +909,10 @@ class _RootShellState extends State<RootShell>
                       const PopularPage(),
                       const HomePage(),
                       SearchPage(focusNode: _searchFocus),
-                      const MePage(),
                     ].indexed)
                       ExcludeFocus(
                         excluding: index != _index,
-                        child: TickerMode(enabled: index == _index, child: page),
+                        child: TickerMode(enabled: index == _index && front, child: page),
                       ),
                   ],
                 ),
@@ -1006,7 +1050,7 @@ class _IosGlassTabsState extends State<_IosGlassTabs> {
           if (!mounted) return;
           if (call.method == 'select') {
             final index = call.arguments;
-            if (index is int && index >= 0 && index < 4) {
+            if (index is int && index >= 0 && index < 3) {
               widget.onSelect(index);
             }
           } else if (call.method == 'layout' && call.arguments is Map) {
