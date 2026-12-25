@@ -7,7 +7,6 @@ import 'package:kchan/api/account/account_api.dart';
 import 'package:kchan/api/account/account_service.dart';
 import 'package:kchan/pages/me_page.dart';
 import 'package:kchan/widgets/account_level.dart';
-import 'package:kchan/widgets/player_edge_fade.dart';
 
 const sample = AccountActivity(
   level: 4,
@@ -89,18 +88,6 @@ void main() {
     ], onActivity: (v) => received = v);
     expect(count, 1);
     expect(received?.score, 126);
-  });
-  test('画面比例和竖屏黑边不叠加左右渐变', () {
-    expect(
-      PlayerEdgeFade.measure(const Size(900, 360), 16 / 9, 16 / 9),
-      closeTo(130, .001),
-    );
-    expect(PlayerEdgeFade.measure(const Size(640, 360), 16 / 9, 16 / 9), 0);
-    expect(PlayerEdgeFade.measure(const Size(360, 800), 16 / 9, 16 / 9), 0);
-    expect(
-      PlayerEdgeFade.measure(const Size(900, 360), 16 / 9, 4 / 3),
-      closeTo(210, .001),
-    );
   });
   testWidgets('顶部头像唤出侧栏，窄屏和横屏均能访问原有功能并关闭', (tester) async {
     tester.view.devicePixelRatio = 1;

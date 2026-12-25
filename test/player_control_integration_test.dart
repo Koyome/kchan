@@ -1,4 +1,3 @@
-import 'package:kchan/widgets/player_edge_fade.dart';
 import 'package:kchan/api/danmaku_source.dart';
 import 'package:kchan/widgets/danmaku_layer.dart';
 import 'dart:async';
@@ -318,6 +317,8 @@ void main() {
           await tester.pump(const Duration(milliseconds: 150));
         }
         tester.view.physicalSize = const Size(900, 360);
+        tester.view.padding = const FakeViewPadding(left: 44, right: 32, bottom: 21);
+        addTearDown(tester.view.resetPadding);
         await tester.pumpAndSettle();
         final area = tester.getRect(
           find.byKey(const ValueKey('player-gesture-area')),
@@ -338,16 +339,18 @@ void main() {
           tester.getCenter(find.byTooltip('下一集 (N)')).dx,
           lessThan(tester.getCenter(find.byTooltip('快退 10 秒 (←)')).dx),
         );
-        final fade = tester.widget<PlayerEdgeFade>(find.byType(PlayerEdgeFade));
-        expect(fade.visible, isTrue);
-        expect(fade.sideWidth, closeTo((area.width - picture.width) / 2, .01));
+        final backdrop = find.byKey(const ValueKey('player-controls-backdrop'));
+        expect(area, const Rect.fromLTWH(0, 0, 900, 360));
+        expect(tester.getRect(backdrop), area);
+        expect(tester.widget<ColoredBox>(backdrop).color, const Color(0x40000000));
+        expect(tester.getRect(find.byType(PlayerTimeline)).left, 44 + 12);
+        expect(tester.getRect(find.byType(PlayerTimeline)).right, 900 - 32 - 12);
+        expect(tester.getRect(find.byTooltip('返回')).left, greaterThanOrEqualTo(44));
         await tester.tapAt(area.centerRight - const Offset(16, 0));
         await tester.pump(const Duration(milliseconds: 350));
         await tester.pump();
-        expect(
-          tester.widget<PlayerEdgeFade>(find.byType(PlayerEdgeFade)).visible,
-          isFalse,
-        );
+        expect(backdrop, findsNothing);
+        expect(tester.getRect(find.byKey(_surface)), picture);
         expect(tester.getRect(find.byType(DanmakuLayer)), area);
         expect(native.opened, 2);
         final hold = await tester.startGesture(

@@ -56,7 +56,6 @@ import '../models.dart';
 import '../store/local_store.dart';
 import '../theme.dart';
 import '../widgets/danmaku_layer.dart';
-import '../widgets/player_edge_fade.dart';
 import '../widgets/offline_episode_picker.dart';
 import '../widgets/ios_solar_icon.dart';
 import '../widgets/ios_glass_icon_button.dart';
@@ -5015,27 +5014,37 @@ class _PlayerPageState extends State<PlayerPage> {
       );
     }
 
-    final overlays = <Widget>[
-        if (_stage == _Stage.resolving && _isAndroid && _wvCtrl != null)
-          Positioned(right: 10, bottom: 10, child: _miniWebView()),
-        if (showControls) _topBar(),
-        if (_locked && !pending) _lockBadge(),
-        if (_volumeDragging) _volumeHint(),
-        if (_brightnessDragging || _brightnessHud) _brightnessHint(),
-        if (_stage == _Stage.manualFallback) _manualBar(),
-        if (_hint != null) _hintOverlay(_hint!),
-        if (_showShortcutTip) _shortcutTip(),
-    ];
     final video = Stack(
       children: [
         Positioned.fill(child: pending ? _playbackStatus() : _body()),
-        if (showControls) _bottomBar(),
-        if (useIosPresentation)
-          Positioned.fill(
-            child: SafeArea(top: false, child: Stack(children: overlays)),
-          )
-        else
-          ...overlays,
+        // 遮罩覆盖整块播放器，只有按钮和进度条需要避开安全区。
+        if (playing && showControls)
+          const Positioned.fill(
+            child: IgnorePointer(
+              child: ColoredBox(
+                key: ValueKey('player-controls-backdrop'),
+                color: Color(0x40000000),
+              ),
+            ),
+          ),
+        Positioned.fill(
+          child: SafeArea(
+            top: false,
+            minimum: const EdgeInsets.only(bottom: 4),
+            child: Stack(children: [
+              if (showControls) _bottomBar(),
+              if (_stage == _Stage.resolving && _isAndroid && _wvCtrl != null)
+                Positioned(right: 10, bottom: 10, child: _miniWebView()),
+              if (showControls) _topBar(),
+              if (_locked && !pending) _lockBadge(),
+              if (_volumeDragging) _volumeHint(),
+              if (_brightnessDragging || _brightnessHud) _brightnessHint(),
+              if (_stage == _Stage.manualFallback) _manualBar(),
+              if (_hint != null) _hintOverlay(_hint!),
+              if (_showShortcutTip) _shortcutTip(),
+            ]),
+          ),
+        ),
       ],
     );
     final showEpisodes = _isWindows &&
@@ -5051,9 +5060,7 @@ class _PlayerPageState extends State<PlayerPage> {
       child: Scaffold(
       resizeToAvoidBottomInset: false,
       backgroundColor: Colors.black,
-      body: useIosPresentation ? video : SafeArea(
-        top: false,
-        child: _isWindows
+      body: _isWindows
             ? Row(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -5072,7 +5079,6 @@ class _PlayerPageState extends State<PlayerPage> {
                 ],
               )
             : video,
-      ),
       ),
     );
   }
@@ -5619,12 +5625,6 @@ class _PlayerPageState extends State<PlayerPage> {
                       child: c.videoWidget(fit: _fitMode == 3 ? BoxFit.cover : BoxFit.contain),
                     ),
                   ),
-                  Positioned.fill(
-                    child: PlayerEdgeFade(
-                      visible: _showUi && !_locked,
-                      sideWidth: _fitMode == 3 ? 0 : PlayerEdgeFade.measure(viewport.biggest, raw, ar),
-                    ),
-                  ),
                   // 弹幕时间轴只更新这棵子树，保留视频纹理和控制栏的稳定性。
                   if (_danmakus.isNotEmpty)
                     Positioned.fill(
@@ -6055,15 +6055,8 @@ class _PlayerPageState extends State<PlayerPage> {
       left: 0,
       right: 0,
       top: 0,
-      child: Container(
-        padding: EdgeInsets.only(
-            top: MediaQuery.of(context).padding.top + 6, left: 6, right: 6, bottom: 14),
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [Colors.black.withValues(alpha: .72), Colors.transparent]),
-        ),
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(6, MediaQuery.paddingOf(context).top + 6, 6, 14),
         child: Row(
           children: [
             IconButton(
@@ -6394,25 +6387,12 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Widget _bottomBar() {
     final c = _controlsPlayer;
-    final safe = MediaQuery.paddingOf(context);
-    final iosLayout = useIosPresentation;
     return Positioned(
       left: 0,
       right: 0,
       bottom: 0,
-      child: Container(
-        padding: EdgeInsets.fromLTRB(
-          12 + (iosLayout ? safe.left : 0),
-          18,
-          12 + (iosLayout ? safe.right : 0),
-          iosLayout ? safe.bottom.clamp(4.0, double.infinity) : safe.bottom + 12,
-        ),
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-              begin: Alignment.bottomCenter,
-              end: Alignment.topCenter,
-              colors: [Colors.black.withValues(alpha: .78), Colors.transparent]),
-        ),
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(12, 18, 12, useIosPresentation ? 0 : 12),
         child: ListenableBuilder(
           listenable: Listenable.merge([c]),
           builder: (context, _) {
