@@ -2036,6 +2036,21 @@ class MediaCache {
     return 0;
   }
 
+  /// 仅使用有结束标志的点播清单，按实际保留的分片计时。
+  int vodDurationMs(String id) {
+    for (var depth = 0; depth < 4; depth++) {
+      final segments = _playlistSegs[id];
+      if (segments != null && segments.isNotEmpty) {
+        return (_playlistMemo[id]?.text.contains('#EXT-X-ENDLIST') ?? false)
+            ? segments.last.endMs : 0;
+      }
+      final child = _childOf[id];
+      if (child == null) break;
+      id = child;
+    }
+    return 0;
+  }
+
   List<_Seg>? _segsOf(String id) {
     var cur = id;
     for (var i = 0; i < 3; i++) {

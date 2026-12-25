@@ -169,6 +169,12 @@ class DandanplaySource implements DanmakuSource {
     throw DanmakuException('弹幕接口数据异常');
   }
 
+  Future<List<DanmakuSeries>> searchSeries(String title) async {
+    final data = await _get('/api/v2/search/episodes', {'anime': title.trim()});
+    return parseDanmakuSeries(data, (id) async =>
+        (await comments(id)).map((item) => item.toItem()).toList());
+  }
+
   Future<int?> matchEpisodeId(String animeTitle, double episode) async {
     if (!available || animeTitle.trim().isEmpty) return null;
     final j = await _get('/api/v2/search/episodes', {
@@ -256,6 +262,12 @@ class DanmakuApi {
   late final DandanplaySource _dandan;
   late final BilibiliDanmakuSource _bili;
   late final DanmuApiSource _agg;
+
+  Map<String, DanmakuSearch> get catalogs => {
+    if (_dandan.available) _dandan.displayName: _dandan.searchSeries,
+    _bili.displayName: _bili.searchSeries,
+    if (_agg.available) _agg.displayName: _agg.searchSeries,
+  };
 
   /// 是否已配置弹弹play（用于设置页提示）
   bool get configured => _dandan.available;

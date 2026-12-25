@@ -12,6 +12,11 @@ import 'package:flutter/services.dart';
 import 'package:webview_flutter/webview_flutter.dart' as wv;
 
 import '../api/danmaku_api.dart';
+import '../api/account/account_api.dart' show AccountApi, AccountException;
+import '../api/account/account_service.dart' show Account;
+import '../api/danmaku_feed.dart';
+import '../widgets/danmaku_panel.dart';
+import '../api/playback_input.dart';
 import '../api/danmaku_source.dart';
 import '../api/android_playback_notification.dart';
 import '../api/ios_system_playback.dart';
@@ -313,7 +318,7 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Duration _clampUserSeek(VideoHandle c, Duration rawTarget) {
-    final durMs = c.duration.inMilliseconds;
+    final durMs = PlaybackInput.durationMs(c.duration.inMilliseconds, _pendingDurationMs);
     if (durMs <= 0) {
       return rawTarget < Duration.zero ? Duration.zero : rawTarget;
     }
@@ -347,7 +352,20 @@ class _PlayerPageState extends State<PlayerPage> {
   /// 统一用户 seek：安全夹紧 + 目标位锁定防弹回 + 落位校验（被底层丢弃时自动补发一次）。
   void _performUserSeek(VideoHandle c, Duration rawTarget) {
     final generation = _switchGen;
+    if (!identical(_controller, c) || _disposed) return;
     final target = _clampUserSeek(c, rawTarget);
+    if (c.hasError) {
+      _userSeekRevision++;
+      _input?.cancelSeeks();
+      setState(() => _queuedSeekMs = target.inMilliseconds);
+      return;
+    }
+    _input?.cancelSeeks();
+    _resumeController = null;
+    _pendingResumeMs = 0;
+    _queuedSeekMs = null;
+    _autoNextTimer?.cancel();
+    _completedHandled = false;
     final startPosMs = c.position.inMilliseconds;
     final targetMs = target.inMilliseconds;
     PlaybackProbe.log('SEEK', 'user seek → ${targetMs}ms (from ${startPosMs}ms)');
@@ -356,7 +374,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final revision = _userSeekRevision;
     _pendingSeekVisualUntil = DateTime.now().add(const Duration(milliseconds: 2800));
     _pendingSeekVisualMs.value = targetMs;
-    if (c.initialized && !identical(_resumeController, c)) {
+    if (c.initialized) {
       _saveProgress(overridePositionMs: targetMs, force: true);
     }
     unawaited(_executeUserSeekWithVerify(
@@ -381,8 +399,16 @@ class _PlayerPageState extends State<PlayerPage> {
         identical(_controller, c) &&
         revision == _userSeekRevision &&
         !c.hasError;
+    if (!c.initialized || c.duration <= Duration.zero) {
+      await waitForPlaybackSignal(c, () {
+        if (!active()) return false;
+        return c.initialized && (c.duration > Duration.zero || c.position > Duration.zero)
+            ? true : null;
+      }, timeout: const Duration(seconds: 4));
+    }
+    if (!active()) return;
     try {
-      await c.seekTo(target).timeout(const Duration(seconds: 4));
+      await _input?.jump(target);
     } catch (e) {
       kLog('[播放] seek 异常（将校验是否需要补发）: $e');
     }
@@ -427,7 +453,7 @@ class _PlayerPageState extends State<PlayerPage> {
         },
         timeout: const Duration(milliseconds: 1800),
       );
-      if (landedAfterBuf || !active()) return;
+      if (landedAfterBuf || !active() || c.isBuffering) return;
     }
 
     final nowPosMs = c.position.inMilliseconds;
@@ -437,7 +463,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _pendingSeekVisualUntil = DateTime.now().add(const Duration(milliseconds: 2800));
       _pendingSeekVisualMs.value = targetMs;
       try {
-        await c.seekTo(target).timeout(const Duration(seconds: 4));
+        await _input?.jump(target);
       } catch (e) {
         kLog('[播放] 补发 seek 异常: $e');
       }
@@ -571,9 +597,22 @@ class _PlayerPageState extends State<PlayerPage> {
 
   // ── 手势（v1.5.0 · 对齐 Kazumi/主流追番交互）──
   /// 长按倍速：按住时的倍速（松开恢复原速）
-  static const double _longPressSpeed = 2.0;
-  double _speedBeforeLongPress = 1.0;
-  bool _longPressBoost = false;
+  PlaybackInput? _input;
+  int _holdRevision = 0;
+  bool get _longPressBoost => _input?.boosting ?? false;
+
+  void _retireInput() {
+    _holdRevision++;
+    _userSeekRevision++;
+    _input?.close();
+    _input = null;
+    _resumeController = null;
+    _resumingPositionMs = 0;
+    _seekDragging = false;
+    _timelineDragging = false;
+    _cancelKeySeek();
+    _clearPendingUserSeek();
+  }
 
   /// 滑屏 seek：拖动中标记 + 预览目标位置（松手才真正 seek）
   bool _seekDragging = false;
@@ -644,6 +683,153 @@ class _PlayerPageState extends State<PlayerPage> {
   // ── 弹幕（弹弹play）──
   /// 弹幕调度器（多源）。凭证在构造时从 Store 读取 —— 见 _makeDanmakuApi。
   late DanmakuApi _danmakuApi;
+
+  DanmakuFeed _feed = DanmakuFeed();
+  String? _manualDanmaku;
+  int _sourceRevision = 0;
+  bool _communityStarted = false;
+  bool _sendingDanmaku = false;
+  DanmakuItem? _justSent;
+  Timer? _sentTimer;
+
+  int get _episodeKey => (_epSort * 100).round();
+  String get _danmakuTitle => widget.subject.displayName.isNotEmpty
+      ? widget.subject.displayName : widget.subject.name;
+
+  void _resetDanmakuEpisode() {
+    _danmakuGeneration++;
+    _sourceRevision++;
+    _manualDanmaku = null;
+    _feed = DanmakuFeed();
+    _communityStarted = false;
+    _sentTimer?.cancel();
+    _justSent = null;
+    _danmakus = const [];
+    _danmakuKey = UniqueKey();
+    _danmakuLoadStarted = false;
+  }
+
+  bool _sameDanmakuEpisode(int generation) =>
+      mounted && !_disposed && generation == _danmakuGeneration;
+
+  Future<void> _readCommunity(int generation) async {
+    if (_communityStarted || widget.offline || widget.subject.id <= 0 || !_sameDanmakuEpisode(generation)) return;
+    _communityStarted = true;
+    final token = Account.instance.token;
+    final episode = _episodeKey;
+    int? before;
+    try {
+      // Use bounded pages and stop as soon as the episode changes.
+      for (var page = 0; page < 20; page++) {
+        final data = await AccountApi.instance.danmakuPage(
+            widget.subject.id, episode, token: token, before: before);
+        if (!_sameDanmakuEpisode(generation) || Account.instance.token != token) return;
+        final items = data['items'] as List;
+        for (final row in items.whereType<Map>()) {
+          _feed.add(row);
+        }
+        final next = data['before'];
+        if (items.isEmpty || next is! int || next <= 0 ||
+            (before != null && next >= before)) break;
+        before = next;
+      }
+    } catch (_) {
+      if (_sameDanmakuEpisode(generation)) _communityStarted = false;
+    } finally {
+      if (_sameDanmakuEpisode(generation) && Account.instance.token == token &&
+          _feed.hasPosts) {
+        _syncDanmakuClock(_controller);
+        setState(() => _danmakus = _feed.timeline());
+      }
+    }
+  }
+
+  Future<void> _postDanmaku(int generation, String text) async {
+    final token = Account.instance.token;
+    final c = _controlsPlayer;
+    if (token == null || token.isEmpty) {
+      throw const AccountException('AUTH', '请登录 K酱账号后发送弹幕');
+    }
+    if (widget.offline || !_sameDanmakuEpisode(generation) || c == null ||
+        !c.initialized || c.hasError || identical(_resumeController, c)) {
+      throw const AccountException('WAIT', '请等待当前视频就绪');
+    }
+    if (_sendingDanmaku) throw const AccountException('BUSY', '正在发送上一条弹幕');
+    _sendingDanmaku = true;
+    try {
+      final row = await AccountApi.instance.sendDanmaku(widget.subject.id,
+          _episodeKey, c.position.inMilliseconds, text, token);
+      if (!_sameDanmakuEpisode(generation)) return;
+      if (Account.instance.token != token) {
+        throw const AccountException('AUTH', '登录状态已变化，请重新打开弹幕面板');
+      }
+      final posted = _feed.add(row);
+      if (posted == null) throw const FormatException();
+      if (!_danmakuStyle.enabled) _toggleDanmaku();
+      _syncDanmakuClock(_controller);
+      _sentTimer?.cancel();
+      setState(() {
+        _justSent = posted;
+        _danmakus = _feed.timeline();
+      });
+      _sentTimer = Timer(const Duration(seconds: 4), () {
+        if (_sameDanmakuEpisode(generation)) setState(() => _justSent = null);
+      });
+    } finally {
+      _sendingDanmaku = false;
+    }
+  }
+
+  Future<void> _openDanmaku([DanmakuPanelTab tab = DanmakuPanelTab.settings]) async {
+    final generation = _danmakuGeneration;
+    final api = widget.offline ? null : _makeDanmakuApi();
+    final episode = _epSort == _epSort.round() ? _epSort.toStringAsFixed(0) : '$_epSort';
+    _uiTimer?.cancel();
+    _onLongPressEnd();
+    try {
+      await showGeneralDialog<void>(
+        context: context,
+        barrierDismissible: true,
+        barrierLabel: '关闭弹幕面板',
+        barrierColor: Colors.black26,
+        transitionDuration: const Duration(milliseconds: 170),
+        pageBuilder: (_, __, ___) => DanmakuPanel(
+          initialTab: tab, title: _danmakuTitle, episode: '第 $episode 集',
+          settings: Store.settings, catalogs: api?.catalogs ?? const {},
+          currentSource: _manualDanmaku, canSend: Account.instance.loggedIn,
+          isCurrent: () => _sameDanmakuEpisode(generation),
+          onSend: (text) => _postDanmaku(generation, text),
+          onSource: (label, items) {
+            if (!_sameDanmakuEpisode(generation)) return;
+            _sourceRevision++;
+            _syncDanmakuClock(_controller);
+            setState(() {
+              _manualDanmaku = label;
+              _danmakuLoadStarted = label != null;
+              _danmakuStyle = _danmakuStyle.copyWith(enabled: true);
+              if (label != null) {
+                _feed.external = items;
+                _danmakus = _feed.timeline();
+                _danmakuKey = UniqueKey();
+              }
+            });
+            if (label == null) {
+              unawaited(_loadDanmaku(force: true));
+            } else {
+              unawaited(_readCommunity(generation));
+              _showHint('弹幕已切换 · ${items.length} 条');
+            }
+          },
+        ),
+      );
+    } finally {
+      api?.dispose();
+      if (mounted && !_disposed && _showUi) _autoHideUi();
+    }
+  }
+
+
+
   /// 弹幕条目（统一类型，来自 B站 或 弹弹play）
   List<DanmakuItem> _danmakus = const [];
 
@@ -910,7 +1096,7 @@ class _PlayerPageState extends State<PlayerPage> {
             ? c.position : Duration(milliseconds: saved);
         if (position <= Duration.zero || (c.duration > Duration.zero && position >= c.duration)) return;
         _markSeek();
-        await c.seekTo(position);
+        if (identical(_controller, c)) await _input?.jump(position);
       },
       play: c.play,
       restart: () => unawaited(_onPlaybackError('返回前台后播放进度停止', c, generation)),
@@ -935,7 +1121,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final on = !_danmakuStyle.enabled;
     if (on) {
       if (_isMobile) _syncDanmakuClock(_controller);
-      if (_danmakus.isEmpty && !_danmakuLoadStarted && !widget.offline) {
+      if (!widget.offline) {
         unawaited(_loadDanmaku(force: true));
       }
     }
@@ -1296,9 +1482,7 @@ class _PlayerPageState extends State<PlayerPage> {
       return;
     }
     if (command == 'seek' && positionMs != null) {
-      _markSeek(user: true);
-      await controller.seekTo(Duration(milliseconds:
-          positionMs.clamp(0, controller.duration.inMilliseconds).toInt()));
+      _performUserSeek(controller, Duration(milliseconds: positionMs));
       if (identical(_controller, controller)) _syncIosSystemPlayback(controller);
       return;
     }
@@ -1476,7 +1660,7 @@ class _PlayerPageState extends State<PlayerPage> {
         _saveProgress();
         final duration = _controller?.duration.inMilliseconds ?? 0;
         if (duration > 0) _pendingDurationMs = duration;
-        _pendingResumeMs = _switchPositionMs;
+        _pendingResumeMs = _controller == null ? _switchPositionMs : _recoveryPosition(_controller!);
       }
       final generation = ++_switchGen;
       _autoRetried = false;
@@ -1986,12 +2170,13 @@ class _PlayerPageState extends State<PlayerPage> {
     _playbackErrorTimer?.cancel();
     _resumeOnReturn = false;
     _saveProgress();
-    if (_isMobile) {
+    _retireInput();
+    if (_isMobile || _isWindows) {
       if (_epSort == epSort) {
         final duration = _controller?.duration.inMilliseconds ?? 0;
         if (duration > 0) _pendingDurationMs = duration;
       } else {
-        _pendingDurationMs = 0;
+        _pendingDurationMs = Store.history.entryOf(widget.subject.id, epSort)?.durationMs ?? 0;
         _queuedSeekMs = null;
       }
     }
@@ -2067,17 +2252,14 @@ class _PlayerPageState extends State<PlayerPage> {
         _switchedLines = lines;
         _lineIndex = alternative.lineIndex.clamp(0, lines.length - 1);
       }
+      if (_epSort != epSort) _resetDanmakuEpisode();
       _epSort = epSort;
       _webviewFullscreen = false;
       _manualUrl = null;
       _autoRetried = false; // 换源/换集后允许新的一轮自动重试
       _sameSourceRetry.reset();
       _retryWithNative = null;
-      _danmakuGeneration++; // 旧请求返回时不允许污染新一集
-      _danmakus = const []; // 换源/换集后重新拉弹幕
       _syncDanmakuClock(null);
-      _danmakuKey = UniqueKey();
-      _danmakuLoadStarted = false; // 允许新的一集重新加载
     });
     if (cleanup != null) await cleanup;
   }
@@ -2304,6 +2486,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _playbackNotification?.suspend();
       _iosSystemPlayback?.suspend();
       final old = _controller;
+      _retireInput();
       _controller = null;
       try {
         await old!.dispose();
@@ -2441,10 +2624,8 @@ class _PlayerPageState extends State<PlayerPage> {
       await _disposePlayer(controller);
       return false;
     }
-    final resumeMs = _queuedSeekMs ??
-        (_pendingResumeMs > 0 ? _pendingResumeMs : _initialPositionMs);
-    if (!_isCurrent(gen)) return false;
     _controller = controller;
+    _input = PlaybackInput(changeRate: controller.setSpeed, seek: controller.seekTo);
     _srAppliedMode = SuperResolutionMode.off;
     if (_isMobile) {
       _playbackRequested = true;
@@ -2566,21 +2747,22 @@ class _PlayerPageState extends State<PlayerPage> {
     // 【v1.9.1】原先这里还会叠加规则里写死的前贴广告时长（DM84 的 16s），
     // 无条件把起播位置推到 16 秒，导致每集正片开头被吞。现已移除，
     // 仅保留用户自己的续播位置。
-    final deferredSeekMs = resumeMs;
+    final queued = _queuedSeekMs;
+    final resumeMs = queued == null
+        ? (_pendingResumeMs > 0 ? _pendingResumeMs : _initialPositionMs)
+        : _clampUserSeek(controller, Duration(milliseconds: queued)).inMilliseconds;
     _queuedSeekMs = null;
     _pendingResumeMs = 0;
     if (adTraceId != null) {
       PlaybackProbe.log('AD_START', 'run=$adTraceId resumeMs=$resumeMs');
     }
-    if (deferredSeekMs > (_isMobile ? 0 : 1000)) {
+    if (resumeMs > 0) {
       // 【v2.1.16】起播阶段的 seek 可能被 mpv 丢掉（此时 demuxer 还没就绪，
       // 尤其经过本地缓存代理后首次打开更慢）。实测：日志打了「续播 → 152s」，
-      // 实际却从 0 开始播。这里改成「seek 后校验 + 最多补两次」。
-      if (_isMobile) {
-        _resumeController = controller;
-        _resumingPositionMs = deferredSeekMs;
-      }
-      unawaited(_resumeTo(controller, deferredSeekMs).whenComplete(() {
+      // 实际却从 0 开始播。先等就绪，再校验落点，最多补发一次。
+      _resumeController = controller;
+      _resumingPositionMs = resumeMs;
+      unawaited(_resumeTo(controller, resumeMs).whenComplete(() {
         if (identical(_resumeController, controller)) {
           _resumeController = null;
           if (_isCurrent(gen) && identical(_controller, controller)) _saveProgress();
@@ -2636,7 +2818,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final speed = Store.settings.playbackSpeed;
     if (speed != 1.0) {
       try {
-        await c.setSpeed(speed).timeout(const Duration(seconds: 2));
+        if (identical(_controller, c)) await _input?.setRate(speed);
       } catch (_) {}
     }
   }
@@ -2688,6 +2870,8 @@ class _PlayerPageState extends State<PlayerPage> {
       if (!_isCurrent(generation) || !identical(_controller, controller)) return;
       // 记录位置，供「断流重试」续播
       final lm = controller.position.inMilliseconds;
+      _input?.notePosition(lm, playing: controller.isPlaying &&
+          !controller.isBuffering && !controller.hasError && !controller.isCompleted);
       if (lm > 0 && !controller.hasError) _lastKnownPosMs = lm;
       final durMs = controller.duration.inMilliseconds;
       if (durMs > 0 && durMs != _pendingDurationMs && !controller.hasError) {
@@ -2782,10 +2966,21 @@ class _PlayerPageState extends State<PlayerPage> {
           });
         }
       } else if (_errorReported) {
-        // A transient error must not mask all later interruptions.
+        // mpv 可能在重试计时器到期前自行恢复。消费这段时间内的最后一次拖动。
         _playbackErrorTimer?.cancel();
         _errorReported = false;
         _error = null;
+        final queued = _queuedSeekMs;
+        final revision = _userSeekRevision;
+        if (queued != null) {
+          scheduleMicrotask(() {
+            if (_isCurrent(generation) && identical(_controlsPlayer, controller) &&
+                _userSeekRevision == revision && _queuedSeekMs == queued &&
+                !controller.hasError) {
+              _performUserSeek(controller, Duration(milliseconds: queued));
+            }
+          });
+        }
       }
       if (controller.isCompleted && !controller.hasError) _onCompleted(controller, generation);
     });
@@ -2857,53 +3052,41 @@ class _PlayerPageState extends State<PlayerPage> {
     bool stillActive() => _isCurrent(generation) &&
         identical(_controller, c) && !c.hasError &&
         revision == _userSeekRevision;
-    // 【v2.1.16】先等播放器真的就绪（mp4 要跳到尾部取 moov，实测 3~4 秒）；
-    // 在此之前发的 seek 会被 mpv 丢掉 —— 这就是「续播没落位」的原因。
-    if (_isMobile) {
-      final canSeek = await waitForPlaybackSignal(
-        c,
-        () {
-          if (!stillActive() || c.isCompleted) return false;
-          final reported = c.duration.inMilliseconds;
-          final duration = reported > 0 ? reported : _pendingDurationMs;
-          if (duration > 0 && resumeMs >= duration) return false;
-          if (c.initialized && duration > 0 && c.width > 0 && c.height > 0) return true;
-          if (duration <= 0 && c.position > Duration.zero) return false;
-          return null;
-        },
-        timeout: const Duration(seconds: 12),
-      );
-      if (!canSeek) return;
-    } else {
-      final readyBy = DateTime.now().add(const Duration(seconds: 12));
-      while (!c.initialized && c.position == Duration.zero && DateTime.now().isBefore(readyBy)) {
-        if (!stillActive()) return;
-        await Future<void>.delayed(const Duration(milliseconds: 400));
-      }
-    }
-    for (var attempt = 0; attempt < 3; attempt++) {
+    final canSeek = await waitForPlaybackSignal(
+      c,
+      () {
+        if (!stillActive() || c.isCompleted) return false;
+        final duration = PlaybackInput.durationMs(c.duration.inMilliseconds, _pendingDurationMs);
+        if (duration > 0 && resumeMs >= duration) return false;
+        if (c.initialized && (c.duration > Duration.zero || c.position > Duration.zero)) {
+          return true;
+        }
+        return null;
+      },
+      timeout: const Duration(seconds: 12),
+    );
+    if (!canSeek || !stillActive()) return;
+    final from = c.position.inMilliseconds;
+    for (var attempt = 0; attempt < 2; attempt++) {
       if (!stillActive()) return;
+      if ((c.position.inMilliseconds - resumeMs).abs() <= 500) return;
       try {
         _markSeek();
-        final seek = c.seekTo(target);
-        await (_isMobile ? seek.timeout(const Duration(seconds: 2)) : seek);
-        kLog('[播放] 续播 → ${(resumeMs / 1000).toStringAsFixed(1)}s'
-            '${attempt > 0 ? "（第 ${attempt + 1} 次尝试）" : ""}');
+        await _input?.jump(target);
       } catch (_) {}
-      if (_isMobile) {
-        final landed = await waitForPlaybackSignal(
-          c,
-          () {
-            if (!stillActive()) return false;
-            return c.position >= target ? true : null;
-          },
-          timeout: const Duration(milliseconds: 1440),
-        );
-        if (landed || !stillActive()) return;
-      } else {
-        await Future<void>.delayed(const Duration(milliseconds: 1800));
-        if (!stillActive() || c.position.inMilliseconds >= resumeMs - 4000) return;
-      }
+      if (!stillActive()) return;
+      final landed = await waitForPlaybackSignal(
+        c,
+        () {
+          if (!stillActive()) return false;
+          final pos = c.position.inMilliseconds;
+          return (pos - resumeMs).abs() <= 1500 ||
+              (from < resumeMs && pos >= resumeMs) ? true : null;
+        },
+        timeout: const Duration(milliseconds: 2400),
+      );
+      if (landed || !stillActive() || c.isBuffering ||
+          (c.position.inMilliseconds - from).abs() > 6000) return;
     }
     kLog('[播放] 续播未落位（当前 ${c.position.inSeconds}s），继续正常播放');
   }
@@ -2913,9 +3096,11 @@ class _PlayerPageState extends State<PlayerPage> {
   /// 【原则】弹幕是附加功能：任何失败都只记日志 + 给个轻提示，
   /// **绝不影响视频播放**（不抛异常、不阻塞起播、不改播放状态）。
   Future<void> _loadDanmaku({bool force = false}) async {
-    if (widget.offline) return;
-    if (_danmakuLoadStarted) return;
+    if (widget.offline || _disposed || !mounted) return;
     if (!force && !Store.settings.danmakuEnabled && !_danmakuStyle.enabled) return;
+    unawaited(_readCommunity(_danmakuGeneration));
+    if (_danmakuLoadStarted) return;
+    final sourceRevision = ++_sourceRevision;
     _danmakuLoadStarted = true;
     final title = widget.subject.displayName.isNotEmpty
         ? widget.subject.displayName
@@ -2924,21 +3109,21 @@ class _PlayerPageState extends State<PlayerPage> {
     final generation = _danmakuGeneration;
     try {
       _danmakuApi.dispose();
-      _danmakus = const [];
       final api = _makeDanmakuApi();
       _danmakuApi = api;
       final list = await api.fetchAll(
         title,
         episodeSort,
         onNotice: (msg) {
-          if (mounted && generation == _danmakuGeneration) _showHint(msg);
+          if (_sameDanmakuEpisode(generation) && sourceRevision == _sourceRevision && !_feed.hasPosts) _showHint(msg);
         },
       );
-      if (!mounted || generation != _danmakuGeneration) return;
+      if (!_sameDanmakuEpisode(generation) || sourceRevision != _sourceRevision) return;
       // 网络返回时从真实播放位置开始，不从 0 毫秒补发整集弹幕。
       _syncDanmakuClock(_controller);
       setState(() {
-        _danmakus = list;
+        _feed.external = list;
+        _danmakus = _feed.timeline();
         _danmakuKey = UniqueKey();
       });
       kLog('[弹幕] 已加载 ${list.length} 条（$title 第${episodeSort.toStringAsFixed(0)}集）'
@@ -2963,8 +3148,8 @@ class _PlayerPageState extends State<PlayerPage> {
     _playbackErrorTimer?.cancel();
     _resumeOnReturn = false;
     final old = _controller;
+    _retireInput();
     _controller = null;
-    _resumeController = null;
     _playbackRequested = false;
     _completedHandled = false;
     _errorReported = false;
@@ -2981,6 +3166,16 @@ class _PlayerPageState extends State<PlayerPage> {
     if (old != null) await _disposePlayer(old);
   }
 
+  int _recoveryPosition(VideoHandle c) => PlaybackInput.recoveryTarget(
+    queued: _queuedSeekMs,
+    pending: (_pendingSeekVisualUntil?.isAfter(DateTime.now()) ?? false)
+        ? _pendingSeekVisualMs.value : null,
+    resuming: identical(_resumeController, c) ? _resumingPositionMs
+        : _pendingResumeMs > 0 ? _pendingResumeMs : null,
+    reported: c.position.inMilliseconds,
+    lastGood: _lastKnownPosMs,
+  );
+
   Future<void> _onPlaybackError(
       String msg, VideoHandle failed, int failedGeneration, {
       bool endedEarly = false,
@@ -2994,38 +3189,29 @@ class _PlayerPageState extends State<PlayerPage> {
     MediaCache.instance.invalidatePlaylist(_cacheHandle?.playlistId);
 
     final lastPos = failed.position.inMilliseconds;
-    final minimum = _isMobile ? 0 : 3000;
-    final fallback = lastPos > minimum ? lastPos
-        : identical(_resumeController, failed) ? _resumingPositionMs : _lastKnownPosMs;
-    if (_pendingResumeMs == 0 && fallback > minimum) _pendingResumeMs = fallback;
-    if (_isMobile) {
-      final duration = failed.duration.inMilliseconds;
-      if (duration > 0) _pendingDurationMs = duration;
-      if (lastPos > 0) _saveProgress();
+    final target = _recoveryPosition(failed);
+    _pendingResumeMs = target;
+    _queuedSeekMs = target;
+    _pendingDurationMs = PlaybackInput.durationMs(
+        failed.duration.inMilliseconds, _pendingDurationMs);
+    if (target > 0) _saveProgress(overridePositionMs: target);
+    final generation = ++_switchGen;
+    // 只有首次起播完全没有输出才尝试更换内核。断流后保持原来的音频链路。
+    if (_isMobile && !_sameSourceRetry.used && !_iosAirPlay &&
+        Platform.environment['KCHAN_FORCE_FVP'] != '1' &&
+        lastPos <= 0 && _lastKnownPosMs <= 0 && !failed.hasVideoOutput) {
+      _retryWithNative = failed is MediaKitHandle ? true : (mediaKitReady ? false : null);
     }
-    final generation = _isMobile ? ++_switchGen : failedGeneration;
-    if (_isMobile) {
-      if (!_sameSourceRetry.used && !_iosAirPlay &&
-          Platform.environment['KCHAN_FORCE_FVP'] != '1' &&
-          (lastPos <= 0 || !failed.hasVideoOutput)) {
-        _retryWithNative = failed is MediaKitHandle ? true : (mediaKitReady ? false : null);
-      }
-      setState(() {
-        _stage = _Stage.resolving;
-        _statusText = '播放中断，正在恢复…';
-      });
-      await _releaseMobilePlayer();
-    } else {
-      _playbackNotification?.suspend();
-      _iosSystemPlayback?.suspend();
-      _controller = null;
-      await _disposePlayer(failed);
-    }
+    setState(() {
+      _stage = _Stage.resolving;
+      _statusText = '播放中断，正在恢复…';
+    });
+    await _releaseMobilePlayer();
     if (!_isCurrent(generation)) return;
     final rule = _rule;
     final page = _pageUrl;
     final local = widget.offline ||
-        (_isMobile && (rule == null || page == null) && mediaUrlIsFresh(_currentInfo?.expiresAtMs))
+        ((rule == null || page == null) && mediaUrlIsFresh(_currentInfo?.expiresAtMs))
         ? _currentInfo : null;
     if (((rule != null && page != null) || local != null) &&
         _sameSourceRetry.consume()) {
@@ -3098,7 +3284,7 @@ class _PlayerPageState extends State<PlayerPage> {
         final life = _lifecycle.state;
         final seeking = _lastSeekAt != null &&
             DateTime.now().difference(_lastSeekAt!) < const Duration(seconds: 4);
-        final active = _playbackRequested && !_recovering && !_seekDragging &&
+        final active = _playbackRequested && !_recovering && !_seekDragging && !_timelineDragging &&
             !_srSwitching && !identical(_resumeController, c) &&
             !seeking && !c.hasError && !c.isCompleted &&
             (life == null || life == AppLifecycleState.resumed);
@@ -3271,8 +3457,8 @@ class _PlayerPageState extends State<PlayerPage> {
         return;
       }
       _recoverCount++;
-      final resume = c.position;
-      final wasPlaying = c.isPlaying;
+      final resume = Duration(milliseconds: _recoveryPosition(c));
+      _queuedSeekMs = resume.inMilliseconds;
       kLog('[看门狗] 重建播放器（第 $_recoverCount 次），从 ${resume.inSeconds}s 继续');
       setState(() => _statusText = '画面异常，正在恢复…');
       final started = await _startPlayback(PlayInfo(
@@ -3280,20 +3466,8 @@ class _PlayerPageState extends State<PlayerPage> {
         type: _currentPlayType,
         headers: _currentPlayHeaders,
       ));
-      if (_episodeAware && (!started || !_isCurrent(generation))) return;
-      // 恢复到原进度
-      final nc = _controller;
-      if (nc != null && resume > const Duration(seconds: 2)) {
-        try {
-          _markSeek();
-      await nc.seekTo(resume);
-        } catch (_) {}
-      }
-      if (nc != null && wasPlaying) {
-        try {
-          await nc.play();
-        } catch (_) {}
-      }
+      // _startPlayback 已统一续播。再次 seek/play 会打断重载后的音频。
+      if (!started || !_isCurrent(generation)) return;
       kLog('[看门狗] 重建完成');
     } catch (e) {
       if (_isCurrent(generation) && _controller == null) {
@@ -3543,7 +3717,15 @@ class _PlayerPageState extends State<PlayerPage> {
       final ranges = <({int startMs, int endMs})>[];
       // ① 磁盘缓存（我们自己的分片缓存，跨播放器实例有效）
       final id = _cacheHandle?.playlistId;
-      if (id != null) ranges.addAll(MediaCache.instance.cachedRanges(id));
+      if (id != null) {
+        ranges.addAll(MediaCache.instance.cachedRanges(id));
+        if (c.duration <= Duration.zero && _pendingDurationMs <= 0) {
+          final duration = MediaCache.instance.vodDurationMs(id);
+          if (duration > 0 && mounted && !_disposed && identical(c, _controller)) {
+            setState(() => _pendingDurationMs = duration);
+          }
+        }
+      }
       // ①-b mp4：按「已缓存字节 / 总字节」折算成时间轴上的前缀区间
       final fk = _cacheHandle?.fileCacheKey;
       if (fk != null) {
@@ -3882,19 +4064,37 @@ class _PlayerPageState extends State<PlayerPage> {
   // ── 手势处理（v1.5.0）──
 
   /// 长按开始：提速到 2×（Kazumi 同款，松手恢复原速）
-  void _onLongPressStart() {
-    final c = _controller;
-    if (c == null || !c.initialized) return;
-    _speedBeforeLongPress = c.speed;
-    if (_speedBeforeLongPress == _longPressSpeed) return; // 已是 2× 就不折腾
-    setState(() => _longPressBoost = true);
-    c.setSpeed(_longPressSpeed);
+  Future<void> _onLongPressStart() async {
+    final c = _controlsPlayer;
+    final input = _input;
+    if (c == null || input == null || !c.initialized || c.hasError ||
+        c.isCompleted || input.boosting) return;
+    final revision = ++_holdRevision;
+    bool active() => mounted && !_disposed && revision == _holdRevision &&
+        identical(_input, input) && identical(_controlsPlayer, c) && !c.hasError;
+    // 重载后的定位与解码器预缓冲结束前，松手即可撤销这次提速。
+    final grace = Stopwatch()..start();
+    while (active() && (identical(_resumeController, c) || c.isBuffering ||
+        (c.isPlaying && !input.hasProgress && grace.elapsedMilliseconds < 700))) {
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+    }
+    if (!active() || c.isCompleted) return;
+    _markSeek();
+    final job = input.boost(c.speed);
+    setState(() {});
+    try {
+      await job;
+    } catch (_) {
+      if (active()) _onLongPressEnd();
+    }
   }
 
   void _onLongPressEnd() {
+    _holdRevision++;
     if (!_longPressBoost) return;
-    setState(() => _longPressBoost = false);
-    _controller?.setSpeed(_speedBeforeLongPress);
+    _markSeek();
+    unawaited(_input!.release().catchError((Object _) {}));
+    if (mounted && !_disposed) setState(() {});
   }
 
   /// 滑屏 seek：开始拖动时记录基准位置
@@ -4126,7 +4326,7 @@ class _PlayerPageState extends State<PlayerPage> {
       if (!await next.setSuperResolution(mode)) throw StateError('着色器加载失败');
       if (!current()) return;
       next.setVolume(_volume);
-      await next.setSpeed(previous.speed);
+      await next.setSpeed(_input?.restoreRate ?? previous.speed);
       if (!current()) return;
 
       final wasPlaying = !previous.isCompleted &&
@@ -4157,7 +4357,9 @@ class _PlayerPageState extends State<PlayerPage> {
       _markSeek();
       if (_isIos) _resetSrDropSamples();
       setState(() {
+        _retireInput();
         _controller = next;
+        _input = PlaybackInput(changeRate: next.setSpeed, seek: next.seekTo);
         _srMode = mode;
         _srAppliedMode = mode;
         _playbackRequested = shouldPlay;
@@ -4405,7 +4607,8 @@ class _PlayerPageState extends State<PlayerPage> {
     // 打一个 seek 豁免时间戳，避免看门狗把「刚切 2 倍速」误判成黑屏重建。
     _markSeek();
     try {
-      await _controller?.setSpeed(v);
+      _onLongPressEnd();
+      await _input?.setRate(v);
     } catch (e) {
       kLog('[播放] 设置倍速失败（忽略）: $e');
     }
@@ -4723,10 +4926,12 @@ class _PlayerPageState extends State<PlayerPage> {
 
     _controller?.dispose();
     _danmakuGeneration++;
+    _sentTimer?.cancel();
     _danmakuApi.dispose();
     if (_isMobile) Store.settings.removeListener(_onDanmakuPreferencesChanged);
     _danmakuClock.dispose();
     _iosBuffering.dispose();
+    _input?.close();
     _pendingSeekVisualMs.dispose();
     // 【v2.1.16】缓存区间轮询与通知器
     _rangeTimer?.cancel();
@@ -4759,6 +4964,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
     if (stacked) {
       return Scaffold(
+        resizeToAvoidBottomInset: false,
         backgroundColor: Theme.of(context).colorScheme.surface,
         body: SafeArea(
           top: false,
@@ -4823,6 +5029,7 @@ class _PlayerPageState extends State<PlayerPage> {
         if (!didPop && _landscape) _toggleOrientation();
       },
       child: Scaffold(
+      resizeToAvoidBottomInset: false,
       backgroundColor: Colors.black,
       body: useIosPresentation ? video : SafeArea(
         top: false,
@@ -4943,6 +5150,11 @@ class _PlayerPageState extends State<PlayerPage> {
                             _toggleDanmaku,
                             label: '弹幕',
                           ),
+                          _miniBtn(Icons.tune_rounded, _openDanmaku, label: '弹幕设置'),
+                          if (!widget.offline)
+                            _miniBtn(Icons.edit_outlined,
+                                c == null ? null : () => _openDanmaku(DanmakuPanelTab.send),
+                                label: '发弹幕'),
                           const Spacer(),
                           if (_isIos)
                             _miniBtn(
@@ -5334,7 +5546,11 @@ class _PlayerPageState extends State<PlayerPage> {
           onHorizontalDragUpdate:
               _locked ? null : (d) => _onSeekDragUpdate(d.delta.dx, screenW),
           onHorizontalDragEnd: _locked ? null : (_) => _onSeekDragEnd(),
-          onHorizontalDragCancel: _locked ? null : _onSeekDragEnd,
+          onHorizontalDragCancel: _locked ? null : () {
+            if (!_seekDragging) return;
+            setState(() => _seekDragging = false);
+            _autoHideUi();
+          },
           // 右侧竖向拖动调音量
           onVerticalDragStart: _locked
               ? null
@@ -5383,10 +5599,36 @@ class _PlayerPageState extends State<PlayerPage> {
                         builder: (_, clock, __) => DanmakuLayer(
                           key: _danmakuKey,
                           entries: _danmakus,
+                          justSent: _justSent,
                           positionMs: clock.positionMs,
                           style: _danmakuStyle,
                           playing: clock.playing,
                           playbackSpeed: clock.speed,
+                        ),
+                      ),
+                    ),
+                  if (_justSent != null && _danmakuStyle.enabled)
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        child: Align(
+                          alignment: const Alignment(0, -.38),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 16),
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: Colors.black54,
+                                border: Border.all(color: Colors.white),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                child: Text(_justSent!.text, maxLines: 3,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(color: Colors.white,
+                                    fontSize: _danmakuStyle.fontSize.clamp(12, 24))),
+                              ),
+                            ),
+                          ),
                         ),
                       ),
                     ),
@@ -6076,34 +6318,40 @@ class _PlayerPageState extends State<PlayerPage> {
       builder: (context, _) {
         final mediaDuration = c?.duration ?? Duration.zero;
         final hasMediaDuration = mediaDuration > Duration.zero;
-        final position = _queuedSeekMs != null || !hasMediaDuration
+        final position = _queuedSeekMs != null || c == null
             ? Duration(milliseconds: _switchPositionMs)
-            : _displayPositionForTimeline(c!);
-        return PlayerTimeline(
-          key: ValueKey(generation),
-          position: position,
-          duration: hasMediaDuration
-              ? mediaDuration
-              : Duration(milliseconds: _pendingDurationMs),
-          ranges: hasMediaDuration ? _cachedRanges.value : const [],
-          onDragStart: () {
-            _timelineDragging = true;
-            _clearPendingUserSeek();
-            _uiTimer?.cancel();
-          },
-          onDragEnd: () {
-            _timelineDragging = false;
-            _autoHideUi();
-          },
-          onSeek: c != null && !hasMediaDuration ? null : (target) {
-            if (!_isCurrent(generation)) return;
-            final current = _controlsPlayer;
-            if (current != null && current.duration > Duration.zero) {
-              _performUserSeek(current, target);
-            } else {
-              setState(() => _queuedSeekMs = target.inMilliseconds);
-            }
-          },
+            : _displayPositionForTimeline(c);
+        return Listener(
+          onPointerDown: (_) => _uiTimer?.cancel(),
+          onPointerCancel: (_) => _autoHideUi(),
+          onPointerUp: (_) => _autoHideUi(),
+          child: PlayerTimeline(
+            key: ValueKey(generation),
+            position: position,
+            duration: Duration(milliseconds: PlaybackInput.durationMs(
+                mediaDuration.inMilliseconds, _pendingDurationMs)),
+            ranges: hasMediaDuration ? _cachedRanges.value : const [],
+            onDragStart: () {
+              if (!_isCurrent(generation)) return;
+              _timelineDragging = true;
+              _clearPendingUserSeek();
+              _uiTimer?.cancel();
+            },
+            onDragEnd: () {
+              if (!_isCurrent(generation)) return;
+              _timelineDragging = false;
+              _autoHideUi();
+            },
+            onSeek: (target) {
+              if (!_isCurrent(generation)) return;
+              final current = _controlsPlayer;
+              if (current != null) {
+                _performUserSeek(current, target);
+              } else {
+                setState(() => _queuedSeekMs = target.inMilliseconds);
+              }
+            },
+          ),
         );
       },
     );
@@ -6159,8 +6407,7 @@ class _PlayerPageState extends State<PlayerPage> {
                 icon: _playerIcon('rewind-10-seconds-forward', Icons.forward_10, 24),
                 tooltip: '快进 10 秒 (→)',
               ),
-              if (useMobilePresentation || _danmakus.isNotEmpty)
-                IconButton(
+              IconButton(
                   onPressed: _toggleDanmaku,
                   icon: Icon(
                     _danmakuStyle.enabled ? Icons.subtitles : Icons.subtitles_off_outlined,
@@ -6168,6 +6415,17 @@ class _PlayerPageState extends State<PlayerPage> {
                     size: 22,
                   ),
                   tooltip: _danmakuStyle.enabled ? '关闭弹幕' : '打开弹幕',
+                ),
+              IconButton(
+                onPressed: _openDanmaku,
+                icon: const Icon(Icons.tune_rounded, color: Colors.white, size: 22),
+                tooltip: '弹幕设置',
+              ),
+              if (!widget.offline)
+                IconButton(
+                  onPressed: c == null ? null : () => _openDanmaku(DanmakuPanelTab.send),
+                  icon: const Icon(Icons.edit_outlined, color: Colors.white, size: 21),
+                  tooltip: '发弹幕',
                 ),
             ];
             final options = <Widget>[
@@ -6251,7 +6509,6 @@ class _PlayerPageState extends State<PlayerPage> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 _playerTimeline(),
-                if (useMobilePresentation)
                   LayoutBuilder(
                     builder: (context, bounds) => SingleChildScrollView(
                       scrollDirection: Axis.horizontal,
@@ -6267,9 +6524,7 @@ class _PlayerPageState extends State<PlayerPage> {
                         ),
                       ),
                     ),
-                  )
-                else
-                  Row(children: [...transport, const Spacer(), ...options]),
+                  ),
               ],
             );
           },

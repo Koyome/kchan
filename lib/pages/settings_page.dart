@@ -874,6 +874,8 @@ class _SettingsPageState extends State<SettingsPage> {
                       onTap: () => showLicensePage(
                         context: context,
                         applicationName: 'K酱',
+                        applicationVersion: kAppVersion,
+                        applicationLegalese: 'Copyright (C) 2026 Koyome · GNU GPL v3.0',
                         useRootNavigator: true,
                       ),
                     ),

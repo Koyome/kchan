@@ -7,6 +7,7 @@ library;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' show Random;
 
 import 'package:flutter/foundation.dart' show ValueNotifier, visibleForTesting;
 import 'package:http/http.dart' as http;
@@ -445,6 +446,26 @@ class AccountApi {
     activeHost.value = null;
     throw lastNetworkErr ??
         const AccountException('NETWORK', '连不上账号服务，请检查网络后重试');
+  }
+
+  Future<Map<String, dynamic>> danmakuPage(
+    int subjectId, int episodeKey, {String? token, int? before}
+  ) => _json('GET', '/danmaku?subjectId=$subjectId&episodeKey=$episodeKey'
+      '${before == null ? "" : "&before=$before"}',
+      token: token, timeout: const Duration(seconds: 8));
+
+  Future<Map<String, dynamic>> sendDanmaku(
+    int subjectId, int episodeKey, int timeMs, String text, String token,
+  ) async {
+    final random = Random.secure();
+    // 两个账号域名之间重试必须使用同一个请求标识。
+    final nonce = List.generate(16, (_) =>
+        random.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
+    final data = await _json('POST', '/danmaku', token: token, body: {
+      'subjectId': subjectId, 'episodeKey': episodeKey,
+      'timeMs': timeMs, 'text': text, 'nonce': nonce,
+    });
+    return data['item'] as Map<String, dynamic>;
   }
 
   /* ───────── 认证 ───────── */

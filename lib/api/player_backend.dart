@@ -543,7 +543,8 @@ class MediaKitHandle extends ChangeNotifier implements VideoHandle {
       }),
       _player.stream.duration.listen((v) {
         if (_disposed) return;
-        _duration = v;
+        // 每个实例只播放一个媒体。换缓冲区时的零值不能抹掉已知时长。
+        if (v > Duration.zero) _duration = v;
         if (!_initialized && v > Duration.zero) _initialized = true;
         notifyListeners();
       }),

@@ -199,7 +199,7 @@ dart run tool/verify_playback.dart
 - 本项目**不提供、不存储、不代理任何视频内容**，只按用户配置的规则
   聚合第三方站点的**公开**播放地址；可用性取决于那些站点本身。
 - 所有媒体内容的版权归各自权利人所有。
-- 本项目仅供**个人学习与技术交流**使用，请勿用于商业用途。
+- 本项目按 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 开源；使用、修改或再分发本项目源码与发行包须遵守该许可证条款，并请遵守当地法律法规与相关站点的使用条款。
 - 收藏 / 进度 / 历史 / 设置全部保存在本机，不收集任何个人信息。
 
 ---
@@ -220,4 +220,8 @@ dart run tool/verify_playback.dart
 
 ## 许可证
 
-[MIT](LICENSE) © 2026 Koyome
+Copyright (C) 2026 Koyome. 本项目采用 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 开源许可。
+
+### 第三方组件
+
+本项目使用了若干开源组件，并在实现上参考了同领域的优秀项目。它们的许可证与版权归各自作者所有，逐项说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

@@ -65,7 +65,10 @@ class DanmakuItem {
   /// 来源标识（'bilibili' / 'dandanplay'），便于日志与调试
   final String source;
 
+  final bool selfSend;
+
   const DanmakuItem({
+    this.selfSend = false,
     required this.timeMs,
     required this.text,
     required this.mode,
@@ -73,6 +76,43 @@ class DanmakuItem {
     this.source = '',
   });
 }
+
+typedef DanmakuSearch = Future<List<DanmakuSeries>> Function(String title);
+
+class DanmakuSeries {
+  const DanmakuSeries(this.title, this.episodes);
+  final String title;
+  final Future<List<DanmakuEpisode>> Function() episodes;
+}
+
+class DanmakuEpisode {
+  const DanmakuEpisode(this.title, this.load);
+  final String title;
+  final Future<List<DanmakuItem>> Function() load;
+}
+
+// 弹弹play 与兼容的聚合服务均返回原始 episodeId，特别篇不能按下标换算。
+List<DanmakuSeries> parseDanmakuSeries(
+  dynamic data, Future<List<DanmakuItem>> Function(int) load,
+) {
+  if (data is! Map || data['animes'] is! List) return const [];
+  final out = <DanmakuSeries>[];
+  for (final show in (data['animes'] as List).whereType<Map>()) {
+    final name = '${show["animeTitle"] ?? ""}'.trim();
+    if (name.isEmpty || show['episodes'] is! List) continue;
+    final episodes = <DanmakuEpisode>[];
+    for (final entry in (show['episodes'] as List).whereType<Map>()) {
+      final id = int.tryParse('${entry["episodeId"]}');
+      if (id == null || id <= 0) continue;
+      final label = '${entry["episodeTitle"] ?? entry["episodeNumber"] ?? ""}'.trim();
+      episodes.add(DanmakuEpisode(
+          label.isEmpty ? '剧集 $id' : label, () => load(id)));
+    }
+    if (episodes.isNotEmpty) out.add(DanmakuSeries(name, () async => episodes));
+  }
+  return out;
+}
+
 
 /// 弹幕源接口
 abstract class DanmakuSource {
@@ -265,6 +305,40 @@ class BilibiliDanmakuSource implements DanmakuSource {
   }
 
   /// 在番剧库里搜一个关键词，返回最合适的 season_id
+  Future<List<DanmakuSeries>> searchSeries(String title) async {
+    await _warmUp();
+    final q = Uri.encodeQueryComponent(title.trim());
+    final data = await _getJson('https://api.bilibili.com/x/web-interface/search/type'
+        '?search_type=media_bangumi&keyword=$q');
+    if (data['code'] != 0) throw const FormatException('搜索失败');
+    final results = data['data']?['result'];
+    if (results is! List) return const [];
+    final out = <DanmakuSeries>[];
+    for (final result in results.whereType<Map>()) {
+      final name = _stripTags('${result["title"] ?? ""}').trim();
+      final id = int.tryParse('${result["season_id"]}');
+      if (id == null || id <= 0 || name.isEmpty) continue;
+      out.add(DanmakuSeries(name, () => _seasonEpisodes(id)));
+    }
+    return out;
+  }
+
+  Future<List<DanmakuEpisode>> _seasonEpisodes(int id) async {
+    final season = await _getJson(
+        'https://api.bilibili.com/pgc/view/web/season?season_id=$id');
+    if (season['code'] != 0) throw const FormatException('分集读取失败');
+    final items = season['result']?['episodes'];
+    if (items is! List) return const [];
+    final episodes = <DanmakuEpisode>[];
+    for (final item in items.whereType<Map>()) {
+      final cid = int.tryParse('${item["cid"]}');
+      if (cid == null || cid <= 0) continue;
+      final title = '${item["title"] ?? ""}  ${item["long_title"] ?? ""}'.trim();
+      episodes.add(DanmakuEpisode(title.isEmpty ? '剧集 $cid' : title, () => _fetchSegments(cid)));
+    }
+    return episodes;
+  }
+
   Future<int?> _searchSeasonId(String keyword, String originalTitle) async {
     final q = Uri.encodeQueryComponent(keyword);
     final j = await _getJson(
@@ -850,6 +924,14 @@ class DanmuApiSource implements DanmakuSource {
   ///      `【电影】/【电视剧】` 大幅降权
   ///   2. 剧集标题里的集号与目标集一致 → 加分
   ///   3. 标题与番名完全匹配 → 加分
+  Future<List<DanmakuSeries>> searchSeries(String title) async {
+    final q = Uri.encodeQueryComponent(title.trim());
+    final r = await _c.get(Uri.parse('$_root/api/v2/search/episodes?anime=$q'),
+        headers: _headers).timeout(const Duration(seconds: 15));
+    if (r.statusCode != 200) throw HttpException('HTTP ${r.statusCode}');
+    return parseDanmakuSeries(jsonDecode(utf8.decode(r.bodyBytes)), _comments);
+  }
+
   Future<int?> _findEpisodeId(String title, double episode) async {
     final q = Uri.encodeQueryComponent(title);
     final ep = episode.round();

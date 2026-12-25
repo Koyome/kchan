@@ -93,6 +93,7 @@ class DanmakuLayer extends StatefulWidget {
   const DanmakuLayer({
     super.key,
     required this.entries,
+    this.justSent,
     required this.positionMs,
     required this.style,
     this.playing = true,
@@ -101,6 +102,7 @@ class DanmakuLayer extends StatefulWidget {
 
   /// 全部弹幕（按 timeMs 升序）
   final List<DanmakuItem> entries;
+  final DanmakuItem? justSent;
 
   /// 当前播放位置（毫秒）—— 由播放页的 controller 监听器更新
   final int positionMs;
@@ -190,7 +192,12 @@ class DanmakuLayerState extends State<DanmakuLayer> {
     super.didUpdateWidget(old);
 
     // 换集 / 换源 → 弹幕列表整体换了，重置时间轴
-    if (!identical(old.entries, widget.entries)) {
+    if (!identical(old.entries, widget.entries) && widget.justSent != null &&
+        !identical(old.justSent, widget.justSent)) {
+      // 发送成功已有即时回显，不清空正在滚动的其他弹幕。
+      _cursor = _firstAfter(widget.positionMs);
+      _lastPos = widget.positionMs;
+    } else if (!identical(old.entries, widget.entries)) {
       _cursor = 0;
       _lastPos = 0;
       _emitted = 0;
@@ -311,8 +318,10 @@ class DanmakuLayerState extends State<DanmakuLayer> {
         return;
       }
     }
+    if (identical(e, widget.justSent)) return;
     c.addDanmaku(DanmakuContentItem<void>(
       e.text,
+      selfSend: e.selfSend,
       color: Color(0xFF000000 | e.color),
       type: switch (e.mode) {
         DanmakuMode.top => DanmakuItemType.top,
