@@ -1,6 +1,8 @@
 import 'package:kchan/api/danmaku_source.dart';
 import 'package:kchan/widgets/danmaku_layer.dart';
 import 'dart:async';
+import 'dart:ui' as ui;
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:kchan/widgets/player_timeline.dart';
 
@@ -52,7 +54,7 @@ class _NativePlayer extends VideoPlayerPlatform {
 
   @override
   Widget buildViewWithOptions(VideoViewOptions options) =>
-      const ColoredBox(key: _surface, color: Colors.black);
+      const ColoredBox(key: _surface, color: Color(0xff808080));
 
   @override
   Future<void> play(int playerId) async {
@@ -95,6 +97,61 @@ class _NativePlayer extends VideoPlayerPlatform {
 }
 
 void main() {
+  testWidgets('全屏控制栏反复显隐时画面亮度不变，黑边保持纯黑', (tester) async {
+    final old = VideoPlayerPlatform.instance;
+    final ready = mediaKitReady;
+    VideoPlayerPlatform.instance = _NativePlayer();
+    mediaKitReady = false;
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(900, 360);
+    final frame = GlobalKey();
+    try {
+      await tester.pumpWidget(MaterialApp(
+        home: RepaintBoundary(
+          key: frame,
+          child: PlayerPage(
+            subject: Subject.fromJson({'id': 1, 'name': '灰度测试'}),
+            episodeTitle: '第 1 集',
+            episodeSort: 1,
+            playUrl: 'https://media.example/video.mp4',
+            offline: true,
+          ),
+        ),
+      ));
+      // 等待首次播放的快捷键提示和控制栏自动收起。
+      for (var tick = 0; tick < 34; tick++) {
+        await tester.pump(const Duration(milliseconds: 250));
+      }
+      for (final x in [10.0, 890.0, 10.0]) {
+        await tester.tapAt(Offset(x, 180));
+        await tester.pump(const Duration(milliseconds: 350));
+        await tester.pump();
+        expect(find.byType(PlayerTimeline), x == 10 ? findsOneWidget : findsNothing);
+        final boundary = tester.renderObject<RenderRepaintBoundary>(find.byKey(frame));
+        final colors = await tester.runAsync(() async {
+          final image = await boundary.toImage();
+          try {
+            final bytes = (await image.toByteData(format: ui.ImageByteFormat.rawRgba))!;
+            int rgb(int x) => bytes.getUint32((180 * image.width + x) * 4) >> 8;
+            // 900×360 的播放器中，16:9 的画面从 x=130 到 x=769。
+            return [for (final px in [120, 135, 450, 765, 780]) rgb(px)];
+          } finally {
+            image.dispose();
+          }
+        });
+        expect(colors, [0, 0x808080, 0x808080, 0x808080, 0]);
+      }
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+      VideoPlayerPlatform.instance = old;
+      mediaKitReady = ready;
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    }
+  });
+
+
   for (final scenario in ['Giri', 'HLS', 'release', 'pause']) {
     final delayedRelease = scenario == 'release';
     final paused = scenario == 'pause';
@@ -339,17 +396,16 @@ void main() {
           tester.getCenter(find.byTooltip('下一集 (N)')).dx,
           lessThan(tester.getCenter(find.byTooltip('快退 10 秒 (←)')).dx),
         );
-        final backdrop = find.byKey(const ValueKey('player-controls-backdrop'));
+        final controls = find.byKey(const ValueKey('player-control-layer'));
         expect(area, const Rect.fromLTWH(0, 0, 900, 360));
-        expect(tester.getRect(backdrop), area);
-        expect(tester.widget<ColoredBox>(backdrop).color, const Color(0x40000000));
+        expect(tester.getRect(controls), area);
         expect(tester.getRect(find.byType(PlayerTimeline)).left, 44 + 12);
         expect(tester.getRect(find.byType(PlayerTimeline)).right, 900 - 32 - 12);
         expect(tester.getRect(find.byTooltip('返回')).left, greaterThanOrEqualTo(44));
         await tester.tapAt(area.centerRight - const Offset(16, 0));
         await tester.pump(const Duration(milliseconds: 350));
         await tester.pump();
-        expect(backdrop, findsNothing);
+        expect(find.byType(PlayerTimeline), findsNothing);
         expect(tester.getRect(find.byKey(_surface)), picture);
         expect(tester.getRect(find.byType(DanmakuLayer)), area);
         expect(native.opened, 2);

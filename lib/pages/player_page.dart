@@ -5017,18 +5017,10 @@ class _PlayerPageState extends State<PlayerPage> {
     final video = Stack(
       children: [
         Positioned.fill(child: pending ? _playbackStatus() : _body()),
-        // 遮罩覆盖整块播放器，只有按钮和进度条需要避开安全区。
-        if (playing && showControls)
-          const Positioned.fill(
-            child: IgnorePointer(
-              child: ColoredBox(
-                key: ValueKey('player-controls-backdrop'),
-                color: Color(0x40000000),
-              ),
-            ),
-          ),
+        // 控制层铺满播放器，不绘制背景；安全区只约束控件的位置。
         Positioned.fill(
           child: SafeArea(
+            key: const ValueKey('player-control-layer'),
             top: false,
             minimum: const EdgeInsets.only(bottom: 4),
             child: Stack(children: [

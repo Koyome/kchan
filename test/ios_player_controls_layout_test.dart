@@ -36,8 +36,10 @@ void main() {
       expect(find.text('加载其他线路'), findsOneWidget);
       final timelineFinder = find.byType(PlayerTimeline);
       final timeline = tester.getRect(timelineFinder);
-      // 解析失败时没有播放画面，不能用遮罩压暗重试和换线操作。
-      expect(find.byKey(const ValueKey('player-controls-backdrop')), findsNothing);
+      expect(
+        tester.getRect(find.byKey(const ValueKey('player-control-layer'))),
+        const Rect.fromLTWH(0, 0, 844, 390),
+      );
       final lock = tester.getRect(
         find.byWidgetPredicate(
           (widget) => widget is IconButton && widget.tooltip == '锁定',
