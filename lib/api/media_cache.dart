@@ -46,6 +46,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:path_provider/path_provider.dart';
 
 import 'ad_detect.dart';
@@ -68,6 +69,8 @@ class _Target {
   final String url;
   final Map<String, String> headers;
   final bool playlist;
+  Future<_Playlist?>? loading;
+  Set<String>? childPlaylists;
   final bool allowMediaCuts;
   String? adLabel;
 
@@ -451,25 +454,35 @@ class MediaCache {
   /// 走缓存代理时，列表是**播放器请求时才解析**的；而「起播前等缓存过半」的
   /// 门限在创建播放器之前，那时还没解析 → 统计是 0/0，门限会直接跳过（实测）。
   /// 这里主动拉一次本地 `/p/<id>`，把分片表与预取都启动起来。
-  /// 【v2.2.0 · xigua/429】带 429 重试的分片拉取（最多 2 次重试，每次等 1.5s）
+  /// Only retry before exposing a response to the decoder.
   Future<HttpClientResponse> _fetchSegmentWith429Retry(
       HttpClient client, _Target t, String? range) async {
-    for (var attempt = 0; attempt <= 2; attempt++) {
-      final ureq = await client.getUrl(Uri.parse(t.url));
-      t.headers.forEach((k, v) => ureq.headers.set(k, v));
-      if (range != null) ureq.headers.set(HttpHeaders.rangeHeader, range);
-      final resp =
-          await ureq.close().timeout(const Duration(seconds: 20));
-      if (resp.statusCode != 429 || attempt == 2) return resp;
-      kLog('[缓存] 分片收到 429（限流），等 1.5s 重试（第 ${attempt + 1}/2 次）');
-      // 429 的 body 也要读完释放连接
+    for (var attempt = 0; ; attempt++) {
       try {
-        await resp.drain<void>();
-      } catch (_) {}
-      await Future<void>.delayed(const Duration(milliseconds: 1500));
+        final ureq = await client.getUrl(Uri.parse(t.url));
+        t.headers.forEach((k, v) => ureq.headers.set(k, v));
+        if (range != null) ureq.headers.set(HttpHeaders.rangeHeader, range);
+        final resp = await ureq.close().timeout(
+          const Duration(seconds: 20),
+          onTimeout: () {
+            ureq.abort();
+            throw const HttpException('Segment response timeout');
+          },
+        );
+        final status = resp.statusCode;
+        if (attempt >= 2 || !const {429, 502, 503, 504}.contains(status)) {
+          return resp;
+        }
+        // A stalled error body must not prevent the next request.
+        await resp.listen((_) {}).cancel();
+        await Future<void>.delayed(
+          Duration(milliseconds: status == 429 ? 1500 : 500),
+        );
+      } on IOException {
+        if (attempt >= 2) rethrow;
+        await Future<void>.delayed(Duration(milliseconds: 400 * (attempt + 1)));
+      }
     }
-    // 不会到这（上面 return 了），但编译器需要
-    throw StateError('unreachable');
   }
 
   Future<void> primePlaylist(String playlistUrl) async {
@@ -661,7 +674,8 @@ class MediaCache {
       // 【v2.2.0】自检失败重试一次（上游偶发超时/一次 302 抖动都会让首测失败），
       // 两次都失败才认为代理不可用 —— 因为「代理不可用 = 广告拦不住」。
       for (var attempt = 0; attempt < 2; attempt++) {
-        final pid = _register(url, headers, playlist: true, adLabel: adLabel);
+        final pid = _register(url, Map.unmodifiable(headers),
+            playlist: true, adLabel: adLabel);
         if (followPlayback) _followRoots.add(pid);
         final proxied = '$baseLocalUrl${_playlistPath(pid)}';
         var ok = false;
@@ -812,7 +826,8 @@ class MediaCache {
       {required bool playlist, String? adLabel, bool allowMediaCuts = true}) {
     final key = '$playlist|$allowMediaCuts|$url|${headers['Referer'] ?? ''}';
     final exist = _targetByKey[key];
-    if (exist != null) {
+    // The same URL can require fresh request headers after a re-resolve.
+    if (exist != null && mapEquals(_targets[exist]?.headers, headers)) {
       if (adLabel != null) _targets[exist]?.adLabel = adLabel;
       return exist;
     }
@@ -956,6 +971,29 @@ class MediaCache {
       final memo = _playlistMemo[t.id];
       if (memo != null) return memo;
     }
+    final pending = t.loading;
+    if (pending != null) return pending;
+
+    // A retry can invalidate this request before its response arrives.
+    // Only the current request may populate the memo or clear its slot.
+    late final Future<_Playlist?> load;
+    load = _readPlaylist(t).then((playlist) {
+      if (!identical(t.loading, load) || !identical(_targets[t.id], t)) {
+        return null;
+      }
+      if (playlist != null) {
+        _playlistMemo[t.id] = playlist;
+        _playlistFetchedAt[t.id] = DateTime.now();
+      }
+      return playlist;
+    }).whenComplete(() {
+      if (identical(t.loading, load)) t.loading = null;
+    });
+    t.loading = load;
+    return load;
+  }
+
+  Future<_Playlist?> _readPlaylist(_Target t) async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 10);
     try {
@@ -969,8 +1007,10 @@ class MediaCache {
         kLog('[缓存] 播放列表 HTTP ${resp.statusCode}: ${t.url}');
         return null;
       }
-      final bytes = await resp.fold<List<int>>(<int>[], (a, b) => a..addAll(b));
+      final bytes = await resp.fold<List<int>>(<int>[], (a, b) => a..addAll(b))
+          .timeout(const Duration(seconds: 7));
       var text = utf8.decode(bytes, allowMalformed: true);
+      if (!text.trimLeft().startsWith('#EXTM3U')) return null;
       var base = _responseUrl(url, resp);
       _logAdFetch(t.url, resp, id: t.id, attempt: 1, text: text);
       // 【v2.2.2 · 分片粒度自适应】该 CDN 每次请求返回的切法可能不同：
@@ -984,8 +1024,10 @@ class MediaCache {
             t.headers.forEach((k2, v) => r2.headers.set(k2, v));
             final res2 = await r2.close().timeout(const Duration(seconds: 8));
             if (res2.statusCode == 200) {
-              final b2 = await res2.fold<List<int>>(<int>[], (a, b) => a..addAll(b));
+              final b2 = await res2.fold<List<int>>(<int>[], (a, b) => a..addAll(b))
+                  .timeout(const Duration(seconds: 7));
               final t2 = utf8.decode(b2, allowMalformed: true);
+              if (!t2.trimLeft().startsWith('#EXTM3U')) continue;
               _logAdFetch(t.url, res2, id: t.id, attempt: k + 2, text: t2);
               final md2 = _medianSegSeconds(t2);
               if (md2 > 0 && md2 < md) {
@@ -999,10 +1041,7 @@ class MediaCache {
           } catch (_) {}
         }
       }
-      final playlist = _Playlist(text, base);
-      _playlistMemo[t.id] = playlist;
-      _playlistFetchedAt[t.id] = DateTime.now();
-      return playlist;
+      return _Playlist(text, base);
     } catch (e) {
       if (PlaybackProbe.tracingAds) {
         PlaybackProbe.log('AD_FETCH', 'id=${t.id} error=${e.runtimeType}');
@@ -1018,12 +1057,19 @@ class MediaCache {
 
   void invalidatePlaylist(String? playlistId) {
     if (playlistId == null) return;
-    _playlistMemo.remove(playlistId);
-    _playlistFetchedAt.remove(playlistId);
-    final child = _childOf[playlistId];
-    if (child != null) {
-      _playlistMemo.remove(child);
-      _playlistFetchedAt.remove(child);
+    // _childOf records only one variant for progress reporting. The
+    // decoder can select any rendition, including a separate audio track.
+    final pending = [playlistId];
+    final visited = <String>{};
+    while (pending.isNotEmpty) {
+      final id = pending.removeLast();
+      if (!visited.add(id)) continue;
+      final target = _targets[id];
+      target?.loading = null;
+      _playlistMemo.remove(id);
+      _playlistFetchedAt.remove(id);
+      final children = target?.childPlaylists;
+      if (children != null) pending.addAll(children);
     }
   }
 
@@ -1349,6 +1395,9 @@ class MediaCache {
       final id = _register(abs, owner.headers, playlist: isSub,
           adLabel: isSub ? owner.adLabel : null, allowMediaCuts: !isSub || allowChildCuts);
       _targets[id]?.owners.add(owner.id);
+      if (_targets[id]?.playlist == true) {
+        (owner.childPlaylists ??= <String>{}).add(id);
+      }
       final root = _followRoots.contains(owner.id) ? owner.id : _followChildren[owner.id];
       if (root != null && _targets[id]?.playlist == true) _followChildren[id] = root;
       if (isSub) {
@@ -1415,6 +1464,9 @@ class MediaCache {
       final id = _register(abs, owner.headers, playlist: playlist,
           adLabel: playlist ? owner.adLabel : null);
       _targets[id]?.owners.add(owner.id);
+      if (_targets[id]?.playlist == true) {
+        (owner.childPlaylists ??= <String>{}).add(id);
+      }
       final root = _followRoots.contains(owner.id) ? owner.id : _followChildren[owner.id];
       if (root != null && _targets[id]?.playlist == true) _followChildren[id] = root;
       final path = playlist
@@ -1754,6 +1806,11 @@ class MediaCache {
     }
   }
 
+  static bool _isErrorDocument(HttpClientResponse response) {
+    final mime = response.headers.contentType?.mimeType;
+    return mime == 'text/html' || mime == 'application/json';
+  }
+
   Future<void> _proxySegment(
       HttpRequest req, _Target t, File f,
       {required bool hasRange, String? range}) async {
@@ -1787,12 +1844,14 @@ class MediaCache {
       final ar = resp.headers.value('accept-ranges');
       if (ar != null) res.headers.set('accept-ranges', ar);
       res.headers.set('Access-Control-Allow-Origin', '*');
-      final cl = resp.contentLength;
+      // Dart reports the compressed wire size even when delivering decoded bytes.
+      final cl = resp.compressionState == HttpClientResponseCompressionState.decompressed
+          ? -1 : resp.contentLength;
       if (cl >= 0) res.contentLength = cl;
 
       // 只有「完整 200 响应」才写盘；Range 请求不缓存（避免存半截文件）
       ownsCacheWrite = epoch == _segmentEpoch && _clearing == null &&
-          resp.statusCode == 200 &&
+          resp.statusCode == 200 && !_isErrorDocument(resp) &&
           req.method != 'HEAD' && !hasRange && cl != 0 && !_have.contains(name) && _inflight.add(name);
       var cacheable = ownsCacheWrite;
       if (_segDiag < 5) {
@@ -1806,7 +1865,8 @@ class MediaCache {
         sink = tmp.openWrite();
       }
       var unflushed = 0;
-      await res.addStream(resp.asyncMap((chunk) async {
+      final chunks = resp.timeout(const Duration(seconds: 12));
+      await res.addStream(chunks.asyncMap((chunk) async {
         final writer = sink;
         if (writer != null) {
           try {
@@ -1833,7 +1893,10 @@ class MediaCache {
       if (cacheable && completedWriter != null && tmp != null) {
         await completedWriter.close();
         sink = null;
-        if (epoch == _segmentEpoch && await _commit(tmp, f)) tmp = null;
+        if (wrote > 0 && (cl < 0 || cl == wrote) &&
+            epoch == _segmentEpoch && await _commit(tmp, f)) {
+          tmp = null;
+        }
       }
     } catch (e) {
       kLog('[缓存] 分片代理失败 ${t.url}: $e');
@@ -1842,6 +1905,9 @@ class MediaCache {
       } catch (_) {}
       try {
         req.response.statusCode = HttpStatus.badGateway;
+        req.response.contentLength = 0;
+      } catch (_) {}
+      try {
         await req.response.close();
       } catch (_) {}
     } finally {
@@ -2361,7 +2427,7 @@ class MediaCache {
       headers.forEach((k, v) => req.headers.set(k, v));
       final resp = await req.close().timeout(const Duration(seconds: 20));
       if (resp.statusCode != 200 || resp.contentLength > byteLimit ||
-          resp.headers.contentType?.mimeType == 'text/html') {
+          _isErrorDocument(resp)) {
         await resp.listen((_) {}).cancel();
         return 0;
       }
@@ -2376,7 +2442,8 @@ class MediaCache {
       }));
       await sink.close();
       sink = null;
-      if (wrote == 0 || (resp.contentLength > 0 && wrote != resp.contentLength) ||
+      if (wrote == 0 || (resp.compressionState != HttpClientResponseCompressionState.decompressed &&
+          resp.contentLength > 0 && wrote != resp.contentLength) ||
           epoch != _segmentEpoch || !await _commit(tmp, File('${d.path}/$name'))) {
         return 0;
       }
@@ -2440,6 +2507,7 @@ class MediaCache {
       _adTracePlaylists.clear();
       _targetByKey.clear();
       _playlistMemo.clear();
+      _playlistFetchedAt.clear();
       kLog('[缓存] 已清空');
     } catch (e) {
       kLog('[缓存] 清空失败: $e');

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -60,6 +61,11 @@ void main() {
   var failed = false;
   var cutAfter = 0;
   var unavailableAt = -1;
+  Completer<void>? holdFirst;
+  Completer<void>? delayedRepair;
+  Completer<void>? repairStarted;
+  var holdHeader = false;
+  var dribble = false;
   late Directory dir;
   setUpAll(() async {
     dir = await Directory.systemTemp.createTemp('kchan-giri-');
@@ -87,6 +93,39 @@ void main() {
         final end = min(int.parse(values[1]), data.length - 1);
         reads.add(start);
         await Future<void>.delayed(const Duration(milliseconds: 10));
+        if (dribble && start > 0) {
+          // The original stream drips more bytes while the repair is opening.
+          await Future<void>.delayed(const Duration(milliseconds: 180));
+        }
+        if (start == 64 && delayedRepair != null) {
+          if (!repairStarted!.isCompleted) repairStarted!.complete();
+          await delayedRepair!.future;
+        }
+        final wait = holdFirst;
+        if (start == 0 && wait != null) {
+          holdFirst = null;
+          if (holdHeader) await wait.future;
+          out.statusCode = 206;
+          out.bufferOutput = false;
+          out.contentLength = end + 1;
+          out.headers.set('content-range', 'bytes 0-$end/${data.length}');
+          try {
+            out.add(data.sublist(0, 64));
+            await out.flush();
+            var n = 64;
+            while (dribble && !wait.isCompleted) {
+              await Future<void>.delayed(const Duration(milliseconds: 120));
+              out.add([data[n++]]);
+              await out.flush();
+            }
+            await wait.future;
+            out.add(data.sublist(n, end + 1));
+            await out.close();
+          } on IOException {
+            // Old episode was released while the response was pending.
+          }
+          return;
+        }
         if (start == unavailableAt) {
           unavailableAt = -1;
           out.statusCode = 503;
@@ -124,6 +163,11 @@ void main() {
     failed = false;
     cutAfter = 0;
     unavailableAt = -1;
+    holdFirst = null;
+    delayedRepair = null;
+    repairStarted = null;
+    dribble = false;
+    holdHeader = false;
     reads.clear();
     segments.clear();
     client = HttpClient();
@@ -204,6 +248,158 @@ void main() {
       expect((await get(client, url, '12340-')).bytes, data.sublist(12340));
     },
   );
+  test('新集前缀可用即送到播放器，后续响应不阻塞首包', () async {
+    final gate = holdFirst = Completer<void>();
+    try {
+      final req = await client.getUrl(url);
+      req.headers.set('range', 'bytes=0-899');
+      final res = await req.close().timeout(const Duration(seconds: 1));
+      final chunks = StreamIterator<List<int>>(res);
+      expect(
+        await chunks.moveNext().timeout(const Duration(seconds: 1)),
+        isTrue,
+      );
+      expect(chunks.current, data.sublist(0, 64));
+      gate.complete();
+      final bytes = [...chunks.current];
+      while (await chunks.moveNext()) {
+        bytes.addAll(chunks.current);
+      }
+      expect(bytes, data.sublist(0, 900));
+      expect(reads, [0]);
+    } finally {
+      if (!gate.isCompleted) gate.complete();
+    }
+  });
+
+  test('切到下一集时 0-1 探测成功，首块随后停住，原响应从准确断点继续', () async {
+    final gate = holdFirst = Completer<void>();
+    try {
+      expect((await get(client, url, '0-1')).bytes, [0, 1]);
+      final result = await get(
+        client,
+        url,
+        '0-899',
+      ).timeout(const Duration(seconds: 4));
+      expect(result.range, 'bytes 0-899/12593');
+      expect(result.bytes, data.sublist(0, 900));
+      expect(reads, [0, 64]);
+    } finally {
+      gate.complete();
+    }
+  });
+
+  test('索引所在分块零星到达时，并发请求不必等它从头下载，也不重复补读', () async {
+    final gate = holdFirst = Completer<void>();
+    dribble = true;
+    try {
+      expect((await get(client, url, '0-1')).bytes, [0, 1]);
+      final requests = await Future.wait([
+        get(client, url, '890-980'),
+        get(client, url, '890-980'),
+      ]).timeout(const Duration(seconds: 4));
+      for (final result in requests) {
+        expect(result.bytes, data.sublist(890, 981));
+      }
+      expect(reads, [0, 890]);
+    } finally {
+      gate.complete();
+    }
+  });
+
+  test('连续读取首帧时零星字节不能一直重置等待时间', () async {
+    final gate = holdFirst = Completer<void>();
+    dribble = true;
+    try {
+      final result = await get(
+        client,
+        url,
+        '0-899',
+      ).timeout(const Duration(seconds: 4));
+      expect(result.bytes, data.sublist(0, 900));
+      expect(reads, hasLength(2));
+      expect(reads.last, inInclusiveRange(65, 110));
+    } finally {
+      gate.complete();
+    }
+  });
+
+  test('首块截断后补读临时失败，仍可从相同断点继续', () async {
+    cutAfter = 337;
+    unavailableAt = 337;
+    final result = await get(client, url, '0-897');
+    expect(result.bytes, data.sublist(0, 898));
+    expect(reads, [0, 337, 337]);
+  });
+
+  test('新集首个请求收不到响应头时快速重连，迟到的旧响应不覆盖新缓存', () async {
+    final gate = holdFirst = Completer<void>();
+    holdHeader = true;
+    try {
+      final result = await get(
+        client,
+        url,
+        '0-800',
+      ).timeout(const Duration(seconds: 4));
+      expect(result.bytes, data.sublist(0, 801));
+      expect(reads, [0, 0]);
+    } finally {
+      gate.complete();
+    }
+    expect((await get(client, url, '90-240')).bytes, data.sublist(90, 241));
+    expect(reads, [0, 0]);
+  });
+
+  test('补读较慢时仍然立即采用已恢复的原连接，不重复发送前缀', () async {
+    final original = holdFirst = Completer<void>();
+    final other = delayedRepair = Completer<void>();
+    final started = repairStarted = Completer<void>();
+    try {
+      final response = get(client, url, '0-899');
+      await started.future.timeout(const Duration(seconds: 4));
+      original.complete();
+      final result = await response.timeout(const Duration(seconds: 1));
+      expect(result.bytes, data.sublist(0, 900));
+      expect(reads, [0, 64]);
+    } finally {
+      if (!original.isCompleted) original.complete();
+      other.complete();
+    }
+  });
+
+  test('切集释放停住的请求，旧集不会再补读或占用新集的连接', () async {
+    final gate = holdFirst = Completer<void>();
+    try {
+      final req = await client.getUrl(url);
+      req.headers.set('range', 'bytes=0-899');
+      final response = await req.close().timeout(const Duration(seconds: 1));
+      final chunks = StreamIterator<List<int>>(response);
+      expect(await chunks.moveNext(), isTrue);
+      expect(chunks.current, data.sublist(0, 64));
+      session.close();
+      try {
+        expect(
+          await chunks.moveNext().timeout(const Duration(seconds: 1)),
+          isFalse,
+        );
+      } on IOException {
+        // An interrupted response with Content-Length may signal early EOF.
+      }
+      expect(session.bufferedBytes, 0);
+      expect(reads, [0]);
+    } finally {
+      gate.complete();
+    }
+  });
+
+  test('首块临时 503 时重试一次，避免把异常地址交还播放器', () async {
+    unavailableAt = 0;
+    final result = await get(client, url, '0-900');
+    expect(result.status, 206);
+    expect(result.bytes, data.sublist(0, 901));
+    expect(reads, [0, 0]);
+  });
+
   test('Giri 切集后首块中断，从已交付的最后一个字节继续，保留尾部索引', () async {
     cutAfter = 337;
     final result = await get(

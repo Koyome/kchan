@@ -187,7 +187,7 @@ abstract class VideoHandle implements Listenable {
         return handle;
       } catch (error) {
         try {
-          await handle.dispose();
+          await handle.dispose().timeout(const Duration(seconds: 6));
         } catch (_) {}
         if (requireMediaKit || nativeFailure != null) rethrow;
         kLog('[播放器] media-kit 起播失败，回落 fvp: $error');

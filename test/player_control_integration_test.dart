@@ -1,17 +1,17 @@
-import 'package:kchan/api/danmaku_source.dart';
-import 'package:kchan/widgets/danmaku_layer.dart';
 import 'dart:async';
 import 'dart:ui' as ui;
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
-import 'package:kchan/widgets/player_timeline.dart';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kchan/api/danmaku_source.dart';
 import 'package:kchan/api/kazumi_rules.dart';
 import 'package:kchan/api/player_backend.dart';
 import 'package:kchan/models.dart';
 import 'package:kchan/pages/player_page.dart';
+import 'package:kchan/widgets/danmaku_layer.dart';
+import 'package:kchan/widgets/player_timeline.dart';
 import 'package:video_player_platform_interface/video_player_platform_interface.dart';
 
 const _surface = Key('native-video-surface');
@@ -97,7 +97,7 @@ class _NativePlayer extends VideoPlayerPlatform {
 }
 
 void main() {
-  testWidgets('全屏控制栏反复显隐时画面亮度不变，黑边保持纯黑', (tester) async {
+  testWidgets('阴影只在控制栏出现时衬托上下按钮，画面中央亮度和黑边不变', (tester) async {
     final old = VideoPlayerPlatform.instance;
     final ready = mediaKitReady;
     VideoPlayerPlatform.instance = _NativePlayer();
@@ -106,18 +106,20 @@ void main() {
     tester.view.physicalSize = const Size(900, 360);
     final frame = GlobalKey();
     try {
-      await tester.pumpWidget(MaterialApp(
-        home: RepaintBoundary(
-          key: frame,
-          child: PlayerPage(
-            subject: Subject.fromJson({'id': 1, 'name': '灰度测试'}),
-            episodeTitle: '第 1 集',
-            episodeSort: 1,
-            playUrl: 'https://media.example/video.mp4',
-            offline: true,
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RepaintBoundary(
+            key: frame,
+            child: PlayerPage(
+              subject: Subject.fromJson({'id': 1, 'name': '灰度测试'}),
+              episodeTitle: '第 1 集',
+              episodeSort: 1,
+              playUrl: 'https://media.example/video.mp4',
+              offline: true,
+            ),
           ),
         ),
-      ));
+      );
       // 等待首次播放的快捷键提示和控制栏自动收起。
       for (var tick = 0; tick < 34; tick++) {
         await tester.pump(const Duration(milliseconds: 250));
@@ -126,20 +128,39 @@ void main() {
         await tester.tapAt(Offset(x, 180));
         await tester.pump(const Duration(milliseconds: 350));
         await tester.pump();
-        expect(find.byType(PlayerTimeline), x == 10 ? findsOneWidget : findsNothing);
-        final boundary = tester.renderObject<RenderRepaintBoundary>(find.byKey(frame));
+        expect(
+          find.byType(PlayerTimeline),
+          x == 10 ? findsOneWidget : findsNothing,
+        );
+        final boundary = tester.renderObject<RenderRepaintBoundary>(
+          find.byKey(frame),
+        );
         final colors = await tester.runAsync(() async {
           final image = await boundary.toImage();
           try {
-            final bytes = (await image.toByteData(format: ui.ImageByteFormat.rawRgba))!;
-            int rgb(int x) => bytes.getUint32((180 * image.width + x) * 4) >> 8;
+            final bytes = (await image.toByteData(
+              format: ui.ImageByteFormat.rawRgba,
+            ))!;
+            int rgb(int x, [int y = 180]) =>
+                bytes.getUint32((y * image.width + x) * 4) >> 8;
             // 900×360 的播放器中，16:9 的画面从 x=130 到 x=769。
-            return [for (final px in [120, 135, 450, 765, 780]) rgb(px)];
+            return [
+              for (final px in [120, 135, 450, 765, 780]) rgb(px),
+              rgb(450, 2),
+              rgb(450, 358),
+            ];
           } finally {
             image.dispose();
           }
         });
-        expect(colors, [0, 0x808080, 0x808080, 0x808080, 0]);
+        expect(colors!.take(5), [0, 0x808080, 0x808080, 0x808080, 0]);
+        for (final edge in colors.skip(5)) {
+          if (x == 10) {
+            expect(edge, inInclusiveRange(0x303030, 0x505050));
+          } else {
+            expect(edge, 0x808080);
+          }
+        }
       }
     } finally {
       await tester.pumpWidget(const SizedBox.shrink());
@@ -151,13 +172,21 @@ void main() {
     }
   });
 
-
-  for (final scenario in ['Giri', 'HLS', 'release', 'pause']) {
+  for (final scenario in [
+    'Giri',
+    'HLS',
+    'release',
+    'pause',
+    'lostPlay',
+    'pauseNext',
+  ]) {
     final delayedRelease = scenario == 'release';
     final paused = scenario == 'pause';
     final hls = scenario == 'HLS';
     testWidgets(
       switch (scenario) {
+        'lostPlay' => 'Giri 切到下一集后内核静默暂停，原地继续且只补一次播放指令',
+        'pauseNext' => '新集开始时手动暂停，播放器维持暂停',
         'release' => '切集时旧内核释放卡住不能阻塞新集，迟到的释放不影响播放',
         'pause' => '手动暂停超过卡死窗口不自动启动，正常播放不重载',
         _ => '$scenario 自动下一集卡在缓冲且没有报错，保留新集进度并只恢复一次',
@@ -234,6 +263,38 @@ void main() {
             native.events[1]!.add(
               VideoEvent(eventType: VideoEventType.completed),
             );
+            if (scenario == 'lostPlay' || scenario == 'pauseNext') {
+              for (var i = 0; i < 18 && native.plays < 2; i++) {
+                await advance(1);
+              }
+              await advance(1);
+              expect(native.sources, [first, second]);
+              expect(native.plays, 2);
+              if (scenario == 'pauseNext') {
+                if (find.byTooltip('暂停').evaluate().isEmpty) {
+                  await tester.tapAt(const Offset(450, 220));
+                  await advance(2);
+                }
+                await tester.tap(find.byTooltip('暂停'));
+              } else {
+                native.events[2]!.add(
+                  VideoEvent(
+                    eventType: VideoEventType.isPlayingStateUpdate,
+                    isPlaying: false,
+                  ),
+                );
+              }
+              await advance(18);
+              final plays = scenario == 'pauseNext' ? 2 : 3;
+              expect(native.plays, plays);
+              native.stuckPlayer = null;
+              await advance(80);
+              expect(native.plays, plays);
+              expect(native.sources, [first, second]);
+              // video_player seeks the previous instance to its end at EOF.
+              expect(native.seeks.where((seek) => seek.$1 == 2), isEmpty);
+              return;
+            }
             await advance(14);
           }
           expect(native.sources, [first, second]);

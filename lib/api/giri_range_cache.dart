@@ -24,13 +24,18 @@ class GiriRangeCache {
   final Uri uri;
   final Map<String, String> headers;
   final int blockSize;
-  final _client = HttpClient()
+  final _client = _newUpstreamClient();
+  static HttpClient _newUpstreamClient() => HttpClient()
     ..connectionTimeout = const Duration(seconds: 6)
     ..idleTimeout = const Duration(seconds: 25)
     ..autoUncompress = false
     ..maxConnectionsPerHost = 6;
   final _blocks = <int, _Block>{};
   final _opening = <int, Future<_Block>>{};
+  final _repairs = <int, Future<_Block>>{};
+  HttpClient? _repairClient;
+  static const _demandGap = Duration(seconds: 2);
+  static const _progressWindow = 1024;
   int? _total;
   bool _checkedIndex = false;
 
@@ -77,19 +82,38 @@ class GiriRangeCache {
   void close() {
     if (_closed) return;
     _closed = true;
+    for (final block in _blocks.values) {
+      block.fail();
+    }
     _client.close(force: true);
+    _repairClient?.close(force: true);
+    _repairs.clear();
     _blocks.clear();
     _opening.clear();
   }
 
-  Future<_Block> _block(int offset) {
-    for (final entry in _blocks.entries.toList().reversed) {
-      final block = entry.value;
-      if (!block.failed && block.start <= offset && offset < block.end) {
-        _blocks.remove(entry.key);
-        _blocks[entry.key] = block;
-        return Future.value(block);
+  // A replacement may overlap the stalled part of an older block.
+  // Prefer bytes already in memory regardless of insertion or access order.
+  _Block? _cached(int offset, {bool readyOnly = false}) {
+    _Block? best;
+    var available = readyOnly ? 0 : -1;
+    for (final block in _blocks.values) {
+      if (block.failed || offset < block.start || offset >= block.end) continue;
+      final count = max(0, block.start + block.used - offset);
+      if (count > available) {
+        best = block;
+        available = count;
       }
+    }
+    return best;
+  }
+
+  Future<_Block> _block(int offset) {
+    final cached = _cached(offset);
+    if (cached != null) {
+      _blocks.remove(cached.start);
+      _blocks[cached.start] = cached;
+      return Future.value(cached);
     }
     final pending = _opening[offset];
     if (pending != null) return pending;
@@ -107,9 +131,83 @@ class GiriRangeCache {
     });
   }
 
-  Future<_Block> _open(int offset) async {
+  // A two-byte MP4 probe may leave an entire block in flight. Time the
+  // byte the demuxer actually needs, not traffic elsewhere in that block.
+  Future<_Block> _demand(
+    int offset, {
+    _Block? current,
+    bool headersOnly = false,
+    int? slowThrough,
+  }) async {
     if (_closed) throw const HttpException('Session ended');
-    final req = await _client.getUrl(uri);
+    Future<_Block> read() async {
+      final block = current ?? await _block(offset);
+      final index = min(slowThrough ?? offset, block.end - 1) - block.start;
+      if (!headersOnly && index >= block.used) await block.available(index);
+      return block;
+    }
+
+    final original = read();
+    if (slowThrough == null || _direct) {
+      try {
+        return await original.timeout(_demandGap);
+      } on IOException {
+        if (_direct || _closed) rethrow;
+        return _replacement(offset);
+      } on TimeoutException {
+        if (_direct || _closed) rethrow;
+      }
+    }
+
+    // A slow connection can recover while the replacement is opening.
+    // Deliver the first success; a failure on one must not cancel the other.
+    final ready = Completer<_Block>();
+    var failures = 0;
+    for (final attempt in [original, _replacement(offset)]) {
+      attempt.then<void>(
+        (block) {
+          if (!ready.isCompleted) ready.complete(block);
+        },
+        onError: (Object error, StackTrace stack) {
+          if (++failures == 2) ready.completeError(error, stack);
+        },
+      );
+    }
+    return ready.future.timeout(_demandGap * 2);
+  }
+
+  // Do not queue the missing byte behind speculative read-ahead.
+  Future<_Block> _replacement(int offset) {
+    final cached = _cached(offset, readyOnly: true);
+    if (cached != null) return Future.value(cached);
+    return _repairs[offset] ??= _repair(offset).whenComplete(() {
+      _repairs.remove(offset);
+    });
+  }
+
+  Future<_Block> _repair(int offset) async {
+    final client = _repairClient ??= _newUpstreamClient()
+      ..maxConnectionsPerHost = 2;
+    // Preserve the existing retry budget for a response already in flight.
+    final limit = _total == null ? 1 : 2;
+    for (var attempt = 1; ; attempt++) {
+      try {
+        final block = await _open(offset, repair: client).timeout(_demandGap);
+        if (block.used == 0) await block.available(0).timeout(_demandGap);
+        return block;
+      } on IOException {
+        if (_direct || _closed || attempt >= limit) rethrow;
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+        if (_direct || _closed) rethrow;
+        final cached = _cached(offset, readyOnly: true);
+        if (cached != null) return cached;
+      }
+    }
+  }
+
+  Future<_Block> _open(int offset, {HttpClient? repair}) async {
+    if (_closed) throw const HttpException('Session ended');
+    final req = await (repair ?? _client).getUrl(uri);
     // No probe GET or additional redirect chain. A CDN that needs redirects
     // or does not support byte ranges falls back to native direct playback.
     req.followRedirects = false;
@@ -137,6 +235,14 @@ class GiriRangeCache {
         throw const HttpException('Origin timeout');
       },
     );
+    // Late headers from either connection must not replace usable bytes.
+    final newer = _cached(offset, readyOnly: true);
+    if (newer != null && (repair == null ||
+        newer.used == newer.bytes.length ||
+        newer.start + newer.used - offset >= _progressWindow)) {
+      unawaited(res.listen((_) {}).cancel());
+      return newer;
+    }
     final range = RegExp(
       r'^bytes (\d+)-(\d+)/(\d+)$',
       caseSensitive: false,
@@ -165,7 +271,10 @@ class GiriRangeCache {
       if (res.statusCode == 200 || res.isRedirect || res.statusCode == 206) {
         _direct = true;
       }
-      throw const HttpException('Invalid range response');
+      if (res.statusCode == 408 || res.statusCode >= 500) {
+        throw const HttpException('Temporary upstream error');
+      }
+      throw const FormatException('Invalid range response');
     }
     _validator ??= validator;
     _total = total;
@@ -235,7 +344,9 @@ class GiriRangeCache {
       final from = int.tryParse(range?[1] ?? '');
       final to = int.tryParse(range?[2] ?? '');
       final suffix = range != null && from == null;
-      if (_total == null) await _block(suffix ? 0 : from ?? 0);
+      if (_total == null) {
+        await _demand(suffix ? 0 : from ?? 0, headersOnly: true);
+      }
       final length = _total!;
       var offset = suffix ? max(0, length - (to ?? 0)) : from ?? 0;
       final last = suffix ? length - 1 : min(to ?? length - 1, length - 1);
@@ -251,57 +362,65 @@ class GiriRangeCache {
       if (range != null) {
         out.headers.set('content-range', 'bytes $offset-$last/$length');
       }
+      // HttpResponse otherwise buffers small MP4 headers even across flush().
+      out.bufferOutput = false;
       out.contentLength = last - offset + 1;
       if (request.method == 'HEAD') {
         await out.close();
         return;
       }
-      var retries = 0;
+      // Count only time waiting on the origin, never player backpressure.
+      // A trickle of single bytes must not restart the deadline indefinitely.
+      final waiting = Stopwatch();
+      var windowStart = offset;
+      _Block? current;
+      _Block? warmed;
       while (offset <= last && !_closed && !disconnected) {
-        var readingOrigin = true;
-        try {
-          final block = await _block(offset);
-          final until = min(last + 1, block.end);
-          var warmed = false;
-          while (offset < until && !_closed && !disconnected) {
-            final index = offset - block.start;
-            readingOrigin = true;
-            await block.available(index);
-            readingOrigin = false;
-            if (disconnected || _closed) break;
-            final next = min(until - block.start, block.used);
-            out.add(Uint8List.sublistView(block.bytes, index, next));
-            offset = block.start + next;
-            final first = !started;
-            started = true;
-            if (first || offset == until || next ~/ 131072 != index ~/ 131072) {
-              await out.flush();
-            }
-            // Overlap the next four reads with decoding so high-latency CDNs
-            // keep the player buffer saturated. A short probe never starts
-            // unrelated sequential reads.
-            if (!warmed &&
-                !disconnected &&
-                !_closed &&
-                block.end <= last &&
-                (block.start != 0 ||
-                    next >= min(block.bytes.length ~/ 2, 192 * 1024))) {
-              warmed = true;
-              _warm(block.end, last + 1, 4);
-            }
+        final previous = current;
+        final inBlock = previous != null && offset < previous.end;
+        final _Block block;
+        if (inBlock && offset - previous.start < previous.used) {
+          block = previous;
+        } else {
+          final slow = inBlock && waiting.elapsed >= _demandGap;
+          waiting.start();
+          block = await _demand(
+            offset,
+            current: inBlock ? previous : null,
+            slowThrough: slow ? min(last, windowStart + _progressWindow - 1) : null,
+          );
+          waiting.stop();
+          if (slow || !identical(previous, block)) {
+            windowStart = offset;
+            waiting.reset();
           }
-          retries = 0;
-        } catch (_) {
-          // A 206 already in progress cannot redirect. Continue at the
-          // next undelivered byte, never retry a write to a closed player.
-          if (!readingOrigin || !started || _closed || disconnected ||
-              _direct || retries >= 2) {
-            rethrow;
-          }
-          retries++;
-          if (retries > 1) {
-            await Future<void>.delayed(const Duration(milliseconds: 250));
-          }
+        }
+        if (_closed || disconnected) break;
+        current = block;
+        final index = offset - block.start;
+        final next = min(last + 1 - block.start, block.used);
+        out.add(Uint8List.sublistView(block.bytes, index, next));
+        offset = block.start + next;
+        if (offset - windowStart >= _progressWindow) {
+          windowStart = offset;
+          waiting.reset();
+        }
+        final first = !started;
+        started = true;
+        if (first ||
+            offset == last + 1 ||
+            offset == block.end ||
+            next ~/ 131072 != index ~/ 131072) {
+          await out.flush();
+        }
+        if (!identical(warmed, block) &&
+            !disconnected &&
+            !_closed &&
+            block.end <= last &&
+            (block.start != 0 ||
+                next >= min(block.bytes.length ~/ 2, 192 * 1024))) {
+          warmed = block;
+          _warm(block.end, last + 1, 4);
         }
       }
       await out.close();

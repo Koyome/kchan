@@ -1835,7 +1835,7 @@ class _PlayerPageState extends State<PlayerPage> {
     // 【v2.1.12】开始新一轮解析前，先把现有播放器停住。
     // 否则「旧播放器 + 新播放器 + 站点 WebView」会同时出声 → 声音重叠。
     try {
-      await _controller?.pause();
+      await _controller?.pause().timeout(const Duration(seconds: 6));
     } catch (_) {}
 
     if (!_isCurrent(gen)) return false;
@@ -2497,11 +2497,7 @@ class _PlayerPageState extends State<PlayerPage> {
       final old = _controller;
       _retireInput();
       _controller = null;
-      try {
-        await old!.dispose();
-      } catch (e) {
-        kLog('[播放] 释放旧控制器异常（已忽略）: $e');
-      }
+      await _disposePlayer(old!);
     }
 
     // 【v2.1.16】移动端先过一层「磁盘缓存代理」：
@@ -2875,7 +2871,7 @@ class _PlayerPageState extends State<PlayerPage> {
       '${_cacheHandle?.proxied ?? false}|${Store.settings.adFilterEnabled}',
     );
     if (_isIos) _iosBuffering.value = controller.isBuffering && !controller.hasError;
-    controller.addListener(() {
+    void onUpdate() {
       if (!_isCurrent(generation) || !identical(_controller, controller)) return;
       // 记录位置，供「断流重试」续播
       final lm = controller.position.inMilliseconds;
@@ -2992,7 +2988,10 @@ class _PlayerPageState extends State<PlayerPage> {
         }
       }
       if (controller.isCompleted && !controller.hasError) _onCompleted(controller, generation);
-    });
+    }
+    controller.addListener(onUpdate);
+    // An asynchronous open can fail before this listener is attached.
+    if (controller.hasError) onUpdate();
   }
 
   /// 【v2.1.16】跟随 301/302/303/307/308，返回最终地址（失败则返回原地址）。
@@ -3146,6 +3145,8 @@ class _PlayerPageState extends State<PlayerPage> {
   /// 播放中出错：**同一源先快速重试一次**（压测证实部分 CDN 间歇性 502/断流，
   /// 重试即可恢复；Kazumi 的处理也是刷新重试优先于换源），仍失败才换源。
   void _invalidateResolvedMedia(KazumiRule? rule, String? pageUrl) {
+    // A manual reload must refresh the manifest just like automatic recovery.
+    MediaCache.instance.invalidatePlaylist(_cacheHandle?.playlistId);
     if (rule == null || pageUrl == null) return;
     final key = '${rule.name}|$pageUrl';
     _resolveCache.remove(key);
@@ -3172,6 +3173,11 @@ class _PlayerPageState extends State<PlayerPage> {
       _keepScreenOn = false;
       _setKeepScreenOn(false);
     }
+    // Unblock an outstanding MP4 read before waiting for native disposal.
+    // Keep the handle so the same-source retry still knows to go direct.
+    if (_cacheHandle?.proxied == true && _cacheHandle?.playlistId == null) {
+      MediaCache.instance.releasePlayback(_cacheHandle);
+    }
     if (old != null) await _disposePlayer(old);
   }
 
@@ -3195,7 +3201,6 @@ class _PlayerPageState extends State<PlayerPage> {
       return;
     }
     _invalidateResolvedMedia(_rule, _pageUrl);
-    MediaCache.instance.invalidatePlaylist(_cacheHandle?.playlistId);
 
     final lastPos = failed.position.inMilliseconds;
     final target = _recoveryPosition(failed);
@@ -3306,6 +3311,16 @@ class _PlayerPageState extends State<PlayerPage> {
           return;
         }
         if (!active) return;
+        // A new episode can be ready but remain paused without an error.
+        // Only retry the initial play intent, never an explicit pause or seek.
+        if (timer.tick == 1 && !_iosAirPlay && _epSort != widget.episodeSort &&
+            _rule?.name.toLowerCase() == 'girigirilove' &&
+            c.initialized && !c.isPlaying && !c.isBuffering &&
+            c.position <= interval) {
+          kLog('[播放] 新集已就绪但未开始播放，补发播放指令');
+          await _playMobile(c, generation);
+          return;
+        }
       }
       // 只在「正在播且未暂停」时判定；暂停时 fps 本来就可能是 0
       if (!c.isPlaying || c.hasError || c.isCompleted) {
@@ -5017,7 +5032,11 @@ class _PlayerPageState extends State<PlayerPage> {
     final video = Stack(
       children: [
         Positioned.fill(child: pending ? _playbackStatus() : _body()),
-        // 控制层铺满播放器，不绘制背景；安全区只约束控件的位置。
+        // 阴影只衬托上下工具栏。背景铺到安全区外，中央画面和两侧手势不变。
+        if (playing && showControls) ...[
+          _barShadow(top: true),
+          _barShadow(top: false),
+        ],
         Positioned.fill(
           child: SafeArea(
             key: const ValueKey('player-control-layer'),
@@ -6036,6 +6055,34 @@ class _PlayerPageState extends State<PlayerPage> {
                     color: Colors.white, fontSize: 12,
                     fontFamily: K.monoFamily, fontFamilyFallback: K.monoFallback)),
           ],
+        ),
+      ),
+    );
+  }
+
+  Widget _barShadow({required bool top}) {
+    final safe = MediaQuery.paddingOf(context);
+    final height = top ? 76.0 + safe.top : 110.0 + safe.bottom;
+    return Positioned(
+      left: 0,
+      right: 0,
+      top: top ? 0 : null,
+      bottom: top ? null : 0,
+      height: height.clamp(0.0, MediaQuery.sizeOf(context).height * .34),
+      child: IgnorePointer(
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: top ? Alignment.topCenter : Alignment.bottomCenter,
+              end: top ? Alignment.bottomCenter : Alignment.topCenter,
+              colors: const [
+                Color(0x92000000),
+                Color(0x69000000),
+                Color(0x00000000),
+              ],
+              stops: const [0, .42, 1],
+            ),
+          ),
         ),
       ),
     );
