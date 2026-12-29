@@ -408,6 +408,8 @@ class SettingsStore extends ChangeNotifier {
     announcementClosedAtMs = _sp.getInt(_kAnnouncementAtMs) ?? 0;
     updatePromptAtMs = _sp.getInt(_kUpdatePromptAtMs) ?? 0;
     updatePromptVersion = _sp.getString(_kUpdatePromptVersion) ?? '';
+    lastInstalledVersion = _sp.getString('last_installed_version') ?? '';
+    seenReleaseNotes = _sp.getString('seen_release_notes') ?? '';
       followAutoScan = _sp.getBool(_kFollowAutoScan) ?? true;
     }
     _apply();
@@ -622,6 +624,18 @@ class SettingsStore extends ChangeNotifier {
   /// 上次自动更新弹窗的时间戳（毫秒）与版本号
   int updatePromptAtMs = 0;
   String updatePromptVersion = '';
+  String lastInstalledVersion = '';
+  String seenReleaseNotes = '';
+
+  Future<void> rememberReleaseNotes(String version) async {
+    seenReleaseNotes = version;
+    await _w(() => _sp.setString('seen_release_notes', version));
+  }
+
+  Future<void> rememberInstalledVersion(String value) async {
+    lastInstalledVersion = value;
+    await _w(() => _sp.setString('last_installed_version', value));
+  }
 
   Future<void> setUpdatePromptAtMs(int ms) async {
     updatePromptAtMs = ms;
@@ -960,7 +974,21 @@ abstract class _JsonFileStore extends ChangeNotifier {
 class FavoritesStore extends _JsonFileStore {
   @override
   String get fileName => 'favorites.json';
-  final Map<int, FavEntry> map = {};
+  // Bangumi 收藏只参与本机展示，不能被 K酱云同步当作本机新增记录上传。
+  final Map<int, FavEntry> localMap = {};
+  Map<int, FavEntry>? _linked;
+  Map<int, FavEntry>? _merged;
+  void Function(int, FavEntry?)? _onEdit;
+  Map<int, FavEntry> get map => _linked == null
+      ? localMap
+      : (_merged ??= {...localMap, ..._linked!});
+
+  void bindCollection(Map<int, FavEntry>? entries, void Function(int, FavEntry?)? onEdit) {
+    _linked = entries;
+    _onEdit = onEdit;
+    _merged = null;
+    notifyListeners();
+  }
 
   @override
   void load(dynamic json) {
@@ -968,23 +996,25 @@ class FavoritesStore extends _JsonFileStore {
       for (final e in json.entries) {
         final id = int.tryParse(e.key.toString());
         if (id == null || e.value is! Map) continue;
-        map[id] = FavEntry.fromJson((e.value as Map).cast<String, dynamic>());
+        localMap[id] = FavEntry.fromJson((e.value as Map).cast<String, dynamic>());
       }
     }
   }
 
   @override
-  dynamic dump() => map.map((k, v) => MapEntry('$k', v.toJson()));
+  dynamic dump() => localMap.map((k, v) => MapEntry('$k', v.toJson()));
 
   FavStatus statusOf(int subjectId) => map[subjectId]?.status ?? FavStatus.none;
 
   void setStatus(Subject s, FavStatus st) {
     if (st == FavStatus.none) {
-      map.remove(s.id);
+      localMap.remove(s.id);
     } else {
       final merged = s is SubjectDetail ? Subject.fromSnapshot(s.toSnapshot()) : s;
-      map[s.id] = FavEntry(subject: merged, status: st, updatedAt: DateTime.now().millisecondsSinceEpoch);
+      localMap[s.id] = FavEntry(subject: merged, status: st, updatedAt: DateTime.now().millisecondsSinceEpoch);
     }
+    _onEdit?.call(s.id, localMap[s.id]);
+    _merged = null;
     scheduleSave();
     notifyListeners();
   }
@@ -1008,7 +1038,8 @@ class FavoritesStore extends _JsonFileStore {
   }
 
   void clear() {
-    map.clear();
+    localMap.clear();
+    _merged = null;
     scheduleSave();
     notifyListeners();
   }
@@ -1016,13 +1047,15 @@ class FavoritesStore extends _JsonFileStore {
   /* ── 云同步：应用远端数据（不参与「谁更新」的判定，判定在 SyncMerge 里做）── */
 
   void applyRemote(int id, FavEntry entry) {
-    map[id] = entry;
+    localMap[id] = entry;
+    _merged = null;
     scheduleSave();
     notifyListeners();
   }
 
   void removeRemote(int id) {
-    if (map.remove(id) == null) return;
+    if (localMap.remove(id) == null) return;
+    _merged = null;
     scheduleSave();
     notifyListeners();
   }

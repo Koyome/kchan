@@ -27,68 +27,58 @@ void resetAutoUpdateSessionForTest() {
   _lastAutoCheckSuccessAt = null;
 }
 
-/// 版本感知的弹窗节流：
-///   - 发现的是**新版本**（与上次点「稍后」的版本不同）→ 立即提示，绝不受旧冷却阻塞；
-///   - 与上次提示为同一版本 → 12 小时内不再打扰；
-///   - 网络失败或当前已是最新 → 绝不写冷却时间，保证发版后能第一时间收到提示。
+/// Remember the highest offered release across restarts, including manual checks.
 bool shouldShowUpdatePromptForVersion({
   required String candidateVersion,
   required String lastPromptedVersion,
-  required int lastPromptAtMs,
-  required int nowMs,
-  Duration snooze = const Duration(hours: 12),
 }) {
-  final cand = candidateVersion.trim();
-  if (cand.isEmpty) return false;
-  final prev = lastPromptedVersion.trim();
-  if (prev != cand) return true;
-  if (lastPromptAtMs <= 0) return true;
-  return nowMs - lastPromptAtMs >= snooze.inMilliseconds;
+  if (candidateVersion.trim().isEmpty) return false;
+  return lastPromptedVersion.trim().isEmpty ||
+      UpdateService.compare(candidateVersion, lastPromptedVersion) > 0;
 }
 
-/// 开屏公告结束后、以及前台恢复时检查更新；手动检查仍可随时在设置页触发。
-Future<void> maybePromptUpdate(
+bool canPresentNotices(BuildContext context) {
+  final state = WidgetsBinding.instance.lifecycleState;
+  return context.mounted &&
+      (state == null || state == AppLifecycleState.resumed) &&
+      ModalRoute.isCurrentOf(context) != false;
+}
+
+/// False means retry when the root page is visible again.
+Future<bool> maybePromptUpdate(
   BuildContext context, {
   bool forceCheck = false,
   Duration minCheckInterval = const Duration(minutes: 30),
 }) async {
-  if (_updateCheckInFlight) return;
-  if (!context.mounted) return;
-  if (!forceCheck && _lastAutoCheckSuccessAt != null) {
-    if (DateTime.now().difference(_lastAutoCheckSuccessAt!) < minCheckInterval) {
-      return;
-    }
+  if (_updateCheckInFlight || !canPresentNotices(context)) return false;
+  final last = _lastAutoCheckSuccessAt;
+  if (!forceCheck && last != null) {
+    final elapsed = DateTime.now().difference(last);
+    if (!elapsed.isNegative && elapsed < minCheckInterval) return true;
   }
-  if (ModalRoute.isCurrentOf(context) == false) return;
-
   _updateCheckInFlight = true;
   try {
     final cur = await UpdateService.currentVersion();
     final info = await UpdateService.check(current: cur);
-    _lastAutoCheckSuccessAt = DateTime.now();
-    if (info == null || !context.mounted) return;
-    if (ModalRoute.isCurrentOf(context) == false) {
-      // 当前被其他页面/弹窗遮挡：不消耗本次检查，等下次回到根页再弹。
-      _lastAutoCheckSuccessAt = null;
-      return;
+    if (info != null &&
+        shouldShowUpdatePromptForVersion(
+          candidateVersion: info.version,
+          lastPromptedVersion: Store.settings.updatePromptVersion,
+        )) {
+      if (!context.mounted || !canPresentNotices(context)) return false;
+      final go = await showUpdatePrompt(context, info, current: cur);
+      if (shouldShowUpdatePromptForVersion(
+        candidateVersion: info.version,
+        lastPromptedVersion: Store.settings.updatePromptVersion,
+      )) {
+        return false;
+      }
+      if (go && context.mounted) await _downloadAndInstall(context, info);
     }
-    final now = DateTime.now().millisecondsSinceEpoch;
-    final shouldShow = shouldShowUpdatePromptForVersion(
-      candidateVersion: info.version,
-      lastPromptedVersion: Store.settings.updatePromptVersion,
-      lastPromptAtMs: Store.settings.updatePromptAtMs,
-      nowMs: now,
-    );
-    if (!shouldShow) return;
-
-    await Store.settings.setUpdatePromptVersion(info.version);
-    await Store.settings.setUpdatePromptAtMs(now);
-    if (!context.mounted) return;
-    final go = await showUpdatePrompt(context, info, current: cur);
-    if (!go || !context.mounted) return;
-    await _downloadAndInstall(context, info);
+    _lastAutoCheckSuccessAt = DateTime.now();
+    return true;
   } catch (_) {
-    // 自动检查失败不写冷却，下次回到前台可立即重试；手动检查在设置页显示错误。
+    return false;
   } finally {
     _updateCheckInFlight = false;
   }
@@ -122,6 +112,16 @@ Future<bool> showUpdatePrompt(
 
   return showKNotice(
     context,
+    onShown: () {
+      if (!shouldShowUpdatePromptForVersion(
+        candidateVersion: info.version,
+        lastPromptedVersion: Store.settings.updatePromptVersion,
+      )) {
+        return;
+      }
+      Store.settings.setUpdatePromptVersion(info.version);
+      Store.settings.setUpdatePromptAtMs(DateTime.now().millisecondsSinceEpoch);
+    },
     category: '版本更新',
     title: '发现新版本',
     body: _VersionDetails(

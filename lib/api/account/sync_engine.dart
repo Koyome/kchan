@@ -326,7 +326,7 @@ class SyncEngine extends ChangeNotifier {
         case SyncKind.fav:
           final sid = int.tryParse(r.key);
           if (sid == null) break;
-          final local = Store.favorites.map[sid];
+          final local = Store.favorites.localMap[sid];
           if (r.deleted) {
             // 远端删除：本地更旧才删；若本地更新（刚加的），保留并稍后推上去
             if (local == null) break;
@@ -470,7 +470,7 @@ class SyncEngine extends ChangeNotifier {
 
   List<SyncRecord> _diff() {
     final local = <SyncRecord>[];
-    for (final e in Store.favorites.map.values) {
+    for (final e in Store.favorites.localMap.values) {
       local.add(SyncRecord(
         kind: 'fav',
         key: favKey(e.subject.id),
@@ -528,7 +528,7 @@ class SyncEngine extends ChangeNotifier {
         case 'fav':
           final sid = int.tryParse(key);
           if (sid == null) break;
-          final local = Store.favorites.map[sid];
+          final local = Store.favorites.localMap[sid];
           if (local != null && local.updatedAt > at) {
             expired.add(id); // 离线删后又重新加入，尊重更新的本地条目
           } else if (local != null) {

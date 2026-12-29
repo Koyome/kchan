@@ -2,7 +2,11 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 
+import 'package:crypto/crypto.dart';
 import '../store/local_store.dart';
+import '../api/update_service.dart';
+import '../theme.dart' show kAppVersionNumber;
+import 'update_prompt.dart' show canPresentNotices;
 import 'k_notice_dialog.dart';
 import 'remote_announcement.dart';
 
@@ -111,9 +115,11 @@ K酱 是完全免费、无广告、开源的软件，不会向你收取或索要
         : '';
     if (body.isEmpty && image.isEmpty) return null;
     return SplashAnnouncement(
-      id: (j['id'] ?? DateTime.now().millisecondsSinceEpoch.toString())
-          .toString()
-          .trim(),
+      id: (j['id'] ?? '').toString().trim().isEmpty
+          ? sha256
+                .convert(utf8.encode(jsonEncode([title, body, image])))
+                .toString()
+          : j['id'].toString().trim(),
       title: title,
       body: body,
       image: image,
@@ -146,17 +152,87 @@ bool shouldShowAnnouncement([SplashAnnouncement? splash]) {
   return days >= s.days;
 }
 
-/// 共用一次请求，依次展示开屏提示和新公告，避免弹窗互相覆盖。
-Future<void> maybeShowAnnouncement(BuildContext context) async {
+/// A fresh installation records a baseline. Older clients may already have
+/// acknowledged an announcement or accepted this release.
+bool isInstalledUpgrade(
+  String current,
+  String previous, {
+  bool legacyInstall = false,
+}) => previous.isEmpty
+    ? legacyInstall
+    : UpdateService.compare(current, previous) > 0;
+
+Future<bool> maybeShowAnnouncement(
+  BuildContext context, {
+  bool showSplash = true,
+}) async {
+  final settings = Store.settings;
+  const installed = kAppVersionNumber;
+  final previous = settings.lastInstalledVersion;
+  final upgraded = isInstalledUpgrade(
+    installed,
+    previous,
+    legacyInstall:
+        settings.announcementClosedAtMs > 0 ||
+        (settings.updatePromptVersion.isNotEmpty &&
+            UpdateService.compare(settings.updatePromptVersion, installed) ==
+                0),
+  );
+  if (!upgraded && previous.isEmpty) {
+    await settings.rememberInstalledVersion(installed);
+  }
   final data = await fetchAnnouncementJson();
-  if (!context.mounted || ModalRoute.isCurrentOf(context) == false) return;
-  final splash = resolveSplash(data);
-  if (shouldShowAnnouncement(splash)) {
-    await showSplashDialog(context, splash);
+  if (!context.mounted || !canPresentNotices(context)) return false;
+  final title = data?['title']?.toString() ?? '';
+  final version = RegExp(
+    r'^(?:K酱|Kchan)?\s*v?(\d+\.\d+\.\d+)\s*(?:版本)?(?:更新|发布)',
+    caseSensitive: false,
+  ).firstMatch(title.trim())?[1];
+  final release = version != null;
+  final sameRelease = release && UpdateService.compare(version, installed) == 0;
+  if (upgraded) {
+    final note = sameRelease && data != null
+        ? (data['body']?.toString().trim() ?? '')
+        : '';
+    await showKNotice(
+      context,
+      category: '更新完成',
+      title: '已更新至 v$installed',
+      body: AnnouncementContent(
+        imageUrl: '',
+        body: note.isNotEmpty ? note : '已安装新版本。你可以在「我的 → 更新公告」查看历次更新。',
+      ),
+      accept: '我知道了',
+      onShown: () {
+        settings.rememberReleaseNotes(installed);
+        settings.rememberInstalledVersion(installed);
+        if (sameRelease && data != null) markRemoteSeen(data);
+      },
+    );
+    if (settings.lastInstalledVersion != installed) return false;
+  } else if (showSplash) {
+    final splash = resolveSplash(data);
+    if ((data != null ||
+            settings.splashSeenId.isEmpty ||
+            settings.splashSeenId == splash.id) &&
+        shouldShowAnnouncement(splash)) {
+      await showSplashDialog(context, splash);
+    }
   }
-  if (data != null && context.mounted) {
-    await maybeShowRemoteAnnouncement(context, data);
+  if (data == null || !context.mounted || !canPresentNotices(context)) {
+    return false;
   }
+  // Older notes belong in history. New releases have a platform-specific prompt.
+  if (!release || (sameRelease && settings.seenReleaseNotes != installed)) {
+    return maybeShowRemoteAnnouncement(
+      context,
+      data,
+      onReleaseShown: release
+          ? () => settings.rememberReleaseNotes(installed)
+          : null,
+    );
+  }
+  return true;
 }
 
 Future<void> showSplashDialog(

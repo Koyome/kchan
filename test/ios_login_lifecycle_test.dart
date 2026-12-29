@@ -21,9 +21,8 @@ void main() {
     );
     addTearDown(() => api.setTestClient(null));
     await tester.pumpWidget(
-      const MaterialApp(home: Scaffold(body: MyAccountButton())),
+      const MaterialApp(home: MePage()),
     );
-    await tester.tap(find.byTooltip('我的'));
     await tester.pumpAndSettle();
     Future<void> tick([int ms = 350]) async {
       await tester.pump();
@@ -91,7 +90,7 @@ void main() {
         find.byType(OpticalGlassBackdrop, skipOffstage: false),
         findsNothing,
       );
-      expect(find.byType(Drawer), findsOneWidget);
+      expect(find.byType(MePage), findsOneWidget);
       expect(tester.takeException(), isNull);
     }
     await tester.pumpAndSettle();

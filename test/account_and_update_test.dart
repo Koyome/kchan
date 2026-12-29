@@ -224,43 +224,14 @@ void main() {
       }, _RealHttpOverrides());
     });
 
-    test('版本感知弹窗节流：新版本发布立刻弹，同版本点稍后冷却 12 小时', () {
-      const now = 1_700_000_000_000;
-      const twoHoursAgo = now - 2 * 3600 * 1000;
-      const thirteenHoursAgo = now - 13 * 3600 * 1000;
-
-      // 同版本 2 小时前点过稍后 → 暂不打扰
-      expect(
-        shouldShowUpdatePromptForVersion(
-          candidateVersion: '2.3.6',
-          lastPromptedVersion: '2.3.6',
-          lastPromptAtMs: twoHoursAgo,
-          nowMs: now,
-        ),
-        isFalse,
-      );
-
-      // 刚发布 2.3.7，即使 2 小时前刚对 2.3.6 点过稍后 → 立刻弹出
-      expect(
-        shouldShowUpdatePromptForVersion(
-          candidateVersion: '2.3.7',
-          lastPromptedVersion: '2.3.6',
-          lastPromptAtMs: twoHoursAgo,
-          nowMs: now,
-        ),
-        isTrue,
-      );
-
-      // 同版本超过 12 小时 → 再次提醒
-      expect(
-        shouldShowUpdatePromptForVersion(
-          candidateVersion: '2.3.6',
-          lastPromptedVersion: '2.3.6',
-          lastPromptAtMs: thirteenHoursAgo,
-          nowMs: now,
-        ),
-        isTrue,
-      );
+    test('同版本跨日、不同前缀及旧版本均不再打扰，真正的新版本立即提示', () {
+      bool offer(String candidate) => shouldShowUpdatePromptForVersion(
+        candidateVersion: candidate, lastPromptedVersion: '2.3.6');
+      expect(offer('v2.3.6'), isFalse);
+      expect(offer('2.3.6+92'), isFalse);
+      expect(offer('2.3.5'), isFalse);
+      expect(offer('2.3.7'), isTrue);
+      expect(offer(''), isFalse);
     });
   });
 

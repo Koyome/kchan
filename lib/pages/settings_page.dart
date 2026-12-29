@@ -1,6 +1,7 @@
 /// 设置页：数据源镜像 / 图片代理 / 播放源 / 外观 / 数据管理 / 关于
 library;
 
+import 'announcement_history_page.dart';
 import 'ad_removal_log_page.dart';
 import 'dart:io' show Platform, Process, ProcessException;
 
@@ -880,6 +881,15 @@ class _SettingsPageState extends State<SettingsPage> {
                       ),
                     ),
                     // 仅提示当前平台的正式版本。
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.campaign_outlined, size: 20),
+                      title: const Text('更新公告'),
+                      trailing: const Icon(Icons.chevron_right, size: 18),
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(builder: (_) => const AnnouncementHistoryPage()),
+                      ),
+                    ),
                     ListTile(
                       contentPadding: EdgeInsets.zero,
                       dense: true,

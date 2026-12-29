@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'k_notice_dialog.dart';
+import '../store/notice_history.dart';
 import 'loading.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -75,7 +76,10 @@ Future<Map<String, dynamic>?> fetchAnnouncementJson() async {
           .join()
           .timeout(const Duration(seconds: 4));
       final j = jsonDecode(body);
-      if (j is Map<String, dynamic>) return j;
+      if (j is Map<String, dynamic>) {
+        await NoticeHistory.remember(j);
+        return j;
+      }
       return null;
     } finally {
       client.close(force: true);
@@ -86,11 +90,17 @@ Future<Map<String, dynamic>?> fetchAnnouncementJson() async {
   }
 }
 
-/// 只在用户按下确认时记为已读，返回键或点击遮罩保留未读状态。
-Future<void> maybeShowRemoteAnnouncement(
+Future<void> markRemoteSeen(Map<String, dynamic> data) async {
+  final id = data['id']?.toString() ?? '';
+  if (id.isNotEmpty) await _writeSeen(id);
+}
+
+/// 普通公告在确认后记为已读，版本说明展示后就不再重复提醒。
+Future<bool> maybeShowRemoteAnnouncement(
   BuildContext context,
-  Map<String, dynamic> data,
-) async {
+  Map<String, dynamic> data, {
+  VoidCallback? onReleaseShown,
+}) async {
   final id = (data['id'] ?? '').toString();
   final rawImage = (data['image'] ?? '').toString().trim();
   final imageUrl =
@@ -99,14 +109,18 @@ Future<void> maybeShowRemoteAnnouncement(
       : '';
   final title = (data['title'] ?? '').toString().trim();
   final body = (data['body'] ?? '').toString().trim();
-  if (id.isEmpty || title.isEmpty) return;
+  if (id.isEmpty || title.isEmpty) return true;
 
   final seen = await _readSeen();
   if (seen == id) {
     kLog('[远程公告] 已读过（$id），跳过');
-    return;
+    return true;
   }
-  if (!context.mounted) return;
+  // The root page can be covered during the asynchronous read.
+  if (!context.mounted || ModalRoute.isCurrentOf(context) == false) return false;
+  final state = WidgetsBinding.instance.lifecycleState;
+  if (state != null && state != AppLifecycleState.resumed) return false;
+  var shown = false;
 
   kLog(
     '[远程公告] 展示 $id · $title'
@@ -116,13 +130,21 @@ Future<void> maybeShowRemoteAnnouncement(
   final stamp = RegExp(r'^\d{4}[-/]\d{1,2}[-/]\d{1,2}').firstMatch(time)?[0];
   final accepted = await showKNotice(
     context,
+    onShown: () {
+      shown = true;
+      if (onReleaseShown != null) {
+        onReleaseShown();
+        markRemoteSeen(data);
+      }
+    },
     category: '公告',
     title: title,
     body: AnnouncementContent(imageUrl: imageUrl, body: body),
     footnote: stamp?.replaceAll(RegExp(r'[-/]'), '.'),
     accept: '我知道了',
   );
-  if (accepted) await _writeSeen(id);
+  if (accepted && onReleaseShown == null) await _writeSeen(id);
+  return shown || accepted;
 }
 
 /// 公告正文（图片可选 + 文字可选）。

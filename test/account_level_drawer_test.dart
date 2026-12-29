@@ -7,6 +7,7 @@ import 'package:kchan/api/account/account_api.dart';
 import 'package:kchan/api/account/account_service.dart';
 import 'package:kchan/pages/me_page.dart';
 import 'package:kchan/widgets/account_level.dart';
+import 'package:kchan/widgets/owner_badge.dart';
 
 const sample = AccountActivity(
   level: 4,
@@ -84,12 +85,17 @@ void main() {
     expect(result.activity!.activeDays, 25);
     AccountActivity? received;
     final count = await api.push('demo', [
-      const SyncRecord(kind: 'history', key: '42:1.00', payload: '{}', updatedAt: 1),
+      const SyncRecord(
+        kind: 'history',
+        key: '42:1.00',
+        payload: '{}',
+        updatedAt: 1,
+      ),
     ], onActivity: (v) => received = v);
     expect(count, 1);
     expect(received?.score, 126);
   });
-  testWidgets('顶部头像唤出侧栏，窄屏和横屏均能访问原有功能并关闭', (tester) async {
+  testWidgets('我的恢复原有卡片布局，横屏可滚动访问全部入口', (tester) async {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetDevicePixelRatio);
     addTearDown(tester.view.resetPhysicalSize);
@@ -99,50 +105,62 @@ void main() {
       const Size(1200, 800),
     ]) {
       tester.view.physicalSize = sz;
-      await tester.pumpWidget(
-        const MaterialApp(home: Scaffold(body: MyAccountButton())),
+      await tester.pumpWidget(const MaterialApp(home: MePage()));
+      expect(
+        tester.getTopLeft(find.text('追番')).dy,
+        tester.getTopLeft(find.text('历史记录')).dy,
       );
-      await tester.tap(find.byTooltip('我的'));
-      await tester.pumpAndSettle();
-      final drawer = tester.getRect(find.byType(Drawer));
-      expect(drawer.left, 0);
-      expect(drawer.width, lessThan(sz.width));
-      for (final name in ['登录', '注册', '追番', '历史记录', '离线下载', '观看足迹', '设置']) {
+      expect(find.byType(Drawer), findsNothing);
+      for (final name in [
+        '登录',
+        '注册',
+        '追番',
+        '历史记录',
+        '离线下载',
+        '观看足迹',
+        '设置',
+        'Bangumi 账号',
+        '更新公告',
+      ]) {
         if (find.text(name).hitTestable().evaluate().isEmpty) {
           await tester.scrollUntilVisible(find.text(name), 75, maxScrolls: 12);
           await tester.pumpAndSettle();
         }
         expect(find.text(name).hitTestable(), findsOneWidget);
       }
-      await tester.tapAt(Offset(sz.width - 4, sz.height / 2));
-      await tester.pumpAndSettle();
-      expect(find.byType(Drawer), findsNothing);
       expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
     }
   });
-  testWidgets('等级详情展示三个指标和下一等级，站长固定最高等级', (tester) async {
-    await tester.pumpWidget(
-      const MaterialApp(
-        home: Scaffold(body: AccountLevel(user: user)),
-      ),
-    );
-    expect(find.text('Lv.4'), findsOneWidget);
-    expect(find.textContaining('64 分升级'), findsOneWidget);
-    await tester.tap(find.text('Lv.4'));
-    await tester.pumpAndSettle();
-    for (final text in ['注册时长', '登录活跃', '有效观看', '67 天', '25 天', '39 集']) {
-      expect(find.text(text), findsOneWidget);
+  testWidgets('窄屏长昵称保留认证和等级，不再显示说明', (tester) async {
+    final account = Account.instance;
+    final saved = account.user;
+    final savedToken = account.token;
+    addTearDown(() {
+      account.user = saved;
+      account.token = savedToken;
+    });
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 640);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    account.token = 'test';
+    for (final owner in [true, false]) {
+      account.user = user.copyWith(
+        name: '特别长的昵称不应遮挡账号等级',
+        badge: owner ? 'owner' : '',
+      );
+      await tester.pumpWidget(MaterialApp(home: MePage(key: ValueKey(owner))));
+      final level = find.text(owner ? 'Lv.10' : 'Lv.4');
+      expect(level, findsOneWidget);
+      if (owner) {
+        final badge = tester.getRect(find.byType(UserBadge));
+        expect(tester.getRect(level).left, greaterThan(badge.right));
+        expect(tester.getRect(level).center.dy, closeTo(badge.center.dy, 1));
+      }
+      expect(find.textContaining('同一账号'), findsNothing);
+      expect(find.text('已达最高等级'), findsNothing);
+      expect(tester.takeException(), isNull);
     }
-    await tester.binding.handlePopRoute();
-    await tester.pumpAndSettle();
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: AccountLevel(user: user.copyWith(badge: 'owner')),
-        ),
-      ),
-    );
-    expect(find.text('Lv.10'), findsOneWidget);
-    expect(find.text('已达最高等级'), findsOneWidget);
   });
 }

@@ -41,8 +41,10 @@ import 'pages/popular_page.dart';
 import 'pages/search_page.dart';
 import 'pages/library_page.dart';
 import 'pages/history_page.dart';
+import 'pages/me_page.dart';
 import 'pages/settings_page.dart';
 import 'widgets/announcement.dart';
+import 'api/account/bangumi_sync.dart';
 import 'widgets/offline_download_host.dart';
 import 'widgets/snowfall_overlay.dart';
 import 'widgets/solar_icon.dart';
@@ -563,7 +565,12 @@ class _RootShellState extends State<RootShell>
   int _index = 0;
   int _searchReturnIndex = 0;
   bool _useGlassTabs = false;
-  bool _startupNoticesRan = false;
+  bool _noticesBusy = false;
+  bool _noticePending = true;
+  bool _wasCurrent = false;
+  bool _announced = false;
+  bool _splashChecked = false;
+  Timer? _noticeTimer;
   final _glassTabsCtl = _IosGlassTabsController();
   ({double left, double right, double topInView})? _glassPillMetrics;
   final _searchFocus = FocusNode(debugLabel: 'Windows search');
@@ -585,9 +592,6 @@ class _RootShellState extends State<RootShell>
     Account.instance.addListener(_bindSession);
     _bindSession();
     if (useIosPresentation) unawaited(_checkGlassAvailability());
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_runStartupNotices());
-    });
     if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
       _gateCtrl = wv.WebViewController()
         ..setJavaScriptMode(wv.JavaScriptMode.unrestricted);
@@ -622,22 +626,60 @@ class _RootShellState extends State<RootShell>
     }
   }
 
-  Future<void> _runStartupNotices() async {
-    if (_startupNoticesRan || !mounted) return;
-    _startupNoticesRan = true;
-    await maybeShowAnnouncement(context);
-    if (!mounted) return;
-    await maybePromptUpdate(context, forceCheck: true);
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Retry on returning to the root route if a page covered a slow check.
+    final current = ModalRoute.isCurrentOf(context) != false;
+    final returned = !_wasCurrent && current;
+    _wasCurrent = current;
+    if (returned && _noticePending && !_noticesBusy) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _noticePending) unawaited(_runStartupNotices());
+      });
+    }
   }
 
-  // Session sync used to be kept alive by the fourth tab. A closed drawer
-  // must never stop background history pushes or account changes.
+  Future<void> _runStartupNotices() async {
+    if (!mounted || _noticesBusy) return;
+    _noticePending = true;
+    if (!canPresentNotices(context)) return;
+    _noticesBusy = true;
+    _noticeTimer?.cancel();
+    var success = false;
+    try {
+      if (!_announced) {
+        _announced = await maybeShowAnnouncement(context, showSplash: !_splashChecked);
+        if (!mounted || !canPresentNotices(context)) return;
+        _splashChecked = true;
+      }
+      success = await maybePromptUpdate(context);
+
+    } finally {
+      _noticesBusy = false;
+      if (mounted) {
+        _noticePending = !success || !_announced;
+        _noticeTimer = Timer(_noticePending
+            ? const Duration(minutes: 2) : const Duration(minutes: 30), () {
+          if (!mounted) return;
+          if (success) _announced = false;
+          unawaited(_runStartupNotices());
+        });
+      }
+    }
+  }
+
+  // RootShell owns session updates even when the account tab is offstage.
   String? _boundSession;
   Timer? _dayTimer;
   DateTime? _lastResumeSync;
 
   void _bindSession() {
     final account = Account.instance;
+    if (account.checkedOnce) {
+      final owner = account.loggedIn ? account.user?.id : null;
+      unawaited(BangumiSync.instance.bind(owner == null ? 'guest' : 'user:$owner'));
+    }
     final current = account.loggedIn ? account.token : null;
     if (_boundSession == current) return;
     _boundSession = current;
@@ -682,13 +724,15 @@ class _RootShellState extends State<RootShell>
         unawaited(SyncEngine.instance.syncNow());
       }
     }
-    unawaited(maybePromptUpdate(context));
+    unawaited(BangumiSync.instance.refresh());
+    unawaited(_runStartupNotices());
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _dayTimer?.cancel();
+    _noticeTimer?.cancel();
     Account.instance.removeListener(_bindSession);
     _tabAnimation.dispose();
     _searchFocus.dispose();
@@ -708,9 +752,10 @@ class _RootShellState extends State<RootShell>
     (Icons.star_outline_rounded, Icons.star_rounded, '推荐'),
     (Icons.calendar_month_outlined, Icons.calendar_month, '放送'),
     (Icons.search_outlined, Icons.search, '搜索'),
+    (Icons.person_outline_rounded, Icons.person_rounded, '我的'),
   ];
 
-  static const _solarTabs = ['star-angle', 'calendar', 'magnifer'];
+  static const _solarTabs = ['star-angle', 'calendar', 'magnifer', 'user-circle'];
 
   void _selectMobileTab(int index, {bool fromNative = false}) {
     if (index < 0 || index >= _androidDestinations.length || index == _index) { return; }
@@ -734,6 +779,7 @@ class _RootShellState extends State<RootShell>
             const PopularPage(),
             const HomePage(),
             SearchPage(onExit: () => _selectMobileTab(_searchReturnIndex)),
+            const MePage(),
           ]
         : const [
             PopularPage(),
@@ -909,6 +955,7 @@ class _RootShellState extends State<RootShell>
                       const PopularPage(),
                       const HomePage(),
                       SearchPage(focusNode: _searchFocus),
+                      const MePage(),
                     ].indexed)
                       ExcludeFocus(
                         excluding: index != _index,
@@ -1050,7 +1097,7 @@ class _IosGlassTabsState extends State<_IosGlassTabs> {
           if (!mounted) return;
           if (call.method == 'select') {
             final index = call.arguments;
-            if (index is int && index >= 0 && index < 3) {
+            if (index is int && index >= 0 && index < _RootShellState._androidDestinations.length) {
               widget.onSelect(index);
             }
           } else if (call.method == 'layout' && call.arguments is Map) {

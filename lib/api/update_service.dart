@@ -175,12 +175,17 @@ class UpdateService {
       if (decoded is! Map<String, dynamic> || decoded['platforms'] is! Map) {
         throw const FormatException('R2 更新清单格式异常');
       }
-      return parseManifest(
-        decoded,
-        current: current,
-        ios: ios ?? Platform.isIOS,
-        windows: windows ?? Platform.isWindows,
-      );
+      final isIos = ios ?? Platform.isIOS;
+      final isWindows = windows ?? Platform.isWindows;
+      final key = isWindows ? 'windows' : (isIos ? 'ios' : 'android');
+      final entry = decoded['platforms'][key];
+      if (entry is! Map || (entry['assetName'] ?? '').toString().trim().isEmpty ||
+          !RegExp(r'^[vV]?\d+\.\d+\.\d+(?:\+\d+)?$')
+              .hasMatch((entry['version'] ?? decoded['version'] ?? '').toString().trim())) {
+        // A partial publication is not proof that this platform is up to date.
+        throw const FormatException('更新清单缺少当前平台的完整发布信息');
+      }
+      return parseManifest(decoded, current: current, ios: isIos, windows: isWindows);
     } finally {
       client.close(force: true);
     }

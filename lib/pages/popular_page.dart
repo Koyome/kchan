@@ -11,13 +11,13 @@ import 'package:flutter/material.dart';
 
 import '../api/bangumi_api.dart';
 import '../models.dart';
+import '../store/local_store.dart';
 import '../api/subject_scores.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/ios_glass_icon_button.dart';
 import '../widgets/loading.dart';
 import 'detail_page.dart';
-import 'me_page.dart';
 
 /// 与 Kazumi `defaultAnimeTags` 一致
 const kDefaultAnimeTags = [
@@ -222,40 +222,39 @@ class _PopularPageState extends State<PopularPage> {
         child: Align(
           alignment: Alignment.centerLeft,
           child: Padding(
-            padding: const EdgeInsets.only(left: 10, right: 58, bottom: 4),
-            child: Row(
-              children: [
-                const MyAccountButton(),
-                const SizedBox(width: 8),
-                Flexible(
-                  child: useIosPresentation
-                      ? IosGlassIconButton(
-                          symbol: 'chevron.down',
-                          tooltip: '选择标签 · $title',
-                          icon: const Icon(Icons.keyboard_arrow_down),
-                          caption: title,
-                          width: 128,
-                          fallback: tagMenu,
-                          enabled: !_loading,
-                          menuItems: [
-                            for (var i = 0; i < tags.length; i++)
-                              (
-                                id: i,
-                                title: i == 0 ? '热门番组' : tags[i],
-                                symbol: i == 0 ? 'flame' : '',
-                                selected: tags[i] == _tag,
-                              ),
-                          ],
-                          onMenuSelected: (id) => _selectTag(tags[id]),
-                        )
-                      : tagMenu,
-                ),
-              ],
-            ),
+            padding: const EdgeInsets.only(left: 16, right: 106, bottom: 4),
+            child: useIosPresentation
+                ? IosGlassIconButton(
+                    symbol: 'chevron.down',
+                    tooltip: '选择标签 · $title',
+                    icon: const Icon(Icons.keyboard_arrow_down),
+                    caption: title,
+                    width: 128,
+                    fallback: tagMenu,
+                    enabled: !_loading,
+                    menuItems: [
+                      for (var i = 0; i < tags.length; i++)
+                        (
+                          id: i,
+                          title: i == 0 ? '热门番组' : tags[i],
+                          symbol: i == 0 ? 'flame' : '',
+                          selected: tags[i] == _tag,
+                        ),
+                    ],
+                    onMenuSelected: (id) => _selectTag(tags[id]),
+                  )
+                : tagMenu,
           ),
         ),
       ),
       actions: [
+        IconButton(
+          tooltip: theme.brightness == Brightness.dark ? '切换浅色模式' : '切换深色模式',
+          icon: Icon(theme.brightness == Brightness.dark
+              ? Icons.light_mode_outlined : Icons.dark_mode_outlined, size: 21),
+          onPressed: () => Store.settings.setThemeMode(
+              theme.brightness == Brightness.dark ? 1 : 2),
+        ),
         IconButton(
           onPressed: _loading ? null : _refresh,
           icon: _loading && _items.isEmpty

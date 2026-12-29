@@ -6,6 +6,9 @@ import 'package:flutter/material.dart';
 
 import '../api/account/account_service.dart';
 import '../widgets/account_level.dart';
+import '../api/account/bangumi_sync.dart';
+import 'account/bangumi_page.dart';
+import 'announcement_history_page.dart';
 import '../api/account/sync_engine.dart';
 import '../store/local_store.dart';
 import '../theme.dart';
@@ -21,96 +24,14 @@ import 'offline_download_page.dart';
 import 'settings_page.dart';
 import 'watch_footprint_page.dart';
 
-/// The account panel is a route so it covers the entire shell, including
-/// native iOS tabs. Child pages pop back into the same scroll position.
-class MyAccountButton extends StatelessWidget {
-  const MyAccountButton({super.key});
-
-  static Future<void> open(BuildContext context) {
-    FocusManager.instance.primaryFocus?.unfocus();
-    final reduceMotion = MediaQuery.disableAnimationsOf(context);
-    return showGeneralDialog<void>(
-      context: context,
-      barrierDismissible: true,
-      barrierLabel: '关闭我的',
-      barrierColor: Colors.black.withValues(alpha: .28),
-      transitionDuration: Duration(milliseconds: reduceMotion ? 0 : 260),
-      pageBuilder: (context, _, _) {
-        final screen = MediaQuery.sizeOf(context);
-        final width = (screen.width * .76)
-            .clamp(292.0, 376.0)
-            .clamp(0.0, (screen.width - 28).clamp(0.0, double.infinity));
-        return Align(
-          alignment: Alignment.centerLeft,
-          child: GestureDetector(
-            onHorizontalDragEnd: (details) {
-              if ((details.primaryVelocity ?? 0) < -180 &&
-                  ModalRoute.isCurrentOf(context) == true) {
-                Navigator.of(context).pop();
-              }
-            },
-            child: Drawer(
-              width: width,
-              semanticLabel: '我的',
-              backgroundColor: Theme.of(context).colorScheme.surface,
-              surfaceTintColor: Colors.transparent,
-              shape: const RoundedRectangleBorder(
-                borderRadius: BorderRadius.horizontal(
-                  right: Radius.circular(26),
-                ),
-              ),
-              clipBehavior: Clip.antiAlias,
-              child: const MePage(inDrawer: true),
-            ),
-          ),
-        );
-      },
-      transitionBuilder: (_, animation, _, child) => SlideTransition(
-        position: Tween(
-          begin: const Offset(-1, 0),
-          end: Offset.zero,
-        ).chain(CurveTween(curve: Curves.easeOutCubic)).animate(animation),
-        child: child,
-      ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) => IconButton(
-    key: const ValueKey('home-account'),
-    tooltip: '我的',
-    padding: const EdgeInsets.all(5),
-    onPressed: () => open(context),
-    icon: const AccountAvatar(size: 38, nameFallback: 'K'),
-  );
-}
-
 class MePage extends StatefulWidget {
-  const MePage({super.key, this.inDrawer = false});
-  final bool inDrawer;
+  const MePage({super.key});
 
   @override
   State<MePage> createState() => _MePageState();
 }
 
 class _MePageState extends State<MePage> {
-  @override
-  void initState() {
-    super.initState();
-    if (Account.instance.loggedIn) {
-      // Fetch the level and any history earned on another device.
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || !Account.instance.loggedIn) return;
-        final engine = SyncEngine.instance;
-        if (engine.ready) {
-          unawaited(engine.syncNow());
-        } else {
-          unawaited(engine.attach());
-        }
-      });
-    }
-  }
-
   Future<void> _openLogin({bool register = false}) async {
     final ok = await Navigator.of(context).push<bool>(
       MaterialPageRoute(
@@ -141,187 +62,302 @@ class _MePageState extends State<MePage> {
     }
   }
 
-  void _openModule(Widget page) =>
-      Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => page));
-
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    final content = Scrollbar(
-      child: ListView(
-        primary: true,
-        padding: const EdgeInsets.only(top: 12, bottom: 24),
-        children: [
-          _header(),
-          _syncRow(),
-          const Divider(indent: 22, endIndent: 22, height: 24),
-          AnimatedBuilder(
-            animation: Listenable.merge([Store.favorites, Store.history]),
-            builder: (_, _) => Column(
-              children: [
-                _item(
+    final modules = ListView(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+      children: [
+        Card(
+          child: Column(
+            children: [
+              _header(),
+              const Divider(indent: 16, endIndent: 16),
+              _syncRow(),
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
+        AnimatedBuilder(
+          animation: Listenable.merge([Store.favorites, Store.history]),
+          builder: (context, _) => Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: _module(
                   '追番',
                   Icons.bookmark_border_rounded,
+                  '${Store.favorites.map.length} 部',
                   const LibraryPage(),
-                  count: '${Store.favorites.map.length} 部',
                 ),
-                _item(
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: _module(
                   '历史记录',
                   Icons.history_rounded,
+                  '${{for (final entry in Store.history.items) entry.subject.id}.length} 部',
                   const HistoryPage(),
-                  count:
-                      '${{for (final entry in Store.history.items) entry.subject.id}.length} 部',
                 ),
-              ],
+              ),
+            ],
+          ),
+        ),
+        if (useMobilePresentation || useWindowsPresentation) ...[
+          const SizedBox(height: 14),
+          Card(
+            clipBehavior: Clip.antiAlias,
+            child: ListTile(
+              leading: const SolarIcon(
+                'download-minimalistic',
+                fallback: Icons.download_outlined,
+              ),
+              title: const Text('离线下载'),
+              trailing: Icon(
+                Icons.chevron_right_rounded,
+                color: colors.onSurfaceVariant,
+              ),
+              onTap: () => _openModule(const OfflineDownloadPage()),
             ),
           ),
-          _item(
-            '离线下载',
-            Icons.file_download_outlined,
-            const OfflineDownloadPage(),
-          ),
+          const SizedBox(height: 8),
           AnimatedBuilder(
             animation: Store.watchFootprint,
-            builder: (_, _) => _item(
-              '观看足迹',
-              Icons.insights_rounded,
-              const WatchFootprintPage(),
-              subtitle:
-                  '${Store.watchFootprint.titleCount} 部番剧 · ${Store.watchFootprint.episodeCount} 集',
+            builder: (_, __) => Card(
+              clipBehavior: Clip.antiAlias,
+              child: ListTile(
+                leading: const Icon(Icons.insights_rounded),
+                title: const Text('观看足迹'),
+                subtitle: Text(
+                  '${Store.watchFootprint.titleCount} 部番剧 · '
+                  '${Store.watchFootprint.episodeCount} 集',
+                ),
+                trailing: Icon(
+                  Icons.chevron_right_rounded,
+                  color: colors.onSurfaceVariant,
+                ),
+                onTap: () => _openModule(const WatchFootprintPage()),
+              ),
             ),
           ),
-          const Divider(indent: 22, endIndent: 22, height: 24),
-          _item('设置', Icons.settings_outlined, const SettingsPage()),
         ],
-      ),
+        const SizedBox(height: 14),
+        Card(
+          clipBehavior: Clip.antiAlias,
+          child: ListTile(
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 16,
+              vertical: 5,
+            ),
+            leading: const SolarIcon(
+              'settings',
+              fallback: Icons.settings_outlined,
+            ),
+            title: const Text('设置'),
+            trailing: Icon(
+              Icons.chevron_right_rounded,
+              color: colors.onSurfaceVariant,
+            ),
+            onTap: () => _openModule(const SettingsPage()),
+          ),
+        ),
+        const SizedBox(height: 8),
+        Card(
+          clipBehavior: Clip.antiAlias,
+          child: ListenableBuilder(
+            listenable: BangumiSync.instance,
+            builder: (_, _) {
+              final sync = BangumiSync.instance;
+              return ListTile(
+                leading: const Icon(Icons.link_rounded),
+                title: const Text('Bangumi 账号'),
+                subtitle: Text(
+                  sync.error != null
+                      ? '同步异常，点击查看'
+                      : sync.profile?.name ?? '连接并同步追番',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: Icon(
+                  Icons.chevron_right_rounded,
+                  color: colors.onSurfaceVariant,
+                ),
+                onTap: () => _openModule(const BangumiPage()),
+              );
+            },
+          ),
+        ),
+        const SizedBox(height: 8),
+        Card(
+          clipBehavior: Clip.antiAlias,
+          child: ListTile(
+            leading: const Icon(Icons.campaign_outlined),
+            title: const Text('更新公告'),
+            trailing: Icon(
+              Icons.chevron_right_rounded,
+              color: colors.onSurfaceVariant,
+            ),
+            onTap: () => _openModule(const AnnouncementHistoryPage()),
+          ),
+        ),
+      ],
     );
-    final body = SafeArea(child: content);
     return Scaffold(
-      resizeToAvoidBottomInset: false,
-      body: body,
-      backgroundColor: colors.surface,
+      appBar: AppBar(title: const Text('我的'), titleSpacing: 18),
+      body: useWindowsPresentation
+          ? Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 900),
+                child: modules,
+              ),
+            )
+          : modules,
     );
   }
 
-  Widget _item(
-    String title,
-    IconData icon,
-    Widget page, {
-    String? count,
-    String? subtitle,
-  }) {
+  void _openModule(Widget page) =>
+      Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => page));
+
+  Widget _module(String title, IconData icon, String count, Widget page) {
     final theme = Theme.of(context);
-    return ListTile(
-      contentPadding: const EdgeInsets.symmetric(horizontal: 23),
-      horizontalTitleGap: 15,
-      minLeadingWidth: 25,
-      minTileHeight: 55,
-      leading: Icon(icon, color: theme.colorScheme.onSurface, size: 25),
-      title: Text(
-        title,
-        style: theme.textTheme.titleMedium?.copyWith(
-          fontWeight: FontWeight.w600,
+    return Card(
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: () => _openModule(page),
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(icon, size: 22, color: theme.colorScheme.onSurface),
+                  const Spacer(),
+                  Icon(
+                    Icons.chevron_right_rounded,
+                    size: 18,
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Text(title, style: theme.textTheme.titleSmall),
+              const SizedBox(height: 2),
+              Text(count, style: theme.textTheme.bodySmall),
+            ],
+          ),
         ),
       ),
-      subtitle: subtitle == null
-          ? null
-          : Text(subtitle, style: theme.textTheme.bodySmall),
-      trailing: count == null
-          ? null
-          : Text(count, style: theme.textTheme.bodySmall),
-      onTap: () => _openModule(page),
     );
   }
 
-  Widget _header() => ListenableBuilder(
-    listenable: Account.instance,
-    builder: (context, _) {
-      final acc = Account.instance;
-      final user = acc.user;
-      final logged = acc.loggedIn && user != null;
-      final theme = Theme.of(context);
-      void enter() => logged ? _openProfile() : _openLogin();
-      return Padding(
-        padding: const EdgeInsets.fromLTRB(20, 4, 14, 0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                InkResponse(
-                  onTap: enter,
-                  child: const AccountAvatar(size: 58, nameFallback: 'K'),
-                ),
-                const Spacer(),
-                if (logged)
-                  IconButton(
-                    tooltip: '账号设置',
-                    onPressed: _openProfile,
-                    icon: const Icon(Icons.manage_accounts_outlined),
-                  )
-                else
-                  FilledButton(
-                    onPressed: () => _openLogin(),
-                    child: const Text('登录'),
-                  ),
-                if (widget.inDrawer)
-                  IconButton(
-                    tooltip: '关闭',
-                    onPressed: () => Navigator.pop(context),
-                    icon: const Icon(Icons.close_rounded, size: 21),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            InkWell(
-              onTap: enter,
-              child: Row(
-                children: [
-                  Flexible(
-                    child: Text(
-                      logged ? user.name : '未登录',
+  /* ───────── 头部 ───────── */
+
+  Widget _header() {
+    final cs = Theme.of(context).colorScheme;
+    return AnimatedBuilder(
+      animation: Account.instance,
+      builder: (context, _) {
+        final acc = Account.instance;
+        final user = acc.user;
+        final logged = acc.loggedIn && user != null;
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(18, 14, 12, 14),
+          child: Row(
+            children: [
+              GestureDetector(
+                onTap: logged ? _openProfile : () => _openLogin(),
+                child: AccountAvatar(size: 54, nameFallback: 'K'),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            logged ? user.name : '未登录',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.titleLarge
+                                ?.copyWith(
+                                  fontSize: 19,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                          ),
+                        ),
+                        if (logged && user.hasBadge) ...[
+                          const SizedBox(width: 6),
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 68),
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: UserBadge(
+                                badge: user.badge,
+                                label: user.effectiveBadgeLabel,
+                              ),
+                            ),
+                          ),
+                        ],
+                        if (logged &&
+                            (user.isOwner || user.activity != null)) ...[
+                          const SizedBox(width: 5),
+                          AccountLevel(user: user),
+                        ],
+                      ],
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      logged
+                          ? user.email
+                          : useMobilePresentation
+                          ? '登录同步追番与历史'
+                          : '登录后追番与历史自动同步到其它设备',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.titleLarge?.copyWith(
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ),
-                  if (logged && user.hasBadge) ...[
-                    const SizedBox(width: 7),
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 88),
-                      child: FittedBox(
-                        fit: BoxFit.scaleDown,
-                        alignment: Alignment.centerLeft,
-                        child: UserBadge(
-                          badge: user.badge,
-                          label: user.effectiveBadgeLabel,
-                        ),
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: cs.onSurfaceVariant,
                       ),
                     ),
                   ],
-                ],
+                ),
               ),
-            ),
-            const SizedBox(height: 3),
-            Text(
-              logged ? user.email : '登录同步追番与历史',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: theme.textTheme.bodyMedium?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-            ),
-            if (logged) ...[
-              const SizedBox(height: 14),
-              AccountLevel(user: user),
+              if (logged)
+                IconButton(
+                  tooltip: '账号设置',
+                  onPressed: _openProfile,
+                  icon: const SolarIcon(
+                    'settings',
+                    fallback: Icons.settings_outlined,
+                    size: 20,
+                  ),
+                )
+              else
+                FilledButton(
+                  onPressed: () => _openLogin(),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: K.accent,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 8,
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(K.radiusSm),
+                    ),
+                  ),
+                  child: const Text('登录', style: TextStyle(fontSize: 13)),
+                ),
             ],
-          ],
-        ),
-      );
-    },
-  );
+          ),
+        );
+      },
+    );
+  }
+
+  /* ───────── 同步状态行 ───────── */
 
   Widget _syncRow() {
     final cs = Theme.of(context).colorScheme;

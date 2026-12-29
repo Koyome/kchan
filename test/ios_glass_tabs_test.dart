@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:kchan/main.dart';
 import 'package:kchan/store/local_store.dart';
 import 'package:kchan/widgets/announcement.dart';
+import 'package:kchan/theme.dart';
 
 void main() {
   const type = 'me.koyome.kchan/ios_tabs';
@@ -51,6 +52,9 @@ void main() {
         tester.view.resetViewInsets();
       });
 
+      final previousVersion = Store.settings.lastInstalledVersion;
+      Store.settings.lastInstalledVersion = kAppVersionNumber;
+      addTearDown(() => Store.settings.lastInstalledVersion = previousVersion);
       const splash = SplashAnnouncement.builtin;
       await Store.settings.setSplashOverrideJson(jsonEncode(splash.toJson()));
       await Store.settings.setSplashSeenId(splash.id);
@@ -62,7 +66,7 @@ void main() {
         (widget) => widget is UiKitView && widget.viewType == type,
       );
       final pages = find.byWidgetPredicate(
-        (widget) => widget is IndexedStack && widget.children.length == 3,
+        (widget) => widget is IndexedStack && widget.children.length == 4,
       );
       final nav = GlobalKey<NavigatorState>();
       await tester.pumpWidget(
@@ -73,15 +77,17 @@ void main() {
       expect(find.byType(NavigationBar), findsNothing);
       expect(tester.getRect(tabs), const Rect.fromLTRB(0, 726, 393, 834));
       expect(tester.getRect(pages).bottom, tester.getRect(tabs).top);
-      await tester.tap(find.byTooltip('我的'));
+      await messenger.handlePlatformMessage(
+        '$type/$barId',
+        const StandardMethodCodec().encodeMethodCall(
+          const MethodCall('select', 3),
+        ),
+        (_) {},
+      );
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 350));
-      expect(tabs, findsNothing);
-      expect(find.byType(Drawer), findsOneWidget);
-      await tester.tap(find.byTooltip('关闭'));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 350));
-      await tester.pump();
+      expect(tester.widget<IndexedStack>(pages).index, 3);
+      expect(find.text('追番'), findsOneWidget);
       expect(tabs, findsOneWidget);
       final firstBarId = barId;
       expect(firstBarId, isNotNull);

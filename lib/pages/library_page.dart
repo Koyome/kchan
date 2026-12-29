@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import '../widgets/loading.dart';
 
 import '../api/follow_updates.dart';
+import '../api/account/bangumi_sync.dart';
 import '../api/subject_scores.dart';
 import '../store/local_store.dart';
 import '../theme.dart';
@@ -52,6 +53,7 @@ class _LibraryPageState extends State<LibraryPage> {
     super.initState();
     // 进页面时补扫一次：启动那轮可能已过去几小时（软件常开的场景）。
     // 不 force —— 距上次不足 scanInterval 会被 scan() 自己节流掉，等于没成本。
+    unawaited(BangumiSync.instance.refresh());
     unawaited(FollowUpdateService.instance.scan());
   }
 

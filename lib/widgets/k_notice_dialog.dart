@@ -12,23 +12,53 @@ Future<bool> showKNotice(
   required String accept,
   String? cancel,
   String? footnote,
+  VoidCallback? onShown,
 }) async {
   if (!context.mounted || ModalRoute.isCurrentOf(context) == false) {
     return false;
   }
-  final result = await showDialog<bool>(
-    context: context,
-    useRootNavigator: true,
-    barrierColor: const Color(0x800D0F18),
-    builder: (ctx) => KNoticeDialog(
-      category: category,
-      title: title,
-      body: body,
-      accept: accept,
-      cancel: cancel,
-      footnote: footnote,
-    ),
-  );
+  var reported = false;
+  AppLifecycleListener? lifecycle;
+  void reportAfterFrame(BuildContext ctx) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (reported || !ctx.mounted || ModalRoute.isCurrentOf(ctx) == false) {
+        return;
+      }
+      final state = WidgetsBinding.instance.lifecycleState;
+      if (state != null && state != AppLifecycleState.resumed) {
+        lifecycle ??= AppLifecycleListener(
+          onResume: () {
+            reportAfterFrame(ctx);
+            WidgetsBinding.instance.ensureVisualUpdate();
+          },
+        );
+        return;
+      }
+      reported = true;
+      onShown?.call();
+    });
+  }
+
+  final result =
+      await showDialog<bool>(
+        context: context,
+        useRootNavigator: true,
+        barrierColor: const Color(0x800D0F18),
+        builder: (ctx) {
+          if (!reported && onShown != null) reportAfterFrame(ctx);
+          return KNoticeDialog(
+            category: category,
+            title: title,
+            body: body,
+            accept: accept,
+            cancel: cancel,
+            footnote: footnote,
+          );
+        },
+      ).whenComplete(() {
+        lifecycle?.dispose();
+        reported = true;
+      });
   return result == true;
 }
 

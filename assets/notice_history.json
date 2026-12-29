@@ -1,0 +1,119 @@
+[
+  {
+    "id": "1795445656",
+    "title": "站长请求",
+    "time": "2026-11-23 22:54",
+    "body": "在使用K酱的各位，能否拜托大家花费几分钟创建一个属于您自己的账号呢。这对K酱后续扩展功能非常重要，K酱不会收集或记录任何人的信息，数据都经过哈希加密储存在数据库！以上是我个人的请求，实在不想也不麻烦大家了。（ps：iOS版有需要请多留意，务必分享给身边有需要的朋友！）"
+  },
+  {
+    "id": "1797662675",
+    "title": "K酱V2.3.6更新",
+    "time": "2026-12-19 14:44",
+    "body": "新增雪花飘落效果，该功能对耗电影响很小，请放心使用。可到我的-设置-外观里关闭。新增3款头像框，同时也对头像四边有缺的问题进行了优化。该版本主要更新的是个性化方面，但我也推荐各位更新。如果K酱没有弹窗提示，就请移步至检查更新或官网Kchan.top。"
+  },
+  {
+    "id": "release-v2.3.6",
+    "title": "K酱 v2.3.6",
+    "release": true,
+    "time": "2026-12-19T06:35:11Z",
+    "body": "K酱 v2.3.6 更新内容\n- 三款主页头像框（全端跨设备同步）：在「我的 → 账号 → 主页头像框」及「设置 → 外观 → 主页头像框」新增三款纯矢量头像框——胶片刻环、朱印墨环（底部内嵌 K 字微印）、霜雪琉璃，浅色/深色模式自动适配，登录后跨设备自动同步。\n- 纯正圆头像裁切修复：重构头像裁切方式为 ClipOval 满尺寸直接裁切并顶层叠画描边，彻底消除旧版上下左右四边切平的假圆问题。\n- 远程身份认证体系：在保留站长专属认证的基础上，支持服务端下发多种身份认证档位与自定义称号；普通用户默认无认证项，开通后切回「我的」或进入「账号」无需重新登录即可自动显示对应徽章与「身份认证」栏。\n- 冬日飘雪与交互细节：三端同步飘雪与导航栏冰封效果（iOS 适配原生液态玻璃导航栏，可在「设置 → 外观」自由开关），并优化 Windows Setup 安装包与账号切换同步边界。"
+  },
+  {
+    "id": "release-v2.3.5",
+    "title": "K酱 v2.3.5",
+    "release": true,
+    "time": "2026-12-14T03:48:01Z",
+    "body": "K酱 v2.3.5 更新内容\n- 线路与验证优化：默认启用 mutefun、giriGiriLove、milimili、LMM；mutefun 支持应用内验证码验证与直取播放；选线面板新增需验证/登录黄色状态与三段排序；取消 moonci / xfdmnext 硬编码优先级。\n- 播放与缓存提速：iOS 统一优先走 libmpv 并提升 MP4 分块代理预读（1.5MB × 4 并行 + 32MB 窗口 + 96MB/32MB 解复用缓存），大幅改善拖动与缓存速度；修复 mutefun 中文路径导致的播放中断。\n- 无缝超分切换：Android 与 iOS 统一初始化为 copy 模式硬解并开启持久化 gpu-shader-cache，开关与切换 Anime4K 档位不再黑屏卡顿，iOS 不再重新加载视频。\n- 加载标识与弹幕稳态：引入 BufferingStabilizer，以真实进度推进过滤底层误报/粘滞缓冲，消除播放中无故弹出加载图标并暂停弹幕的问题。\n- 进度条防弹回：拖动进度条跳过 OP/ED 期间暂停 3 秒自动隐藏、松手锁定目标位防闪回、片尾安全边距与 seek 落位补发校验。\n- Windows 桌面版同步升级（Setup 一键安装）：完整同步 v2.3.5 全部新线路（mutefun、giriGiriLove、milimili、LMM 等）与高速解析缓存（EcPlayer AES、ArtPlayer、GiriRangeCache 分块预读与 2GB 本地缓存）、PC 高规格 Anime4K 超分、圆角新图标、右下角系统托盘控制、移除废案漫画分区；提供标准 Setup 安装程序，支持自选任意硬盘与目录、无需管理员权限及手动证书、自动清理旧版 MSIX 并支持后续原地覆盖升级。"
+  },
+  {
+    "id": "release-v2.3.4",
+    "title": "K酱 v2.3.4",
+    "release": true,
+    "time": "2026-12-10T14:39:13Z",
+    "body": "该版本发布时未附更新说明。"
+  },
+  {
+    "id": "release-v2.3.3",
+    "title": "K酱 v2.3.3",
+    "release": true,
+    "time": "2026-12-03T05:31:07Z",
+    "body": "Android、iOS 与 iPadOS\n- 播放页支持按所选线路下载多集，最多同时下载三集。离线播放支持已保存的弹幕。\n- 优化七色番、稀饭动漫和 MoonCI 的解析及下载。自动换线时保留选集和线路入口。\n- 线路菜单优先显示 7sefun、xfdmnext、moonci、MXdm。\n\niOS 与 iPadOS\n- 「热门番组」、放送季度和追番状态使用原生液态玻璃菜单。\n- IPA 需要自签安装。[查看安装教程](https://kchan.top/ios-guide/)\n\nWindows x64\n- 更新至 v2.3.3。下载 ZIP 后解压运行 kchan.exe。\n\n[官网下载](https://kchan.top/)\n\n[Android ARM64 APK](https://dl.kchan.top/Kchan-Android-v2.3.3-b60-arm64-v8a.apk) · [Android 通用 APK](https://dl.kchan.top/Kchan-Android-v2.3.3-b60-universal.apk)"
+  },
+  {
+    "id": "release-v2.3.2",
+    "title": "K酱 v2.3.2",
+    "release": true,
+    "time": "2026-11-22T04:39:58Z",
+    "body": "- 线路探测优先尝试 xfdmnext 和 AGE，其余线路沿用原有排序。\n- 优化选集卡片，修复当前集显示，放送表支持从 2001 年开始按季度浏览。\n- 设置新增超分辨率档位和自动降档开关。播放线路与已加载的规则库同步，关于页显示安装包版本并可查看开源许可。\n- Android 起播后可从通知中心暂停、继续播放或切到下一集。\n- 完善 Android 插播广告过滤和切集进度处理。\n\n[下载 Android APK](https://dl.kchan.top/Kchan-Android-v2.3.2.apk) · [下载 Windows x64 ZIP](https://dl.kchan.top/Kchan-Windows-v2.3.2.zip)"
+  },
+  {
+    "id": "release-v2.3.1",
+    "title": "Kchan v2.3.1 Android",
+    "release": true,
+    "time": "2026-11-16T13:18:30Z",
+    "body": "Kchan v2.3.1 - Android\r\n\r\n- Playback and stability improvements over vv2.3.0.\r\n- Full changelog: see the in-app release notes and the website."
+  },
+  {
+    "id": "release-v2.3.0",
+    "title": "Kchan v2.3.0 Android",
+    "release": true,
+    "time": "2026-11-05T09:52:23Z",
+    "body": "新增账号系统：追番与观看历史跨设备同步，支持头像、昵称与站长认证。\n\n新增\n- 账号系统：注册 / 登录 / 自动登录，登录一次 30 天内无需再次登录\n- 跨设备同步：追番、观看进度、观看历史按记录增量同步，删除会同步到其它设备\n- 自定义头像（相册选图，自动裁切压缩到 256×256）与昵称修改\n- 站长认证徽章\n- 登录设备列表，可单独下线其它设备；改密码后其它设备自动退出\n- 「忘记密码」引导联系开发者（QQ / 微信 2056415316）\n\n调整\n- 底部导航：追番、历史并入「我的」（推荐 / 放送 / 搜索 / 我的 / 设置）\n- 未登录时功能与之前完全一致，数据仍只存本机\n- 账号数据保存在自建 Cloudflare Worker + D1，密码加盐哈希存储\n\n说明\n- Windows 端仍为 v2.1.10，本次未改动"
+  },
+  {
+    "id": "release-v2.2.0",
+    "title": "Kchan v2.2.0 Android",
+    "release": true,
+    "time": "2026-10-29T13:38:00Z",
+    "body": "Kchan v2.2.0 - Android\n\nNew features:\n- Real-time super resolution (Anime4K): efficiency / quality modes\n- Screen brightness control (0-100) during playback\n- Watch history grouped by anime series (seasons separate)\n- Air schedule now shows update time (HH:mm)\n- Follow-up scan every 10 minutes (was 30)\n\nImprovements:\n- DM84 source: first in list, faster resolution (parallel probe)\n- Ad removal: guaranteed before playback (proxy + local fallback)\n- Playback stability: WebView cleanup on source switch\n- Cover images: mirror fallback for CN networks\n- Announcement: desktop push tool with separate splash/remote buttons\n- App icon in schedule page header\n\nFixes:\n- DM84: Referer stripped for Tencent CDN (was causing playback failure)\n- SR shader chain: now correctly applied (7/7 shaders confirmed)\n- SR panel: landscape layout no longer clips quality option\n- Crash on rapid source switching: WebView sniffer cleanup\n- Search cache 10min: re-entering detail page is instant\n\nRemoved:\n- xigua source (CDN rate limiting 429, unplayable)"
+  },
+  {
+    "id": "release-v2.1.19",
+    "title": "Kchan v2.1.19 Android",
+    "release": true,
+    "time": "2026-10-26T17:10:41Z",
+    "body": "v2.1.19 · 线路稳定性专项\n\n- 修复「除 MXDM/FQDM 外大量线路失效」：上游规则升级到 api 9 后被整批丢弃，现已支持并内置最新规则（moonci/mutefun/LMM/dalvdm/giriGiriLove）\n- 规则改为：支持 sourceTemplate、分集 API 为空时回退 HTML 解析\n- 反爬源（moonci 403 / gpjda 断连）自动改用浏览器内核渲染\n- moonci：解析提速（jx 播放器页优先），首集约 6s、切集预载 1.8s\n- sorani：修正自动点播时机（页面加载完成后再点），首屏 13.5s 站点限制下可稳定出画面，重复播放秒开\n- 下线 7sefun / mgnacg（加密第三方播放器，无法稳定取流）\n- 解析并发闸门：WebView 串行 + 前台优先，解闸门只捡空档，避免互相拖死\n- 封面失败熔断（10 分钟），修掉封面重试风暴\n- 其他：选集铺满整屏、吐槽前置、图标更新、图文公告、关于页反馈邮箱\n\n仅 Android；Windows 版保持 v2.1.10 不变。"
+  },
+  {
+    "id": "release-v2.1.18",
+    "title": "Kchan v2.1.18 Android",
+    "release": true,
+    "time": "2026-10-26T14:48:40Z",
+    "body": "v2.1.18 · 体验与解析专项\n\n- 新图标：桌面/应用内统一新图（含自适应与圆形图标）\n- 7sefun / sorani 提速：跳过 SPAs 的无用 HTTP 探测、按源分档超时、主机 502 自动修复、JS 挑战页提前判定\n- 广告：代理未剔除时改用直连扫描兜底（修复倍速/多线路下仍见广告）\n- 选集：竖屏铺满整屏、列数自适应、自动定位当前集\n- 详情页：吐槽移到简介之后\n- 公告：支持图文（图片失败自动降级，纯文字公告完全兼容）\n- 设置-关于：新增问题反馈邮箱与「技术宅拯救世界」\n\n仅 Android；Windows 版保持 v2.1.10 不变。"
+  },
+  {
+    "id": "release-v2.1.17",
+    "title": "Kchan v2.1.17 Android",
+    "release": true,
+    "time": "2026-10-24T11:52:47Z",
+    "body": "v2.1.17 · 播放链路专项\n\n- 广告：不再靠\"跳过\"，而是在播放列表层直接剔除注入广告分片（播放器与缓存代理共用同一套识别，实测 8.3s 中插广告可精确命中）\n- 缓存：播放列表就绪即 16 路并发预取，起播前缓存目标 ≥50%；缓存上限 2GB，超长视频预取封顶 900 片\n- 线路排序：可用优先 → 集数多优先 → 播放线路多优先\n- 切线路：修复进度/集数/播放状态错乱（代际守卫、集号三级映射、位置沿用、断流重试续播）\n- 修复 7sefun 类站点解析超时（9s → 12s）\n- 修复长视频被误判\"弱网\"而提前放弃缓存等待\n\n仅 Android；Windows 版保持 v2.1.10 不变。"
+  },
+  {
+    "id": "release-v2.1.16",
+    "title": "Kchan v2.1.16 Android",
+    "release": true,
+    "time": "2026-10-24T10:09:29Z",
+    "body": "v2.1.16 · 播放体验专项\n\n- 广告：修复「注入广告区间」从未生效的问题，播放中插入的广告块会被自动跳过\n- 缓存：HLS 分片落盘（换线路 / 重进播放 / 重启都不丢），mp4 退出后后台整片缓存，下次秒开本地文件\n- 进度条：新增「已缓存」浅色层，拖动改为松手只 seek 一次\n- 流畅度：预读 10s、seek 后快速恢复、2 倍速不再卡顿\n- 线路：点「开始观看」立即打开面板并增量刷新，右上方新增重试按钮，最快线路更早出现\n- 详情页：新增「吐槽」区（Bangumi 评论，30 秒自动刷新）\n- 修复 7sefun 这类 mp4 源「有声音、画面几十秒不出来」（302 + moov 在末尾）\n- 修复放送表偶发「所有数据源均无法连接」\n\n仅 Android；Windows 版保持 v2.1.10 不变。"
+  },
+  {
+    "id": "release-v2.1.15",
+    "title": "Kchan v2.1.15 Android",
+    "release": true,
+    "time": "2026-10-23T19:09:41Z",
+    "body": "Aggregation fix: fewer default sources, faster line list."
+  },
+  {
+    "id": "release-v2.1.12",
+    "title": "Kchan v2.1.12 Android",
+    "release": true,
+    "time": "2026-10-23T16:17:18Z",
+    "body": "Fix playback stutter and seek stall; auto check update on launch."
+  },
+  {
+    "id": "release-v2.1.10",
+    "title": "K酱 v2.1.10",
+    "release": true,
+    "time": "2026-10-15T17:04:28Z",
+    "body": "Windows 桌面版。\n\n这一版做了什么\n\n- 首页数据完整 — 本季放送表一次拉全 100 部（之前只取 60 部）\n- 自建反代接入 — 支持填多个反代地址做冗余；有自建反代时只用它，第三方镜像仅在它挂掉时兜底\n- 镜像延迟稳定 — 直连 \bgmapi.anibt.net 中位 4173ms、最差 32572ms；经反代后 25/25 成功、中位 0.9s\n- 封面修复 — /r/<size>/pic/... 这种带尺寸前缀的图床路径之前被白名单挡掉（403），现已放行\n- 磁盘缓存 — 本季放送表与搜索页落盘，二次启动首帧即有数据\n- 规则源竞速 — 原来顺序试 GitHub（24.6s）→ jsDelivr（不可达，烧 12s）→ gitcode（344ms）；现在同时发，谁快用谁\n- 搜索与详情卡的 bug — _race 在请求成功时 Future 仍可能不完成，已彻底绕开\n\n安装\n\n下载 zip，解压，双击 K酱.exe。免安装，卸载直接删文件夹。\n\n系统要求\n\nWindows 10 1809 或更高（64 位）。"
+  }
+]

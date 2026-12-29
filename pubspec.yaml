@@ -1,7 +1,7 @@
 name: kchan
 description: "Kchan - Bangumi metadata + aggregated anime sources, local-first player"
 publish_to: 'none'
-version: 2.3.7+100
+version: 2.3.7+101
 
 environment:
   sdk: ^3.9.0
@@ -15,6 +15,7 @@ dependencies:
   # 网络与解析
   http: ^1.6.0
   # 本地存储
+  flutter_secure_storage: ^11.2.0
   shared_preferences: ^2.3.2
   path_provider: ^2.1.4
   # 播放器：media-kit(libmpv) 为主（v1.9.0 起），video_player+fvp 为运行时兜底
@@ -72,6 +73,7 @@ flutter:
   assets:
     - LICENSE
     - assets/rules/kazumi_rules.json
+    - assets/notice_history.json
     - assets/icon/app_icon.png
     - assets/ios/solar/
     - assets/android/solar/
