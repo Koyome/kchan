@@ -129,6 +129,8 @@ void main() {
     favorites.setStatus(Subject.fromJson({'id': 1}), FavStatus.wish);
     await sync.bind('user:1');
     await sync.connect(' demo-secret ');
+    expect(sync.autoSync, isFalse);
+    await sync.setAutoSync(true);
     expect(sync.error, isNull);
     expect(favorites.statusOf(12), FavStatus.doing);
     expect(favorites.statusOf(1), FavStatus.wish);
@@ -180,8 +182,9 @@ void main() {
       favorites: favorites,
       createApi: () => BangumiCollectionApi(
         MockClient((req) async {
-          if (req.url.path == '/v0/me')
+          if (req.url.path == '/v0/me') {
             return json({'id': 8, 'username': 'alice'});
+          }
           expect(req.method, 'GET');
           return json({
             'total': 1,
@@ -193,6 +196,7 @@ void main() {
     addTearDown(sync.dispose);
     await sync.bind('A');
     await sync.connect('test');
+    await sync.refresh(force: true);
     final subject = favorites.map[17]!.subject;
     favorites.setStatus(subject, FavStatus.onHold);
     favorites.setStatus(subject, FavStatus.none);
@@ -227,7 +231,8 @@ void main() {
     );
     addTearDown(sync.dispose);
     await sync.bind('A');
-    final first = sync.connect('one');
+    await sync.connect('one');
+    final first = sync.refresh(force: true);
     await start.future;
     await sync.bind('B');
     finish.complete();
@@ -327,6 +332,19 @@ void main() {
   testWidgets('连接页掩码输入，历史列表可离线打开带日期的详情', (tester) async {
     await tester.runAsync(NoticeHistory.load);
     await tester.pumpWidget(const MaterialApp(home: BangumiPage()));
+    expect(find.text('自动同步追番'), findsOneWidget);
+    expect(
+      tester
+          .widget<SwitchListTile>(find.widgetWithText(SwitchListTile, '自动同步追番'))
+          .value,
+      isFalse,
+    );
+    final relay = find.widgetWithText(SwitchListTile, '使用 K酱中转');
+    expect(tester.widget<SwitchListTile>(relay).value, isFalse);
+    await tester.tap(relay);
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(relay).value, isTrue);
+    expect(find.textContaining('转发令牌'), findsOneWidget);
     expect(
       tester.widget<TextField>(find.byType(TextField)).obscureText,
       isTrue,

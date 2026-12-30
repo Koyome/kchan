@@ -12,10 +12,27 @@ class BangumiPage extends StatefulWidget {
 class _BangumiPageState extends State<BangumiPage> {
   final _text = TextEditingController();
   final _sync = BangumiSync.instance;
+  bool _newRelay = false;
+  late int _session;
+  @override
+  void initState() {
+    super.initState();
+    _session = _sync.session;
+    _sync.addListener(_onSession);
+  }
+
+  void _onSession() {
+    if (_session == _sync.session) return;
+    _session = _sync.session;
+    _newRelay = false;
+    _text.clear();
+  }
+
   static const _url = 'https://next.bgm.tv/demo/access-token';
 
   @override
   void dispose() {
+    _sync.removeListener(_onSession);
     _text.dispose();
     super.dispose();
   }
@@ -93,12 +110,51 @@ class _BangumiPageState extends State<BangumiPage> {
               listenable: _sync,
               builder: (context, _) {
                 final me = _sync.profile;
+                final relay = me == null ? _newRelay : _sync.useRelay;
                 return ListView(
                   padding: const EdgeInsets.all(22),
                   children: [
                     if (me != null) ...[
                       Text(me.name, style: theme.textTheme.titleLarge),
-                      Text('@${me.username} · 已同步 ${_sync.count} 部'),
+                      Text(
+                        _sync.lastSync == null
+                            ? '@${me.username} · 已连接'
+                            : '@${me.username} · 已同步 ${_sync.count} 部',
+                      ),
+                    ],
+                    SwitchListTile.adaptive(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('使用 K酱中转'),
+                      subtitle: const Text(
+                        '大陆网络直连困难时可开启。开启即同意由 K酱服务器转发令牌和收藏请求至 Bangumi 官方，中转不记录令牌或缓存账号数据。',
+                      ),
+                      value: relay,
+                      onChanged: _sync.busy
+                          ? null
+                          : (enabled) {
+                              if (me == null) {
+                                setState(() => _newRelay = enabled);
+                              } else {
+                                _sync.setUseRelay(enabled);
+                              }
+                            },
+                    ),
+                    SwitchListTile.adaptive(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('自动同步追番'),
+                      subtitle: Text(
+                        me == null
+                            ? '连接 Bangumi 账号后可开启。'
+                            : _sync.autoSync
+                            ? '自动拉取收藏，并同步你在 K酱 修改的追番状态。'
+                            : '仅在点击「立即同步」时同步追番。',
+                      ),
+                      value: _sync.autoSync,
+                      onChanged: me == null || _sync.busy
+                          ? null
+                          : _sync.setAutoSync,
+                    ),
+                    if (me != null) ...[
                       if (_sync.pending > 0) Text('${_sync.pending} 条修改待同步'),
                       const SizedBox(height: 10),
                       Wrap(
@@ -123,9 +179,7 @@ class _BangumiPageState extends State<BangumiPage> {
                       style: theme.textTheme.titleMedium,
                     ),
                     const SizedBox(height: 10),
-                    const Text(
-                      '在 Bangumi 生成有收藏读写权限的令牌，粘贴到下方。令牌仅保存在本机，直接用于访问 Bangumi。',
-                    ),
+                    const Text('请在 Bangumi 官方页面生成有收藏读写权限的令牌，粘贴到下方。令牌仅保存在本机。'),
                     Align(
                       alignment: Alignment.centerLeft,
                       child: TextButton.icon(
@@ -154,11 +208,10 @@ class _BangumiPageState extends State<BangumiPage> {
                             ? null
                             : () async {
                                 final draft = _text.text;
-                                _text.clear();
                                 FocusScope.of(context).unfocus();
-                                await _sync.connect(draft);
+                                await _sync.connect(draft, useRelay: relay);
                               },
-                        child: Text(me == null ? '连接并同步' : '验证并更换'),
+                        child: Text(me == null ? '连接账号' : '验证并更换'),
                       ),
                     ),
                     if (_sync.busy)
@@ -176,8 +229,8 @@ class _BangumiPageState extends State<BangumiPage> {
                       ),
                     const SizedBox(height: 20),
                     Text(
-                      '连接后，追番页会合并显示 Bangumi 的想看、在看、看过、搁置和抛弃。同一部番以 Bangumi 为准。'
-                      '\n\n在 K酱 手动选择这五种状态会写回 Bangumi，原有追番不会批量上传。取消追番仅在 K酱 生效。',
+                      '自动同步追番默认关闭。手动同步或开启自动同步时，会拉取五种收藏状态，并上传连接后在 K酱 修改的追番状态。'
+                      '\n\n原有追番不会批量上传，取消追番仅在 K酱 生效。主动发表吐槽时会单独提交该番剧。',
                       style: theme.textTheme.bodyMedium?.copyWith(height: 1.55),
                     ),
                   ],

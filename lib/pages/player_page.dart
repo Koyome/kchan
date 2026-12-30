@@ -16,6 +16,7 @@ import '../api/account/account_api.dart' show AccountApi, AccountException;
 import '../api/account/account_service.dart' show Account;
 import '../api/danmaku_feed.dart';
 import '../widgets/danmaku_panel.dart';
+import '../widgets/episode_comments.dart';
 import '../api/playback_input.dart';
 import '../api/danmaku_source.dart';
 import '../api/android_playback_notification.dart';
@@ -2263,6 +2264,7 @@ class _PlayerPageState extends State<PlayerPage> {
       }
       if (_epSort != epSort) _resetDanmakuEpisode();
       _epSort = epSort;
+      if (_discussionOpen) _discussionRevision.value++;
       _webviewFullscreen = false;
       _manualUrl = null;
       _autoRetried = false; // 换源/换集后允许新的一轮自动重试
@@ -4709,6 +4711,12 @@ class _PlayerPageState extends State<PlayerPage> {
     }
 
     // ③ 跨源续播（详情页注入）
+    // A cross-source jump replaces the player route. Dismiss its discussion
+    // and optional episode picker first, or the dialog would be replaced instead.
+    if (!mounted || _disposed) return;
+    if (_discussionOpen && widget.crossEpisode != null) {
+      Navigator.of(context, rootNavigator: true).popUntil((route) => route is! PopupRoute);
+    }
     final handled = await (widget.crossEpisode?.call(_epSort, delta) ?? Future.value(false));
     if (handled || !_isCurrent(generation)) return;
 
@@ -4976,6 +4984,7 @@ class _PlayerPageState extends State<PlayerPage> {
     MediaCache.instance.releasePlayback(_cacheHandle);
     if (_isMobile) unawaited(ScreenBrightness.reset());
     _epGridCtrl?.dispose();
+    _discussionRevision.dispose();
     _cachedRanges.dispose();
     super.dispose();
   }
@@ -5148,6 +5157,8 @@ class _PlayerPageState extends State<PlayerPage> {
                 if (!widget.offline)
                   _miniBtn(Icons.refresh, _canReparse ? _reparseEpisode : null,
                       solar: 'refresh', label: '重新解析本集'),
+                if (widget.subject.id > 0)
+                  _miniBtn(Icons.chat_bubble_outline_rounded, _openDiscussion, label: '分集评论'),
               ],
             ),
           ),
@@ -5296,6 +5307,116 @@ class _PlayerPageState extends State<PlayerPage> {
 
   /// 解析开始 → 6 秒还没结果就把 WebView 露出来（等用户点一下）
 
+  bool _inlineDiscussion = false;
+  bool _discussionOpen = false;
+  final _discussionRevision = ValueNotifier<int>(0);
+
+  Widget _discussion({bool panel = false}) {
+    final line = _currentEpisodes;
+    final options = line.where((e) => e.canMatchBangumi).map((e) => e.sort).toList();
+    final current = line.where((e) => e.pageUrl == _pageUrl && e.sort == _epSort).firstOrNull;
+    final matchable = current?.canMatchBangumi ?? true;
+    if (!matchable) options.removeWhere((n) => n == _epSort);
+    return EpisodeComments(
+      key: ValueKey((_epSort, _epId, _pageUrl)),
+      subjectId: widget.subject.id,
+      current: _epSort,
+      knownId: matchable ? _epId : 0,
+      eligible: options,
+      hasSourceList: line.isNotEmpty,
+      episodes: widget.bangumiEpisodes,
+      inPanel: panel,
+    );
+  }
+
+  Future<void> _openDiscussion() async {
+    if (_discussionOpen || _disposed || _danmakuPanelOpen) return;
+    _discussionOpen = true;
+    _uiTimer?.cancel();
+    _onLongPressEnd();
+    try {
+      await showGeneralDialog<void>(
+        context: context,
+        barrierDismissible: true,
+        barrierLabel: '关闭分集评论',
+        barrierColor: Colors.black26,
+        transitionDuration: const Duration(milliseconds: 210),
+        transitionBuilder: (_, animation, _, child) => SlideTransition(
+          position: Tween(begin: const Offset(1, 0), end: Offset.zero)
+              .chain(CurveTween(curve: Curves.easeOutCubic)).animate(animation),
+          child: child,
+        ),
+        pageBuilder: (ctx, _, _) {
+          final width = MediaQuery.sizeOf(ctx).width;
+          return Align(
+            alignment: Alignment.centerRight,
+            child: SizedBox(
+              width: (width - 26).clamp(0.0, 412.0),
+              height: double.infinity,
+              child: Material(
+                color: Theme.of(ctx).colorScheme.surface,
+                borderRadius: const BorderRadius.horizontal(left: Radius.circular(20)),
+                clipBehavior: Clip.antiAlias,
+                child: SafeArea(
+                  left: false,
+                  child: ValueListenableBuilder(
+                    valueListenable: _discussionRevision,
+                    builder: (_, _, _) => _discussion(panel: true),
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      );
+    } finally {
+      _discussionOpen = false;
+      if (mounted && !_disposed && _showUi) _autoHideUi();
+    }
+  }
+
+  Widget _sectionTabs(int count) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final comments in [false, true])
+              Padding(
+                padding: const EdgeInsets.only(right: 3),
+                child: Semantics(
+                  selected: _inlineDiscussion == comments,
+                  child: TextButton(
+                    onPressed: () => setState(() => _inlineDiscussion = comments),
+                    style: TextButton.styleFrom(
+                      backgroundColor: _inlineDiscussion == comments
+                          ? cs.primaryContainer.withValues(alpha: .65) : null,
+                      foregroundColor: _inlineDiscussion == comments
+                          ? cs.onPrimaryContainer : cs.onSurfaceVariant,
+                      minimumSize: const Size(48, 38),
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                    ),
+                    child: Row(mainAxisSize: MainAxisSize.min, children: [
+                      Text(comments ? '分集评论' : '选集',
+                          style: const TextStyle(fontWeight: FontWeight.w600)),
+                      if (!comments && count > 0) ...[
+                        const SizedBox(width: 5),
+                        Text('$count', style: const TextStyle(fontSize: 11)),
+                      ],
+                    ]),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _episodeStrip(BuildContext context) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
@@ -5314,35 +5435,35 @@ class _PlayerPageState extends State<PlayerPage> {
         children: [
           Row(
             children: [
-              Text('选集',
-                  style: theme.textTheme.titleSmall
-                      ?.copyWith(fontWeight: FontWeight.w700)),
-              const SizedBox(width: 8),
-              Text('${eps.length} 集',
-                  style: theme.textTheme.labelSmall
-                      ?.copyWith(color: cs.onSurfaceVariant)),
-              const Spacer(),
-              if (_canDownloadEpisodes)
-                IosGlassIconButton(
-                  tooltip: '下载当前线路',
-                  symbol: 'arrow.down.to.line',
-                  onPressed: () => _showLineDownloads(
-                    context, _rule, _lines, _lineIndex, eps,
+              if (widget.subject.id > 0)
+                Expanded(child: _sectionTabs(eps.length))
+              else
+                Expanded(child: Text('选集 · ${eps.length} 集', style: theme.textTheme.titleSmall)),
+              if (!_inlineDiscussion) ...[
+                if (_canDownloadEpisodes)
+                  IosGlassIconButton(
+                    tooltip: '下载当前线路',
+                    symbol: 'arrow.down.to.line',
+                    onPressed: () => _showLineDownloads(
+                      context, _rule, _lines, _lineIndex, eps,
+                    ),
+                    icon: const SolarIcon('download-minimalistic', fallback: Icons.download_outlined),
                   ),
-                  icon: const SolarIcon('download-minimalistic', fallback: Icons.download_outlined),
+                if (_canDownloadEpisodes) const SizedBox(width: 6),
+                IosGlassIconButton(
+                  caption: lineLabel,
+                  tooltip: '切换线路 · $lineLabel',
+                  symbol: 'arrow.left.arrow.right',
+                  onPressed: _showEpisodeSheet,
+                  icon: const Icon(Icons.swap_horiz_rounded, size: 18),
                 ),
-              if (_canDownloadEpisodes) const SizedBox(width: 6),
-              IosGlassIconButton(
-                caption: lineLabel,
-                tooltip: '切换线路 · $lineLabel',
-                symbol: 'arrow.left.arrow.right',
-                onPressed: _showEpisodeSheet,
-                icon: const Icon(Icons.swap_horiz_rounded, size: 18),
-              ),
+              ],
             ],
           ),
           const SizedBox(height: 10),
-          if (eps.isEmpty)
+          if (_inlineDiscussion)
+            Expanded(child: _discussion())
+          else if (eps.isEmpty)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 10),
               child: Text('暂无剧集',
@@ -6178,6 +6299,12 @@ class _PlayerPageState extends State<PlayerPage> {
               icon: const Icon(Icons.check_circle_outline, color: Colors.white, size: 21),
               tooltip: '标记已看',
             ),
+            if (widget.subject.id > 0)
+              IconButton(
+                onPressed: _openDiscussion,
+                icon: const Icon(Icons.chat_bubble_outline_rounded, color: Colors.white, size: 21),
+                tooltip: '分集评论',
+              ),
           ],
         ),
       ),

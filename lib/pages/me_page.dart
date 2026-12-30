@@ -174,7 +174,7 @@ class _MePageState extends State<MePage> {
                 subtitle: Text(
                   sync.error != null
                       ? '同步异常，点击查看'
-                      : sync.profile?.name ?? '连接并同步追番',
+                      : sync.profile?.name ?? '连接 Bangumi 账号',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),

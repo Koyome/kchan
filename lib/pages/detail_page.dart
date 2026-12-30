@@ -744,6 +744,7 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
                     child: CommentsSection(
                       subjectId: (_detail ?? widget.initial)?.id ?? widget.subjectId,
                       active: _tab == 1,
+                      hotTags: _reviewTags(),
                     ),
                   ),
                 if (_tab == 2) _charTab(),
@@ -1145,6 +1146,15 @@ class _DetailPageState extends State<DetailPage> with WidgetsBindingObserver {
         ),
       ),
     );
+  }
+
+  List<String> _reviewTags() {
+    final counts = _detail?.tagCounts ?? const <String,int>{};
+    final labels = <String>{...counts.keys, ...?_detail?.tags, ...?widget.initial?.tags}.toList();
+    if (counts.isNotEmpty) {
+      labels.sort((a,b)=>(counts[b]??0).compareTo(counts[a]??0));
+    }
+    return labels;
   }
 
   Widget _tabBar() {

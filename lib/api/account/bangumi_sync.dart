@@ -6,6 +6,8 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'bangumi_vault.dart';
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
+import '../system_proxy.dart' show createProxyAwareDnsClient;
 
 import '../../store/local_store.dart';
 import '../bangumi_collection.dart';
@@ -20,7 +22,10 @@ class BangumiSync extends ChangeNotifier {
   }) : _storage = storage;
   static final instance = BangumiSync(
     favorites: Store.favorites,
-    createApi: () => BangumiCollectionApi(http.Client()),
+    createApi: () => BangumiCollectionApi(
+      http.Client(),
+      createBackup: () => IOClient(createProxyAwareDnsClient()),
+    ),
   );
   final FavoritesStore favorites;
   final BangumiCollectionApi Function() createApi;
@@ -32,6 +37,159 @@ class BangumiSync extends ChangeNotifier {
   BangumiProfile? _profile;
   BangumiProfile? get profile => _profile;
   bool busy = false;
+  bool _autoSync = false;
+  bool get autoSync => _autoSync;
+  bool _useRelay = false;
+  bool get useRelay => _useRelay;
+  BangumiCollectionApi _newApi() => createApi()..useRelay = _useRelay;
+  int _session = 0;
+  int get session => _session;
+  final _reviewClients = <BangumiCollectionApi>{};
+  final _saving = <(int, int)>{};
+  final _writesBySubject = <(int, int), Completer<void>>{};
+
+  // Both review creation and a queued status edit can write the same collection.
+  // Serialize just that subject, leaving other subjects and reads independent.
+  Future<void> _writeSubject(
+    (int, int) key,
+    Future<void> Function() write,
+  ) async {
+    while (true) {
+      final active = _writesBySubject[key];
+      if (active == null) break;
+      await active.future;
+    }
+    final done = _writesBySubject[key] = Completer<void>();
+    try {
+      await write();
+    } finally {
+      _writesBySubject.remove(key);
+      done.complete();
+    }
+  }
+
+  void _invalidateReviews() {
+    _session++;
+    for (final client in _reviewClients) {
+      client.close();
+    }
+    _reviewClients.clear();
+  }
+
+  void _checkReview(int id, int expected) {
+    if (_session != expected || _profile == null || _token.isEmpty) {
+      throw const BangumiFailure('请先连接并授权 Bangumi 账号。');
+    }
+    if (id <= 0 || favorites.statusOf(id) == FavStatus.none) {
+      throw const BangumiFailure('请先追番后再发表吐槽。');
+    }
+  }
+
+  Future<BangumiReview> loadReview(int id) async {
+    final expected = _session;
+    _checkReview(id, expected);
+    final api = _newApi();
+    _reviewClients.add(api);
+    try {
+      final user = await api.verify(_token);
+      _checkReview(id, expected);
+      if (user.id != _profile!.id) throw const BangumiFailure('账号已变更，请重新连接。');
+      _profile = user;
+      final result = await api.review(_token, user.username, id, expected);
+      _checkReview(id, expected);
+      return result;
+    } finally {
+      _reviewClients.remove(api);
+      api.close();
+    }
+  }
+
+  static bool _uncertainWrite(Object error) =>
+      error is TimeoutException ||
+      error is http.ClientException ||
+      error is IOException ||
+      (error is BangumiFailure && error.unconfirmed);
+
+  Future<BangumiReview> saveReview(
+    BangumiReview original,
+    String text,
+    int rate,
+    List<String> tags,
+  ) async {
+    final id = original.subjectId;
+    final expected = original.session;
+    _checkReview(id, expected);
+    final key = (expected, id);
+    BangumiReview? confirmed;
+    if (!_saving.add(key)) throw const BangumiFailure('正在提交，请稍候。');
+    try {
+      await _writeSubject(key, () async {
+        _checkReview(id, expected);
+        final api = _newApi();
+        _reviewClients.add(api);
+        try {
+          // The editor may have been open for a while. Establish a working
+          // connection with a safe read before sending exactly one mutation.
+          if (api.useRelay) {
+            final me = await api.verify(_token);
+            _checkReview(id, expected);
+            if (me.id != _profile!.id) {
+              throw const BangumiFailure('账号已变更，请重新连接。');
+            }
+          }
+          final status = favorites.statusOf(id);
+          final edit = _pending[id];
+          try {
+            await api.saveReview(_token, original, status, text, rate, tags);
+          } catch (error) {
+            // The upstream may have committed before the reply was lost.
+            // Check once using a read only. Never replay a comment automatically.
+            if (!_uncertainWrite(error)) rethrow;
+            _checkReview(id, expected);
+            BangumiReview? remote;
+            try {
+              remote = await api.review(
+                _token,
+                _profile!.username,
+                id,
+                expected,
+              );
+            } catch (_) {
+              // Keep the draft when no authoritative answer is available.
+            }
+            _checkReview(id, expected);
+            if (remote == null ||
+                !remote.collected ||
+                (!original.collected && remote.collectionType != status.code) ||
+                remote.text != text.trim() ||
+                remote.rate != rate ||
+                !setEquals(remote.tags.toSet(), tags.toSet())) {
+              throw const BangumiFailure(
+                '未能确认 Bangumi 是否已保存，输入内容已保留。请先核对收藏，避免重复提交。',
+              );
+            }
+            confirmed = remote;
+          }
+          _checkReview(id, expected);
+          if (!original.collected &&
+              edit != null &&
+              identical(_pending[id], edit)) {
+            _pending.remove(id);
+            unawaited(_save());
+            notifyListeners();
+          }
+        } finally {
+          _reviewClients.remove(api);
+          api.close();
+        }
+      });
+      _checkReview(id, expected);
+      return confirmed ?? original.updated(text, rate, tags);
+    } finally {
+      _saving.remove(key);
+    }
+  }
+
   String? error;
   DateTime? lastSync;
   final _entries = <int, FavEntry>{};
@@ -78,7 +236,7 @@ class BangumiSync extends ChangeNotifier {
   ) async {
     if (busy || _scope == null) return;
     final generation = _generation;
-    final api = _api = createApi();
+    final api = _api = _newApi();
     busy = true;
     error = null;
     notifyListeners();
@@ -91,7 +249,9 @@ class BangumiSync extends ChangeNotifier {
         FormatException() || TypeError() => 'Bangumi 返回的数据不完整，请稍后重试。',
         TimeoutException() ||
         http.ClientException() ||
-        SocketException() => '连接 Bangumi 失败，请检查网络后重试。',
+        SocketException() ||
+        HandshakeException() =>
+          api.useRelay ? 'K酱中转连接超时，请检查网络后重试。' : '无法直连 Bangumi，可开启「使用 K酱中转」后重试。',
         _ => '无法完成同步，请检查设备的安全存储和网络。',
       };
     } finally {
@@ -123,6 +283,7 @@ class BangumiSync extends ChangeNotifier {
         id: data['id'] as int,
         username: data['username'] as String,
         name: data['name'] as String,
+        avatar: data['avatar'] as String? ?? '',
       );
       final file = _cache(scope, me.id);
       await _writes;
@@ -159,12 +320,18 @@ class BangumiSync extends ChangeNotifier {
       if (gen != _generation) return;
       _token = data['token'] as String;
       _profile = me;
+      _autoSync = data['autoSync'] == true;
+      _useRelay = data['useRelay'] == true;
+      api.useRelay = _useRelay;
       _publish();
-      await _synchronize(gen, api);
+      if (_autoSync) await _synchronize(gen, api);
     });
   }
 
   void _reset() {
+    _invalidateReviews();
+    _autoSync = false;
+    _useRelay = false;
     _profile = null;
     _token = '';
     lastSync = null;
@@ -179,33 +346,76 @@ class BangumiSync extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> connect(String value) => _run((gen, api) async {
-    final token = value.trim();
-    final scope = _scope!;
-    final me = await api.verify(token);
-    if (gen != _generation) return;
-    final remote = await api.fetch(token, me.username);
-    if (gen != _generation) return;
-    final old = _profile;
-    await _storage.write(
-      key: scope,
-      value: jsonEncode({
-        'id': me.id,
-        'name': me.name,
-        'username': me.username,
-        'token': token,
-      }),
-    );
-    if (gen != _generation) return;
-    if (old != null && old.id != me.id) {
-      _reset();
-      await _deleteCache(scope, old.id);
+  Future<void> _storeLink(
+    String scope,
+    BangumiProfile me,
+    String token,
+    bool enabled,
+    bool relay,
+  ) => _storage.write(
+    key: scope,
+    value: jsonEncode({
+      'id': me.id,
+      'name': me.name,
+      'avatar': me.avatar,
+      'username': me.username,
+      'token': token,
+      'autoSync': enabled,
+      'useRelay': relay,
+    }),
+  );
+
+  Future<void> setAutoSync(bool enabled) async {
+    if (_profile == null || _autoSync == enabled || busy) return;
+    _debounce?.cancel();
+    await _run((gen, api) async {
+      await _storeLink(_scope!, _profile!, _token, enabled, _useRelay);
       if (gen != _generation) return;
-    }
-    _token = token;
-    _profile = me;
-    await _merge(remote);
-  });
+      _autoSync = enabled;
+      notifyListeners();
+      if (enabled) await _synchronize(gen, api);
+    });
+  }
+
+  Future<void> setUseRelay(bool enabled) async {
+    if (_profile == null || _useRelay == enabled || busy) return;
+    await _run((gen, api) async {
+      await _storeLink(_scope!, _profile!, _token, _autoSync, enabled);
+      if (gen != _generation) return;
+      _invalidateReviews();
+      _useRelay = enabled;
+      api.useRelay = enabled;
+      notifyListeners();
+      // Enabling the relay after a failed direct pull must also retry reads
+      // when there are no local status edits to trigger the outbox.
+      if (enabled && _autoSync) await _synchronize(gen, api);
+    });
+  }
+
+  Future<void> connect(String value, {bool useRelay = false}) =>
+      _run((gen, api) async {
+        api.useRelay = useRelay;
+        final token = value.trim();
+        final scope = _scope!;
+        final me = await api.verify(token);
+        if (gen != _generation) return;
+        final old = _profile;
+        final enabled = old?.id == me.id && _autoSync;
+        await _storeLink(scope, me, token, enabled, useRelay);
+        if (gen != _generation) return;
+        if (old != null && old.id != me.id) {
+          _reset();
+          await _deleteCache(scope, old.id);
+          if (gen != _generation) return;
+        }
+        _invalidateReviews();
+        _token = token;
+        _profile = me;
+        _autoSync = enabled;
+        _useRelay = useRelay;
+        _publish();
+        if (enabled) await _synchronize(gen, api);
+      });
 
   Future<void> _deleteCache(String scope, int id) async {
     final file = _cache(scope, id);
@@ -245,25 +455,63 @@ class BangumiSync extends ChangeNotifier {
 
   void _schedulePush() {
     _debounce?.cancel();
+    if (!_autoSync) return;
     _debounce = Timer(const Duration(milliseconds: 550), () {
-      if (_pending.isNotEmpty) unawaited(_run(_push));
+      if (_autoSync && _pending.isNotEmpty) unawaited(_run(_push));
     });
   }
 
-  Future<void> _push(int gen, BangumiCollectionApi api) async {
+  Future<void> _push(
+    int gen,
+    BangumiCollectionApi api, {
+    bool verified = false,
+  }) async {
+    if (api.useRelay && !verified && _pending.isNotEmpty) {
+      final me = await api.verify(_token);
+      if (gen != _generation) return;
+      if (me.id != _profile!.id) throw const BangumiFailure('账号已变更，请重新连接。');
+    }
     while (gen == _generation && _pending.isNotEmpty) {
       final edit = _pending.entries.first;
-      await api.setStatus(_token, edit.key, edit.value.status);
+      await _writeSubject((_session, edit.key), () async {
+        if (gen != _generation || !identical(_pending[edit.key], edit.value)) {
+          return;
+        }
+        try {
+          await api.setStatus(_token, edit.key, edit.value.status);
+        } catch (error) {
+          if (gen != _generation) return;
+          if (!_uncertainWrite(error)) rethrow;
+          // A lost response does not imply a failed write. Never replay it
+          // here. Only retire this exact edit when Bangumi confirms it.
+          BangumiReview? remote;
+          try {
+            remote = await api.review(
+              _token,
+              _profile!.username,
+              edit.key,
+              _session,
+            );
+          } catch (_) {
+            // Preserve the original failure and the pending edit.
+          }
+          if (gen != _generation) return;
+          if (remote?.collectionType != edit.value.status.code) rethrow;
+        }
+        if (gen != _generation) return;
+        if (identical(_pending[edit.key], edit.value)) {
+          _pending.remove(edit.key);
+        }
+        await _save();
+      });
       if (gen != _generation) return;
-      if (identical(_pending[edit.key], edit.value)) _pending.remove(edit.key);
-      await _save();
       if (_pending.isNotEmpty) {
         await Future<void>.delayed(const Duration(milliseconds: 350));
       }
     }
   }
 
-  Future<void> _merge(Map<int, FavEntry> remote) {
+  void _merge(Map<int, FavEntry> remote) {
     _hidden.removeWhere(
       (id, status) =>
           !remote.containsKey(id) ||
@@ -271,13 +519,13 @@ class BangumiSync extends ChangeNotifier {
     );
     _hidden.updateAll((id, _) => remote[id]!.status.code);
     remote.removeWhere((id, _) => _hidden.containsKey(id));
+    // Older clients retained successful POSTs after treating 202 as an error.
+    _pending.removeWhere((id, edit) => remote[id]?.status == edit.status);
     _entries
       ..clear()
       ..addAll(remote)
       ..addAll(_pending);
-    lastSync = DateTime.now();
     _publish();
-    return _save();
   }
 
   Future<void> _synchronize(int gen, BangumiCollectionApi api) async {
@@ -287,13 +535,20 @@ class BangumiSync extends ChangeNotifier {
     _profile = me;
     final remote = await api.fetch(_token, me.username);
     if (gen != _generation) return;
-    await _merge(remote);
-    await _push(gen, api);
+    _merge(remote);
+    if (_pending.isNotEmpty) {
+      await _save();
+      await _push(gen, api, verified: true);
+    }
+    if (gen != _generation) return;
+    lastSync = DateTime.now();
+    await _save();
   }
 
   Future<void> refresh({bool force = false}) async {
-    if (_profile == null || busy) return;
+    if (_profile == null || busy || (!force && !_autoSync)) return;
     if (!force &&
+        error == null &&
         lastSync != null &&
         _pending.isEmpty &&
         DateTime.now().difference(lastSync!) < const Duration(minutes: 15)) {
@@ -306,6 +561,7 @@ class BangumiSync extends ChangeNotifier {
   void dispose() {
     _generation++;
     _scope = null;
+    _invalidateReviews();
     _debounce?.cancel();
     _api?.close();
     super.dispose();
